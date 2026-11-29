@@ -6,12 +6,13 @@ import re
 
 ROOT = Path(__file__).resolve().parent
 BASE_URL = "https://yohi.github.io/agent-compass/"
-SKILL_FILES = ("SKILL.md", "references/usage.md", "references/selection-rules.md",
+SKILL_ENTRY = "SKILL.md"
+SKILL_FILES = (SKILL_ENTRY, "references/usage.md", "references/selection-rules.md",
                "references/evidence-policy.md")
 SKILL_PACKAGES = {
     "agent-compass": SKILL_FILES,
-    "agent-compass-agents-md": ("SKILL.md",),
-    "agent-compass-model-selection": ("SKILL.md",),
+    "agent-compass-agents-md": (SKILL_ENTRY,),
+    "agent-compass-model-selection": (SKILL_ENTRY,),
 }
 ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}\Z", re.ASCII)
 

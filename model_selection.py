@@ -80,20 +80,7 @@ def rows(data, key):
     return out
 
 
-def validate(data):
-    require_fields(data, REGISTRY_FIELDS, "registry")
-    require(type(data["schema_version"]) is int and data["schema_version"] == 1, "schema")
-    policy = data["policy"]
-    require_fields(policy, POLICY_FIELDS, "policy")
-    require(type(policy["max_age_days"]) is int and policy["max_age_days"] == 90
-            and policy["ranking"] == "disabled"
-            and text_fields(policy, ("admission", "required_confirmation")), "policy")
-    tasks, models, sources, evidence, benchmarks = (
-        rows(data, k) for k in ("tasks", "models", "sources", "evidence", "benchmarks"))
-    for t in tasks.values():
-        require(all(isinstance(t[k], str) and t[k].strip() for k in ("ja", "en")), "task label")
-    for m in models.values():
-        require(all(isinstance(m[k], str) and m[k].strip() for k in ("family", "name")), "model identity")
+def validate_sources(sources, models):
     for sid, s in sources.items():
         require(sid in APPROVED, "unapproved source")
         pub, url, allowed, family = APPROVED[sid]
@@ -104,6 +91,9 @@ def validate(data):
                 "source model scope")
         require(0 < (day(s["expires"]) - day(s["inspected"])).days <= 90, "freshness window")
         require(s["content_sha256"] is None, "v1 source bytes not archived")
+
+
+def validate_evidence(evidence, sources, tasks):
     seen = set()
     for e in evidence.values():
         require(isinstance(e["source"], str) and e["source"] in sources
@@ -120,6 +110,9 @@ def validate(data):
             key = (e["source"], e["model"], t)
             require(key not in seen, "ambiguous duplicate assertion")
             seen.add(key)
+
+
+def validate_benchmarks(benchmarks):
     for bid, b in benchmarks.items():
         require(bid in BENCHMARKS and (b["publisher"], b["url"]) == BENCHMARKS[bid]
                 and b["kind"] == "independent_benchmark"
@@ -127,6 +120,25 @@ def validate(data):
         require(all(b[k] is None or (isinstance(b[k], str) and b[k].strip())
                     for k in ("version", "license")), "benchmark metadata")
         day(b["inspected"])
+
+
+def validate(data):
+    require_fields(data, REGISTRY_FIELDS, "registry")
+    require(type(data["schema_version"]) is int and data["schema_version"] == 1, "schema")
+    policy = data["policy"]
+    require_fields(policy, POLICY_FIELDS, "policy")
+    require(type(policy["max_age_days"]) is int and policy["max_age_days"] == 90
+            and policy["ranking"] == "disabled"
+            and text_fields(policy, ("admission", "required_confirmation")), "policy")
+    tasks, models, sources, evidence, benchmarks = (
+        rows(data, k) for k in ("tasks", "models", "sources", "evidence", "benchmarks"))
+    for t in tasks.values():
+        require(all(isinstance(t[k], str) and t[k].strip() for k in ("ja", "en")), "task label")
+    for m in models.values():
+        require(all(isinstance(m[k], str) and m[k].strip() for k in ("family", "name")), "model identity")
+    validate_sources(sources, models)
+    validate_evidence(evidence, sources, tasks)
+    validate_benchmarks(benchmarks)
     # No numerical evaluation has been admitted. Until a separate comparison
     # contract is approved, even a plausible score must not influence choices.
     require(data["evaluations"] == [], "numeric evaluation admission disabled")

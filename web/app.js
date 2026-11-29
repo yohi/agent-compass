@@ -112,15 +112,15 @@ function renderSelectionState(){
 }
 async function loadSelection(){
   const mr=await fetch("./api/v1/manifest.json",{cache:"no-store"});
-  if(!mr.ok)throw Error("manifest");
+  if(!mr.ok)throw new Error("manifest");
   const m=await mr.json(),path="api/v1/model-selection.json";
-  if(m.schema_version!==1||m.base_url!=="https://yohi.github.io/agent-compass/")throw Error("schema");
-  const r=await fetch("./"+path,{cache:"no-store"});if(!r.ok)throw Error("selection");
+  if(m.schema_version!==1||m.base_url!=="https://yohi.github.io/agent-compass/")throw new Error("schema");
+  const r=await fetch("./"+path,{cache:"no-store"});if(!r.ok)throw new Error("selection");
   const bytes=await r.arrayBuffer();
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),n=>n.toString(16).padStart(2,"0")).join("");
-  if(bytes.byteLength!==m.files[path].bytes||hash!==m.files[path].sha256)throw Error("identity");
+  if(bytes.byteLength!==m.files[path].bytes||hash!==m.files[path].sha256)throw new Error("identity");
   const d=JSON.parse(new TextDecoder().decode(bytes));
-  if(d.schema_version!==1||d.policy.ranking!=="disabled"||d.evaluations.length!==0)throw Error("policy");
+  if(d.schema_version!==1||d.policy.ranking!=="disabled"||d.evaluations.length!==0)throw new Error("policy");
   selectionData=d;selectionState="READY";selectionOptions();renderSelectionState();
 }
 function selectionOptions(){
@@ -140,7 +140,9 @@ function showSelection(){
     return;
   }
   const task=$("ms-task").value,today=new Date().toISOString().slice(0,10);
-  const ids=Array.from($("ms-models").selectedOptions,o=>o.value).sort();
+  // Exact ASCII model IDs, deterministic presentation order, not a ranking.
+  const ids=Array.from($("ms-models").selectedOptions,o=>o.value)
+    .sort((a,b)=>a===b?0:a<b?-1:1);
   const rows=new Map((selectionData.matrix[task]||[]).map(x=>[x.model.id,x]));
   let candidates=0;
   for(const id of ids){
