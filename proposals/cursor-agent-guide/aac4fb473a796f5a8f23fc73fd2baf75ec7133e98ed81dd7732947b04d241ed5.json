@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "956122ff7298e625dafc0dfe015e6200dfd7210d",
+  "chunk_cursor": 0,
+  "identity": "aac4fb473a796f5a8f23fc73fd2baf75ec7133e98ed81dd7732947b04d241ed5",
+  "model": "gemini-4-hydrogen",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1621,
+        "chunk_normalized_line": 16,
+        "quote_length": 55,
+        "quote_sha256": "da26448bbc8b98177e880ff6186f827b2fbe4e736ff3025631b3db7e6efe2bc0"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Use Plan Mode (Shift+Tab) for non-trivial changes so the agent researches the codebase, asks clarifying questions, and produces an editable Markdown plan before writing code; save plans to .cursor/plans/ when team documentation or resumption is needed.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": "非自明な変更ではPlan Mode（Shift+Tab）を使い、実装前にエージェントにコードベースの調査・要件の確認・編集可能なMarkdown計画の作成を行わせ、チーム共有や作業再開が必要な場合は .cursor/plans/ に保存する。",
+        "local_eval": "not_verified",
+        "reason": "Planning before coding clarifies requirements, produces reviewable implementation steps, and lets users edit or restart from the plan instead of fixing misaligned code.",
+        "scope": "Non-trivial feature implementation or multi-file changes in Cursor agent",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 6285,
+        "chunk_normalized_line": 71,
+        "quote_length": 76,
+        "quote_sha256": "bb729c0eae58f8a7cd10bc1ca81f017451c1397b288e4dbe719c86a03458b292"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "persistent-instructions",
+        "en": "Keep project rules in .cursor/rules/ concise and focused on essential commands, patterns, and file references rather than duplicating style guides or rare edge cases, adding new rules only when the agent repeats the same mistake.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": ".cursor/rules/ のプロジェクトルールはスタイルガイド全体や稀なエッジケースの複製を避け、必須コマンド・パターン・参照ファイルに絞って簡潔に保ち、エージェントが同じミスを繰り返す場合にのみルールを追加する。",
+        "local_eval": "not_verified",
+        "reason": "Focused, reference-based rules stay short, avoid going stale as code evolves, and prevent over-optimizing context loaded into every conversation.",
+        "scope": "Project-level persistent instructions stored in .cursor/rules/ for Cursor",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 4458,
+        "chunk_normalized_line": 46,
+        "quote_length": 95,
+        "quote_sha256": "23b5c1cd3b39b9197891b78c5c90149030f0148c6569d909d7300635c371484d"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "context",
+        "en": "Start a new conversation when switching tasks, completing a logical unit of work, or seeing agent effectiveness drop due to accumulated noise, and use @Chats to reference prior discussions instead of copy-pasting whole transcripts.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": "別タスクへの切り替え時、作業の区切りがついた時、またはノイズ蓄積でエージェントの精度が落ちた時は新しい会話を開始し、過去の文脈は全文コピーではなく @Chats で参照する。",
+        "local_eval": "not_verified",
+        "reason": "Long conversations accumulate summarization noise that distracts the agent, whereas fresh chats with selective @Chats references keep context focused.",
+        "scope": "Multi-turn agent sessions and task transitions in Cursor",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "1451351e2ffa5ff3145563d4c4004c346a523358000e45b4a2db894eca780406",
+  "source_id": "cursor-agent-guide",
+  "source_sha256": "0f2fdc309c1c73959fe30330ace5a0be4052aa6bad1a0a2d0c94ad0ea7a11446",
+  "source_url": "https://cursor.com/blog/agent-best-practices"
+}
