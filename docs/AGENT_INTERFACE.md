@@ -2,7 +2,8 @@
 
 Base URL: https://yohi.github.io/agent-compass/
 
-All exports are built from the same validated registry snapshot as the portal.
+All exports are built from the same validated Best Practices and separate Model
+Selection snapshots as the portal.
 No JavaScript, credentials, server or LLM API is needed to retrieve them.
 They are static files, not search/execute RPC endpoints.
 
@@ -34,9 +35,11 @@ scoped pages. Each record retains original status, scope, reviewed date,
 local evaluation, evidence IDs/URLs and placement. English scope text is
 preserved as curated even on Japanese pages.
 
-API v1 is a static, versioned schema with a registry snapshot digest; clients
-should reject unknown schema versions and retry if snapshot IDs or byte
-digests mismatch during publication. The manifest's files map excludes the
+API v1 is a static, versioned schema. The manifest records the Best Practices
+registry digest and exported file sizes and SHA-256 digests. The model-selection
+JSON has its own selection_sha256, not a Best Practices digest. Clients should
+reject unknown schema versions and avoid using mismatched snapshots; retry
+retrieval if publication is in progress. The manifest's files map excludes the
 manifest itself; generator bundle digests are in generator.json. No live
 monitor state, private inputs, secrets or raw third-party documents are
 exported. Source change discovery does not itself adopt recommendations.
@@ -59,13 +62,13 @@ manifest files map (schema v1 unchanged).
   instruction-file draft, improvement or audit. Shares the public references
   and Generator/Auditor contracts; no installation dependency on the general skill.
 
-The [model selection Skill](../skills/agent-compass-model-selection/SKILL.md)
-uses the separate [selection policy](MODEL_SELECTION.md), never ranks models
-from general best practices or assumes account availability.
+- [agent-compass-model-selection](../skills/agent-compass-model-selection/SKILL.md):
+  uses the separate [selection policy](MODEL_SELECTION.md), never ranks models
+  from general best practices or assumes account availability.
 
 No skill grants permissions, installs tools, edits persistent
 instructions/settings or executes remote scripts automatically. Do not invoke
-both merely to repeat retrieval. Preserve project constraints.
+multiple skills merely to repeat retrieval. Preserve project constraints.
 
 ## Example
 
@@ -73,6 +76,12 @@ For OpenCode + Kimi K3 + Superpowers, retrieve the manifest and four exact
 Markdown pages. For a draft, look up opencode|kimi-k3|superpowers|ja in
 api/v1/generator.json and retrieve the indicated bundle. A local checkout
 can use the existing CLI without network access.
+
+For model choice, fetch the manifest and the listed `api/v1/model-selection.json`,
+verify byte size and SHA-256, then use only exact task/model matrix entries with
+confirmed operational constraints and current UTC inspection/expiry dates.
+The Skill also requires checking the original source before reporting a candidate.
+If verification or evidence is missing, abstain. See [Model Selection](MODEL_SELECTION.md).
 
 日本語: AIエージェントはHTMLを解析せずMarkdown/JSONを直接取得できる。
 対象の完全一致と根拠・状態を確認し、既存の制約を尊重する。
