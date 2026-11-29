@@ -99,7 +99,17 @@ function audit(){
     out.append(el("p",tr("0件でも適合性を保証しません。入力は送信・保存しません。","Zero findings does not imply compliance. Input is not sent or stored."),"muted"));
   }catch(e){out.append(el("p",tr("入力が上限を超えているか無効です。","Invalid or oversized input.")));}
 }
-let selectionData;
+let selectionData, selectionState="LOADING";
+function renderSelectionState(){
+  const ready=selectionState==="READY"&&selectionData!==undefined;
+  $("ms-run").disabled=!ready;
+  $("ms-output").replaceChildren();
+  if(selectionState==="FAILED"){
+    $("ms-output").textContent="INSUFFICIENT_EVIDENCE — "+tr("検証済みスナップショットを取得できません。","Verified snapshot unavailable.");
+  }else if(!ready){
+    $("ms-output").textContent=tr("モデル選択の根拠を取得中…","Loading model selection evidence…");
+  }
+}
 async function loadSelection(){
   const mr=await fetch("./api/v1/manifest.json",{cache:"no-store"});
   if(!mr.ok)throw Error("manifest");
@@ -111,10 +121,10 @@ async function loadSelection(){
   if(bytes.byteLength!==m.files[path].bytes||hash!==m.files[path].sha256)throw Error("identity");
   const d=JSON.parse(new TextDecoder().decode(bytes));
   if(d.schema_version!==1||d.policy.ranking!=="disabled"||d.evaluations.length!==0)throw Error("policy");
-  selectionData=d;selectionOptions();$("ms-run").disabled=false;
+  selectionData=d;selectionState="READY";selectionOptions();renderSelectionState();
 }
 function selectionOptions(){
-  if(!selectionData)return;
+  if(selectionState!=="READY"||!selectionData)return;
   options("ms-task",selectionData.tasks.map(t=>[t.id,t[lang]]));
   const selected=new Set(Array.from($("ms-models").selectedOptions,o=>o.value));
   $("ms-models").replaceChildren(...selectionData.models.map(m=>{
@@ -124,7 +134,8 @@ function selectionOptions(){
 }
 function showSelection(){
   const out=$("ms-output");out.replaceChildren();
-  if(!selectionData||!$("ms-confirm").checked){
+  if(selectionState!=="READY"||!selectionData){renderSelectionState();return;}
+  if(!$("ms-confirm").checked){
     out.append(el("p","INSUFFICIENT_EVIDENCE — "+tr("利用条件未確認","Operational constraints unconfirmed")));
     return;
   }
@@ -151,16 +162,20 @@ function showSelection(){
 $("ms-run").addEventListener("click",showSelection);
 for(const id of ["ms-task","ms-models","ms-confirm"])$(id).addEventListener("change",()=>{
   if(id==="ms-models"||id==="ms-task")$("ms-confirm").checked=false;
-  $("ms-output").replaceChildren();
+  renderSelectionState();
 });
-loadSelection().catch(()=>{$("ms-output").textContent="INSUFFICIENT_EVIDENCE — verified snapshot unavailable";});
+renderSelectionState();
+loadSelection().catch(()=>{
+  selectionData=undefined;selectionState="FAILED";renderSelectionState();
+});
 function render(){
   document.documentElement.lang=lang;$("language").textContent=lang==="ja"?"EN":"日本語";
   for(const n of document.querySelectorAll("[data-ja][data-en]"))n.textContent=n.dataset[lang];
+  selectionOptions();renderSelectionState();
   if(!data)return;
   const stats=$("stats");stats.replaceChildren(...[[data.practices.length,tr("推奨事項","Practices")],[data.sources.length,tr("公式情報源","Sources")],[data.targets.length,tr("対象","Targets")]].map(([v,t])=>{const n=el("div",undefined,"stat");n.append(el("strong",String(v)),el("span",t));return n;}));
   $("version").textContent="v"+data.version+" · Registry "+data.registry_sha256.slice(0,12);
-  filters();list();selectionOptions();$("ms-output").replaceChildren();
+  filters();list();
   const rows=data.targets.map(t=>[t.id,t.name]);options("compare-a",rows,"gpt-6.2-astra");options("compare-b",rows,"claude-sonnet-5.5");comparison();
   profileOptions("gen");profileOptions("audit");
   $("source-list").replaceChildren(...data.sources.map(s=>{const n=el("article");n.append(el("h3",s.publisher+" · "+s.id),el("p",s.kind+" · "+s.target+" · "+s.checked,"muted"),link(s.url,s.url));return n;}));

@@ -36,11 +36,42 @@ def day(value):
     return date.fromisoformat(value)
 
 
+# Input only: derived snapshot fields are never accepted here.
+REGISTRY_FIELDS = {"schema_version", "policy", "tasks", "models", "sources",
+                   "evidence", "benchmarks", "evaluations"}
+POLICY_FIELDS = {"max_age_days", "ranking", "admission", "required_confirmation"}
+RECORD_FIELDS = {
+    "tasks": {"id", "ja", "en"},
+    "models": {"id", "family", "name"},
+    "sources": {"id", "publisher", "url", "model_ids", "kind", "inspected",
+                "expires", "content_sha256"},
+    "evidence": {"id", "source", "model", "tasks", "kind", "locator", "ja",
+                 "en", "effort", "limitations", "reviewed"},
+    "benchmarks": {"id", "publisher", "url", "kind", "version", "inspected",
+                   "license", "limitations"},
+}
+
+
+def require_fields(value, expected, label):
+    require(isinstance(value, dict) and value.keys() == expected,
+            "invalid fields: " + label)
+
+
+def text_fields(row, keys):
+    return all(isinstance(row[k], str) and bool(row[k].strip()) for k in keys)
+
+
+def unique_strings(value):
+    return (isinstance(value, list) and all(isinstance(item, str) for item in value)
+            and len(set(value)) == len(value))
+
+
 def rows(data, key):
     values = data[key]
     require(isinstance(values, list) and len(values) <= 500, "invalid rows: " + key)
     out = {}
     for row in values:
+        require_fields(row, RECORD_FIELDS[key], key)
         ident = row["id"]
         pattern = r"MS-\d{3}" if key == "evidence" else ID
         require(isinstance(ident, str) and re.fullmatch(pattern, ident) and ident not in out,
@@ -50,8 +81,13 @@ def rows(data, key):
 
 
 def validate(data):
+    require_fields(data, REGISTRY_FIELDS, "registry")
     require(type(data["schema_version"]) is int and data["schema_version"] == 1, "schema")
-    require(data["policy"]["max_age_days"] == 90 and data["policy"]["ranking"] == "disabled", "policy")
+    policy = data["policy"]
+    require_fields(policy, POLICY_FIELDS, "policy")
+    require(type(policy["max_age_days"]) is int and policy["max_age_days"] == 90
+            and policy["ranking"] == "disabled"
+            and text_fields(policy, ("admission", "required_confirmation")), "policy")
     tasks, models, sources, evidence, benchmarks = (
         rows(data, k) for k in ("tasks", "models", "sources", "evidence", "benchmarks"))
     for t in tasks.values():
@@ -63,16 +99,18 @@ def validate(data):
         pub, url, allowed, family = APPROVED[sid]
         require((s["publisher"], s["url"]) == (pub, url)
                 and s["kind"] == "official_recommendation", "source identity")
-        require(set(s["model_ids"]) == allowed and all(m in models and models[m]["family"] == family
-                    for m in allowed), "source model scope")
+        require(unique_strings(s["model_ids"]) and set(s["model_ids"]) == allowed
+                and all(m in models and models[m]["family"] == family for m in allowed),
+                "source model scope")
         require(0 < (day(s["expires"]) - day(s["inspected"])).days <= 90, "freshness window")
         require(s["content_sha256"] is None, "v1 source bytes not archived")
     seen = set()
     for e in evidence.values():
-        require(e["source"] in sources and e["kind"] == "official_recommendation", "evidence type/source")
+        require(isinstance(e["source"], str) and e["source"] in sources
+                and e["kind"] == "official_recommendation", "evidence type/source")
         s = sources[e["source"]]
-        require(e["model"] in s["model_ids"], "exact model scope")
-        require(isinstance(e["tasks"], list) and e["tasks"] and len(set(e["tasks"])) == len(e["tasks"])
+        require(isinstance(e["model"], str) and e["model"] in s["model_ids"], "exact model scope")
+        require(unique_strings(e["tasks"]) and e["tasks"]
                 and all(t in tasks for t in e["tasks"]), "task scope")
         require(day(e["reviewed"]) == day(s["inspected"]), "review/source date mismatch")
         require(e["effort"] in (None, "low", "medium", "high", "extra-high", "max"), "effort")
@@ -84,7 +122,10 @@ def validate(data):
             seen.add(key)
     for bid, b in benchmarks.items():
         require(bid in BENCHMARKS and (b["publisher"], b["url"]) == BENCHMARKS[bid]
-                and b["kind"] == "independent_benchmark" and bool(b["limitations"]), "benchmark source")
+                and b["kind"] == "independent_benchmark"
+                and text_fields(b, ("limitations",)), "benchmark source")
+        require(all(b[k] is None or (isinstance(b[k], str) and b[k].strip())
+                    for k in ("version", "license")), "benchmark metadata")
         day(b["inspected"])
     # No numerical evaluation has been admitted. Until a separate comparison
     # contract is approved, even a plausible score must not influence choices.
@@ -115,8 +156,8 @@ def snapshot(data):
         matrix[task["id"]] = [
             {"model": models[mid], "status": "CONDITIONAL", "evidence": grouped[mid]}
             for mid in sorted(grouped)]
-    return {"schema_version": 1, "selection_sha256": hashlib.sha256(raw).hexdigest(),
-            **data, "matrix": matrix}
+    return {**data, "schema_version": 1,
+            "selection_sha256": hashlib.sha256(raw).hexdigest(), "matrix": matrix}
 
 
 def select(data, task, available, confirmed=False, today=None):
