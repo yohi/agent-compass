@@ -1,0 +1,65 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "956122ff7298e625dafc0dfe015e6200dfd7210d",
+  "chunk_cursor": 14609,
+  "identity": "a31a772e7d6ab6873c110f042b9266ad4527ab35ca04c883e822cfa00cc3d4cb",
+  "model": "gemini-3.6-flash",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1179,
+        "chunk_normalized_line": 6,
+        "quote_length": 73,
+        "quote_sha256": "612a5e43bda547c02c7158e91d7504d8a05e5abbf11bd2ea380ea486af57d139"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "integration",
+        "en": "Handle client-side refusal responses with stop_reason: refusal when integrating Claude Haiku 5.5, as server-side fallback is unavailable.",
+        "evidence": [
+          "haiku55-guide"
+        ],
+        "ja": "Claude Haiku 5.5の統合時はサーバーサイドのフォールバックがないため、クライアント側でstop_reason: refusalレスポンスを処理する。",
+        "local_eval": "not_verified",
+        "reason": "Claude Haiku 5.5 does not support server-side fallback, requiring explicit client-side handling of refusal stop reasons.",
+        "scope": "Claude Haiku 5.5 client error and refusal handling.",
+        "status": "candidate",
+        "target": "claude-haiku-5.5"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1513,
+        "chunk_normalized_line": 7,
+        "quote_length": 74,
+        "quote_sha256": "8051880ceb29f8d3cd0f846879b787f46622b9c7bbdd3fa1f4741cb68dc197e3"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "prompting",
+        "en": "Remove requests to write thinking or reasoning in response text to prevent reasoning_extraction refusals.",
+        "evidence": [
+          "haiku55-guide"
+        ],
+        "ja": "reasoning_extractionによる拒否を回避するため、応答テキスト内に思考を出力させるプロンプト指示を削除する。",
+        "local_eval": "not_verified",
+        "reason": "Asking Claude Haiku 5.5 to write thinking in response text can trigger the reasoning_extraction refusal classifier.",
+        "scope": "Claude Haiku 5.5 prompt engineering and tool descriptions.",
+        "status": "candidate",
+        "target": "claude-haiku-5.5"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "f8147e70a301cf5bb35921c8aba50606f22ca68fd4fd601f7ea591749b4a2c4a",
+  "source_id": "haiku55-guide",
+  "source_sha256": "a52895e3e7c9c3f80e40b624c6249fd2d3c6e3d44c514857a17f0e6c9c7e0139",
+  "source_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5"
+}
