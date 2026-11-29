@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.11.0 — Unreleased
+
+- Broaden agent-compass to task-relevant LLM/harness best practices and add standalone agent-compass-agents-md. Share the existing registry and public references, without duplicate practices, runtime dependencies or implicit project changes.
+- Export both packages through the existing manifest and bilingual indexes, expose them in the portal, document independent APM installation, and verify all Skill files in portal health checks.
+
 ## 0.10.3 — 2026-11-27
 
 - Live milestone: PR #4 recovered, validated (125 Python tests), merged as fd9c0a4 and deployed through explicit Pages dispatch; BP-053/BP-054 added as conditional configuration guidance. See docs/AUTO_ADOPTION.md for evidence and outstanding operational checks.

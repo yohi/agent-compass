@@ -78,6 +78,21 @@ class AgentExportsTests(unittest.TestCase):
         self.assertTrue(text.startswith("---\nname: agent-compass\ndescription: "))
         for path in re.findall(r"\]\((references/[^)]+)\)", text):
             self.assertTrue((skill.parent / path).is_file())
+        expected = {
+            f"skills/{name}/{path}"
+            for name, paths in agent_exports.SKILL_PACKAGES.items() for path in paths
+        }
+        actual = {p.relative_to(self.site).as_posix() for p in (self.site / "skills").rglob("*")
+                  if p.is_file()}
+        self.assertEqual(actual, expected)
+        self.assertEqual({p for p in self.manifest["files"] if p.startswith("skills/")}, expected)
+        for path in expected:
+            self.assertEqual((self.site / path).read_bytes(),
+                             (agent_exports.ROOT / path).read_bytes())
+        for lang in ("llms.txt", "llms.ja.txt"):
+            index = (self.site / lang).read_text()
+            for name in agent_exports.SKILL_PACKAGES:
+                self.assertIn(f"skills/{name}/SKILL.md", index)
         other = Path(self.tmp.name) / "repeat"
         build_site.build(other)
         self.assertEqual((self.site / "api/v1/manifest.json").read_bytes(),

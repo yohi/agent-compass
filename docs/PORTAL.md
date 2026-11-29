@@ -29,7 +29,7 @@ Use HTTPS or localhost for browser cryptographic digest verification.
 ## Agent-ready exports
 
 The same build publishes llms.txt, scoped Markdown, static JSON API v1 and a
-portable Agent Skill. See [agent interface](AGENT_INTERFACE.md). No separate data store.
+two portable Agent Skills (general guidance and instruction-file specialization). See [agent interface](AGENT_INTERFACE.md). No separate data store.
 
 ## Features and boundaries
 

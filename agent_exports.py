@@ -8,6 +8,10 @@ ROOT = Path(__file__).resolve().parent
 BASE_URL = "https://yohi.github.io/agent-compass/"
 SKILL_FILES = ("SKILL.md", "references/usage.md", "references/selection-rules.md",
                "references/evidence-policy.md")
+SKILL_PACKAGES = {
+    "agent-compass": SKILL_FILES,
+    "agent-compass-agents-md": ("SKILL.md",),
+}
 ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}\Z", re.ASCII)
 
 
@@ -109,9 +113,10 @@ def export(output, metadata):
                  "# Agent Compass — 登録済みナレッジ全文\n\n")
         emit("llms-full.txt" if lang == "en" else "llms-full.ja.txt",
              intro + f"Registry SHA-256: {digest}\n\n" + "\n---\n\n".join(full[lang]))
-    for name in SKILL_FILES:
-        emit("skills/agent-compass/" + name,
-             (ROOT / "skills/agent-compass" / name).read_text(encoding="utf-8"))
+    for skill, names in SKILL_PACKAGES.items():
+        for name in names:
+            path = f"skills/{skill}/{name}"
+            emit(path, (ROOT / path).read_text(encoding="utf-8"))
 
     for lang in ("en", "ja"):
         suffix = "" if lang == "en" else ".ja"
@@ -123,7 +128,8 @@ def export(output, metadata):
                  f"Registry SHA-256: {digest}", "",
                  "## Entry points", "",
                  f"- [Versioned API manifest]({BASE_URL}api/v1/manifest.json): paths, identities and schema.",
-                 f"- [Agent Skill]({BASE_URL}skills/agent-compass/SKILL.md): optional task-specific workflow.",
+                 f"- [Agent Compass Skill]({BASE_URL}skills/agent-compass/SKILL.md): general model/harness best practices.",
+                 f"- [AGENTS.md Skill]({BASE_URL}skills/agent-compass-agents-md/SKILL.md): instruction design and audit.",
                  f"- [Generator profiles]({BASE_URL}api/v1/generator.json): prebuilt Python CLI-equivalent drafts.",
                  f"- [Other language index]({BASE_URL}llms{'.ja' if lang == 'en' else ''}.txt)", "",
                  "## Shared, harness, model, family and framework guidance", ""]

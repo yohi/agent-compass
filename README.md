@@ -16,7 +16,7 @@ AIコーディングエージェント・LLMの公式指針を継続的に収集
 | Monitor / discovery | Detect source fingerprint changes and previously unseen official links/model identifiers |
 | Generator | Draft AGENTS.md, separate configuration advice and evidence for an explicit harness/model/framework |
 | Auditor | Read-only lexical review candidates; CLI and browser-local lightweight versions |
-| Agent interface | Static Markdown, llms.txt, JSON API v1 and portable APM-compatible Skill |
+| Agent interface | Static Markdown, llms.txt, JSON API v1 and portable APM-compatible Skills |
 | Knowledge maintenance | Optional free-tier Gemini classification/analysis and candidate-only draft PRs |
 | Independent advisory | Separate non-Gemini model judgment with exact evidence/HEAD validation |
 | Controlled auto adoption | Owner-opt-in policy-bounded preparation, validation, merge and Pages publication |
@@ -34,7 +34,8 @@ Auditor Lite locally in the browser. For automated retrieval, use:
 
 - [llms.txt](https://yohi.github.io/agent-compass/llms.txt) / [日本語](https://yohi.github.io/agent-compass/llms.ja.txt)
 - [API manifest](https://yohi.github.io/agent-compass/api/v1/manifest.json) and [scoped API example](https://yohi.github.io/agent-compass/api/v1/targets/opencode.json)
-- [Portable Agent Skill](skills/agent-compass/SKILL.md)
+- [General Agent Compass Skill](skills/agent-compass/SKILL.md): model/harness best practices for relevant development tasks, prompting, reasoning, context, tools, verification and migration.
+- [AGENTS.md Skill](skills/agent-compass-agents-md/SKILL.md): focused instruction-file design, improvement and audit.
 
 Select common guidance, the exact harness/model and an explicitly adopted
 framework; family guidance is a separate explicit choice. Never infer
@@ -48,11 +49,14 @@ From an authorized consumer project:
 
 ~~~sh
 apm install yohi/agent-compass/skills/agent-compass --target opencode
+# Optional specialized instruction-file workflow:
+apm install yohi/agent-compass/skills/agent-compass-agents-md --target opencode
 ~~~
 
 Use the appropriate supported harness target and pin a reviewed commit for
-reproducibility. Retain the consumer lockfile. The skill retrieves scoped
-current guidance when used. See [APM distribution](docs/APM.md).
+reproducibility. Retain the consumer lockfile. Both skills retrieve scoped
+current guidance when used. Install either independently or both; neither
+automatically changes persistent instructions or settings. See [APM distribution](docs/APM.md).
 
 ### CLI
 
