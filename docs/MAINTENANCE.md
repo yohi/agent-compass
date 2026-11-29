@@ -73,6 +73,13 @@ subject to the original daily retry guard; do not reset the ledger.
 
 ## Proposal and adoption
 
+This maintenance/adoption flow concerns the Best Practices registry only.
+`registry/model-selection.json` is a separate validated registry: its sources
+and evidence require an Owner-approved repository change. Existing Gemini
+maintenance, advisory and controlled adoption do not update that registry.
+The selection gate abstains on expired evidence; it does not refresh sources
+or admit new evidence automatically. See [Model Selection](MODEL_SELECTION.md).
+
 A validated candidate is archived to a bot-owned issue comment before marking
 it ready. If PR publication fails, retry publication without invoking the model.
 The branch is compass-proposals/<identity>; the only added file is
@@ -93,7 +100,7 @@ paths, branch names, API tools, permissions or commands.
 ## Portal health
 
 Verify public portal runs daily, after successful Pages deployments and manually.
-It checks the manifest and thirteen agent files (including all Skill packages and the model-selection registry) by HTTP and SHA-256, plus index
+It checks the manifest and thirteen agent files (including all Skill packages and the model-selection API snapshot) by HTTP and SHA-256, plus index
 HTML; deployment-triggered checks compare the exact built manifest. A scheduled
 check validates served consistency, not necessarily latest master. Bounded
 retry handles propagation; failures are visible in Actions. No credentials.
