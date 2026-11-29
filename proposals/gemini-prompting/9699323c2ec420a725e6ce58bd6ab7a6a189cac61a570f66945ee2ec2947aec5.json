@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "956122ff7298e625dafc0dfe015e6200dfd7210d",
+  "chunk_cursor": 28838,
+  "identity": "9699323c2ec420a725e6ce58bd6ab7a6a189cac61a570f66945ee2ec2947aec5",
+  "model": "gemini-4-hydrogen",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 6227,
+        "chunk_normalized_line": 58,
+        "quote_length": 63,
+        "quote_sha256": "eaa08856e7d92cf49ab86579970c0cac71f5e0e5d683ea71d9e5fea54495650c"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "persistent-instructions",
+        "en": "In agentic system instructions, require the model to plan dependencies, prerequisites, and order of operations before any tool call or response.",
+        "evidence": [
+          "gemini-prompting"
+        ],
+        "ja": "エージェントのシステム指示では、ツール呼び出しや応答の前に依存関係・前提条件・実行順序を計画するよう求める。",
+        "local_eval": "not_verified",
+        "reason": "The excerpt provides an evaluated agentic system instruction template emphasizing proactive planning before taking action.",
+        "scope": "Agentic Gemini system instructions where the model follows rules and invokes tools.",
+        "status": "candidate",
+        "target": "gemini"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1239,
+        "chunk_normalized_line": 11,
+        "quote_length": 107,
+        "quote_sha256": "8c8b64c45f19b20179e6672792e84213ac76b6c9c40affd023ea12b706f55485"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "tools",
+        "en": "In agentic prompts, explicitly separate low-risk read/exploratory tool calls from high-risk state-changing writes when defining permission rules.",
+        "evidence": [
+          "gemini-prompting"
+        ],
+        "ja": "エージェント向けプロンプトでは、権限ルールを定める際に低リスクな参照・探索操作と高リスクな状態変更を明示的に区別する。",
+        "local_eval": "not_verified",
+        "reason": "The excerpt highlights risk assessment as a core steering dimension distinguishing exploratory reads from state-changing writes.",
+        "scope": "Agentic Gemini prompts using tools with mixed read and write side effects.",
+        "status": "candidate",
+        "target": "gemini"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 6105,
+        "chunk_normalized_line": 57,
+        "quote_length": 95,
+        "quote_sha256": "9985f93d6b90a7b588d67890478c6b44fd7ac83096ff6974597dd5f6229d9cb9"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Instruct agents to retry transient errors within explicit limits, and change strategy or arguments on non-transient errors rather than repeating failed calls.",
+        "evidence": [
+          "gemini-prompting"
+        ],
+        "ja": "一時的エラーは明示的な上限内で再試行し、それ以外のエラーでは同じ失敗呼び出しを繰り返さず戦略や引数を変更するよう指示する。",
+        "local_eval": "not_verified",
+        "reason": "The excerpt's evaluated template specifies distinct retry versus strategy-change behavior to avoid loops on non-transient errors.",
+        "scope": "Agentic Gemini system instructions for autonomous tool execution and error recovery.",
+        "status": "candidate",
+        "target": "gemini"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "2b6fe535c685fd25e52b31956335252565085130e88a465614fb071d865a1254",
+  "source_id": "gemini-prompting",
+  "source_sha256": "0858b2ea08f4f6d788ea6ad6fcec914cebf53a7ef8ca26443f5cf3221fdef643",
+  "source_url": "https://aistudio.google.com/docs/prompting-strategies"
+}
