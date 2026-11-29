@@ -8,6 +8,13 @@ import sys
 
 BASE = "https://yohi.github.io/agent-compass/"
 MAX = 4 * 1024 * 1024
+ENDPOINTS = ("llms.txt", "llms.ja.txt", "api/v1/targets.json",
+             "knowledge/common.md", "knowledge/harnesses/opencode.md",
+             "knowledge/models/kimi-k3.md", "skills/agent-compass/SKILL.md",
+             "skills/agent-compass/references/usage.md",
+             "skills/agent-compass/references/selection-rules.md",
+             "skills/agent-compass/references/evidence-policy.md",
+             "skills/agent-compass-agents-md/SKILL.md")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -34,9 +41,7 @@ def verify(get=fetch, expected=None):
     if expected is not None and raw != expected:
         raise ValueError("published snapshot differs from expected build")
     files = manifest["files"]
-    for path in ("llms.txt", "llms.ja.txt", "api/v1/targets.json",
-                 "knowledge/common.md", "knowledge/harnesses/opencode.md",
-                 "knowledge/models/kimi-k3.md", "skills/agent-compass/SKILL.md"):
+    for path in ENDPOINTS:
         content = get(path)
         entry = files[path]
         if len(content) != entry["bytes"] or hashlib.sha256(content).hexdigest() != entry["sha256"]:
@@ -44,7 +49,8 @@ def verify(get=fetch, expected=None):
     html = get("")
     if b"Agent Compass" not in html or b"./app.js" not in html:
         raise ValueError("unexpected portal index")
-    print("Published portal manifest and 7 agent endpoints verified: " + manifest["registry_sha256"])
+    print(f"Published portal manifest and {len(ENDPOINTS)} agent endpoints verified: "
+          + manifest["registry_sha256"])
     return manifest
 
 

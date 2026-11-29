@@ -1,5 +1,11 @@
 # Retrieval
 
+Select relevant categories for the task (for example prompting, reasoning,
+context, tools, verification, workflow, integration or migration). Scoped
+JSON includes practice categories; filter exact target records. Markdown can
+be used without a parser. Report unknown targets or empty results; do not
+substitute a neighboring model. Apply advice only within the requested task.
+
 Public base: https://yohi.github.io/agent-compass/
 
 Read the manifest first using an allowed fetch tool or a read-only command
@@ -17,7 +23,7 @@ For structured retrieval, use api/v1/targets/<exact-id>.json; each includes
 its practices, referenced sources and placements. Use api/v1/targets.json
 for the full target index and paths. Never infer IDs or version compatibility.
 
-For a generated draft, use api/v1/generator.json to look up the exact key
+For an explicitly requested instruction-file draft, use api/v1/generator.json to look up the exact key
 `opencode|kimi-k3|superpowers|ja`. Optional model/framework fields are empty,
 not the string "null". Retrieve the indicated bundle from the public base.
 The bundle includes AGENTS.draft.md, CONFIGURATION.md, and EVIDENCE.md.

@@ -93,7 +93,7 @@ paths, branch names, API tools, permissions or commands.
 ## Portal health
 
 Verify public portal runs daily, after successful Pages deployments and manually.
-It checks the manifest and seven agent files by HTTP and SHA-256, plus index
+It checks the manifest and eleven agent files (including both Skill packages) by HTTP and SHA-256, plus index
 HTML; deployment-triggered checks compare the exact built manifest. A scheduled
 check validates served consistency, not necessarily latest master. Bounded
 retry handles propagation; failures are visible in Actions. No credentials.

@@ -21,7 +21,8 @@ They are static files, not search/execute RPC endpoints.
 | api/v1/models.json, families.json, harnesses.json, frameworks.json | Target subsets |
 | api/v1/practices.json, sources.json | Canonical curated records |
 | api/v1/generator.json | Exact profile to existing generated bundle path and digest |
-| skills/agent-compass/SKILL.md | Optional portable Agent Skill |
+| skills/agent-compass/SKILL.md | General model/harness best-practice Skill |
+| skills/agent-compass-agents-md/SKILL.md | Specialized instruction-file Skill |
 
 Japanese scoped pages end in .ja.md. All paths in JSON resolve against the
 public base URL, not the containing JSON directory. A target with no practices
@@ -41,15 +42,24 @@ Only canonical registry changes, after Owner-selected or policy-bounded
 adoption and publication, appear in these exports. A published recommendation
 does not imply local evaluation or permission to apply it.
 
-## Skill
+## Skills
 
-Use the repository's skills/agent-compass directory (SKILL.md plus references)
-with the chosen harness's supported skill installation mechanism, only when
-authorized. APM supports the manifestless single-skill subdirectory; see [APM distribution](APM.md). The same files are published to Pages for direct reading.
-No automatic installation, global AGENTS.md edit or remote script execution.
-The skill tells agents to retrieve scoped guidance at task time, verify its
-scope and evidence, preserve existing project constraints and stop after the
-requested work. It does not grant access or change the user's model/runtime.
+Install either standalone package, or both, with the authorized harness
+installation mechanism. See [APM distribution](APM.md). The same allowlisted
+files are published to Pages; their hashes and sizes appear in the existing
+manifest files map (schema v1 unchanged).
+
+- [General agent-compass](../skills/agent-compass/SKILL.md): relevant exact-target
+  guidance for implementation, prompting, context, reasoning, tools,
+  verification, runtime or migration. Lookups remain read-only; relevant
+  guidance may inform the authorized current task without persisting changes.
+- [agent-compass-agents-md](../skills/agent-compass-agents-md/SKILL.md): explicit
+  instruction-file draft, improvement or audit. Shares the public references
+  and Generator/Auditor contracts; no installation dependency on the general skill.
+
+Neither skill grants permissions, installs tools, edits persistent
+instructions/settings or executes remote scripts automatically. Do not invoke
+both merely to repeat retrieval. Preserve project constraints.
 
 ## Example
 

@@ -213,9 +213,7 @@ class MaintenanceTests(unittest.TestCase):
             m.publish("other/repo", report, "b"*40)
 
     def test_portal_health(self):
-        paths = ("llms.txt", "llms.ja.txt", "api/v1/targets.json", "knowledge/common.md",
-                 "knowledge/harnesses/opencode.md", "knowledge/models/kimi-k3.md",
-                 "skills/agent-compass/SKILL.md")
+        paths = health.ENDPOINTS
         files = {p: p.encode() for p in paths}
         manifest = {"schema_version": 1, "base_url": health.BASE, "registry_sha256": "a"*64,
                     "files": {p: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
@@ -223,9 +221,12 @@ class MaintenanceTests(unittest.TestCase):
         files["api/v1/manifest.json"] = json.dumps(manifest).encode()
         files[""] = b"Agent Compass ./app.js"
         self.assertEqual(health.verify(files.__getitem__), manifest)
-        files["llms.txt"] = b"bad"
-        with self.assertRaises(ValueError):
-            health.verify(files.__getitem__)
+        for path in paths:
+            original = files[path]
+            files[path] = b"bad"
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                health.verify(files.__getitem__)
+            files[path] = original
 
 
 class ModelVariableTests(unittest.TestCase):
