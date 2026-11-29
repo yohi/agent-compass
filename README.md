@@ -28,16 +28,24 @@ contains 35 registered sources, 31 targets and 54 practices. These are snapshot
 counts, not a completeness or latest-model claim. See the live manifest for
 current counts. All local evaluation states in this snapshot remain not_verified.
 
-## For users and AI agents / 利用方法
+## Quick start / 利用方法
 
 Use the portal to search and compare guidance, generate draft bundles or run
 Auditor Lite locally in the browser. For automated retrieval, use:
 
 - [llms.txt](https://yohi.github.io/agent-compass/llms.txt) / [日本語](https://yohi.github.io/agent-compass/llms.ja.txt)
 - [API manifest](https://yohi.github.io/agent-compass/api/v1/manifest.json) and [scoped API example](https://yohi.github.io/agent-compass/api/v1/targets/opencode.json)
-- [General Agent Compass Skill](skills/agent-compass/SKILL.md): model/harness best practices for relevant development tasks, prompting, reasoning, context, tools, verification and migration.
-- [AGENTS.md Skill](skills/agent-compass-agents-md/SKILL.md): focused instruction-file design, improvement and audit.
-- [Model Selection Skill](skills/agent-compass-model-selection/SKILL.md): evidence-gated model choice. See [policy and CLI](docs/MODEL_SELECTION.md).
+- [Model selection API](https://yohi.github.io/agent-compass/api/v1/model-selection.json): separate task/model evidence matrix; verify file identity through the manifest.
+
+### Choose a Skill / Skillの使い分け
+
+| Skill | Use when / 利用目的 |
+| --- | --- |
+| [agent-compass](skills/agent-compass/SKILL.md) | Model/harness guidance for a current task — 開発・設計・プロンプト・コンテキスト・検証・移行 |
+| [agent-compass-agents-md](skills/agent-compass-agents-md/SKILL.md) | Explicit instruction-file drafting, improvement or audit — AGENTS.md等の作成・改善・監査 |
+| [agent-compass-model-selection](skills/agent-compass-model-selection/SKILL.md) | Evidence-gated model candidates for a task — タスクに応じたLLM候補の選択 |
+
+Install only the skills needed for the task. Model choice and model-specific usage guidance are different operations; neither authorizes a model switch or changes to project settings. See [model selection policy](docs/MODEL_SELECTION.md).
 
 Select common guidance, the exact harness/model and an explicitly adopted
 framework; family guidance is a separate explicit choice. Never infer
@@ -76,6 +84,8 @@ python compass.py generate --harness opencode --model kimi-k3 --framework superp
 python compass.py audit ./AGENTS.md --harness opencode --model kimi-k3
 python compass.py monitor --state .local-state.json --output .local-report.json
 python discovery.py --state .local-discovery.json
+# Model selection (only confirm after checking operational constraints):
+python model_selection.py --task long-horizon-coding --available kimi-k2.7-code --available kimi-k3 --constraints-confirmed
 # Optional developer tools:
 uv run --extra dev pytest
 uv run --extra dev ruff check .
@@ -83,9 +93,32 @@ uv run --extra dev ruff check .
 
 Generate into a new directory. The generator never installs or overwrites
 existing AGENTS.md files; the auditor never edits input and does not issue
-semantic compliance or safety verdicts.
+semantic compliance or safety verdicts. Omit `--constraints-confirmed` unless model access, provider/harness compatibility, required features, permission and budget have actually been checked. Selection returns conditional candidates or `INSUFFICIENT_EVIDENCE`, never a ranking. See [the selection contract](docs/MODEL_SELECTION.md).
+
+## Knowledge registries / ナレッジの管理境界
+
+| Registry | Purpose | Update authority |
+| --- | --- | --- |
+| Best Practices (`registry/sources.json`, `targets.json`, `practices.json`) | Scoped guidance and evidence | Owner-selected or existing policy-bounded adoption |
+| Model Selection (`registry/model-selection.json`) | Exact task/model evidence and freshness | Owner-approved repository change only |
+
+~~~mermaid
+flowchart LR
+    S[Official evidence] --> B[Best Practices registry]
+    S --> M[Model Selection registry]
+    B --> G[General Skill]
+    B --> A[AGENTS.md Skill]
+    M --> V[Validated selection matrix]
+    V --> C[Model Selection Skill]
+    B --> P[CLI / Portal / static API]
+    V --> P
+~~~
+
+Existing monitor, maintenance and adoption automation does not automatically update Model Selection evidence. The initial model-selection evidence is provider guidance, not measured model superiority; expired or missing evidence causes abstention. The two registries have separate digests. See [Model Selection](docs/MODEL_SELECTION.md) for the 90-day freshness contract and source review requirements.
 
 ## Knowledge lifecycle / 更新・採択・公開
+
+The following workflow concerns Best Practices; it does not automatically adopt model-selection evidence.
 
 ~~~mermaid
 flowchart TD
@@ -184,9 +217,11 @@ preparation only by explicit Owner dispatch; no repeated LLM review is needed.
 Successful CI and deployment are separate from HTTP reachability and semantic
 quality.
 
-## Verified milestone / 実証状況
+## Verified milestones / 実証状況
 
-v0.10.3, 2026-11-27: [PR #4](https://github.com/yohi/agent-compass/pull/4)
+v0.12.0, 2026-11-29: [PR #10](https://github.com/yohi/agent-compass/pull/10) merged at [4bee637c](https://github.com/yohi/agent-compass/commit/4bee637cc2c29400c1719bb1feefe276864a9660). Final feature HEAD [4bf7939e](https://github.com/yohi/agent-compass/commit/4bf7939e40cde4b5097ce0cbc7725c1c2a294c35) has successful [PR CI](https://github.com/yohi/agent-compass/actions/runs/46268367747) and [push CI](https://github.com/yohi/agent-compass/actions/runs/46268363975); the PR reports 134 Python and 9 Node tests passed, plus a successful SonarCloud gate. This is feature validation, not proof of live Pages reachability, actual APM installation, harness invocation, source semantic validity or local model effectiveness. See [APM verification](docs/APM.md) and [portal verification](docs/PORTAL.md) for consumer checks.
+
+Historical adoption milestone (v0.10.3), 2026-11-27: [PR #4](https://github.com/yohi/agent-compass/pull/4)
 added BP-053/BP-054 (Qwen3 configuration guidance, conditional). Existing
 Gemini candidate generation and NVIDIA Kimi K3.1 Pro advisory were reused.
 The recovered conservative adoption verified the exact prepared HEAD,
@@ -212,6 +247,7 @@ additional development phase is necessary solely to obtain more reviews.
 | Canonical knowledge | [Best practices](docs/BEST_PRACTICES.md), [sources](registry/sources.json), [targets](registry/targets.json), [practices](registry/practices.json) |
 | Curation and discovery | [Curation](docs/CURATION.md), [change intelligence](docs/CHANGE_INTELLIGENCE.md), [registration](docs/REGISTRATION.md) |
 | Consumer tools | [Generator](docs/GENERATOR.md), [Auditor](docs/AUDITOR.md), [practical pilot](docs/PILOT.md) |
+| Model choice | [Model selection policy and CLI](docs/MODEL_SELECTION.md), [selection registry](registry/model-selection.json), [selection Skill](skills/agent-compass-model-selection/SKILL.md) |
 | Distribution | [Portal](docs/PORTAL.md), [agent interface](docs/AGENT_INTERFACE.md), [APM](docs/APM.md) |
 | Repository operation | [Maintenance](docs/MAINTENANCE.md), [advisory](docs/ADVISORY.md), [manual adoption](docs/ADOPTION.md), [controlled adoption](docs/AUTO_ADOPTION.md) |
 | Durable state and evidence | [Issues](https://github.com/yohi/agent-compass/issues), [Actions](https://github.com/yohi/agent-compass/actions), [Changelog](CHANGELOG.md) |

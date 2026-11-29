@@ -28,7 +28,7 @@ Use HTTPS or localhost for browser cryptographic digest verification.
 
 ## Agent-ready exports
 
-The same build publishes llms.txt, scoped Markdown, static JSON API v1 and a
+The same build publishes llms.txt, scoped Markdown, static JSON API v1 and
 three portable Agent Skills (general guidance, instruction-file specialization and model selection). See [agent interface](AGENT_INTERFACE.md). No separate data store.
 
 ## Features and boundaries
@@ -62,8 +62,9 @@ least-privilege token scopes and SHA-pinned official actions. No issue state,
 private inputs or model transcripts are packaged. Ordinary master pushes
 trigger a rebuild; auto adoption uses explicit dispatch because a GITHUB_TOKEN
 merge does not reliably trigger push workflows. Source-monitor changes do not
-themselves update the published registry: manual or policy-bounded adoption
-is required.
+themselves update published Best Practices: manual or policy-bounded adoption
+is required. The separate model-selection registry requires Owner-approved
+changes and is outside the existing auto-adoption flow.
 
 ## Deployment verification and recovery
 
@@ -90,6 +91,11 @@ The first live controlled adoption dispatched [successful build/deploy
 45964910305](https://github.com/yohi/agent-compass/actions/runs/45964910305)
 for master fd9c0a4. An exact post-deployment HTTP check for that particular
 snapshot has not been established by the cited run evidence.
+
+v0.12.0 adds model-selection JSON and its standalone Skill to the existing
+manifest-based health checks (13 agent endpoints, plus the manifest and index).
+Feature CI success alone is not proof of master publication or browser behavior;
+use the exact-manifest verification above for the intended deployment.
 
 日本語: 初回のみSettings → PagesでGitHub Actionsを選択する必要がある。
 ブラウザ版Auditorは軽量版で、CLIと同等の検出範囲を保証しない。

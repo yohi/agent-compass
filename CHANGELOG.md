@@ -3,6 +3,7 @@
 ## 0.12.0 — Unreleased
 
 - Separate evidence-first model selection registry, deterministic conditional-candidate gate, CLI, static API, portal filter and standalone Skill. No model ranking, invented scores, automatic routing or changes to Best Practices adoption.
+- Align consumer and operator documentation with three standalone Skills, the independent model-selection registry, CLI/API usage and verification boundaries. No runtime changes.
 
 ## 0.11.0 — Unreleased
 
