@@ -12,6 +12,7 @@ AIコーディングエージェント・LLMの公式指針を継続的に収集
 
 | Capability | Purpose |
 | --- | --- |
+| Model selection | Exact task/model evidence gate; conditional candidates only, no ranking or automatic switching |
 | Knowledge registry | Bilingual, scoped guidance with official source links, status, placement and local-evaluation metadata |
 | Monitor / discovery | Detect source fingerprint changes and previously unseen official links/model identifiers |
 | Generator | Draft AGENTS.md, separate configuration advice and evidence for an explicit harness/model/framework |
@@ -36,6 +37,7 @@ Auditor Lite locally in the browser. For automated retrieval, use:
 - [API manifest](https://yohi.github.io/agent-compass/api/v1/manifest.json) and [scoped API example](https://yohi.github.io/agent-compass/api/v1/targets/opencode.json)
 - [General Agent Compass Skill](skills/agent-compass/SKILL.md): model/harness best practices for relevant development tasks, prompting, reasoning, context, tools, verification and migration.
 - [AGENTS.md Skill](skills/agent-compass-agents-md/SKILL.md): focused instruction-file design, improvement and audit.
+- [Model Selection Skill](skills/agent-compass-model-selection/SKILL.md): evidence-gated model choice. See [policy and CLI](docs/MODEL_SELECTION.md).
 
 Select common guidance, the exact harness/model and an explicitly adopted
 framework; family guidance is a separate explicit choice. Never infer
@@ -51,11 +53,13 @@ From an authorized consumer project:
 apm install yohi/agent-compass/skills/agent-compass --target opencode
 # Optional specialized instruction-file workflow:
 apm install yohi/agent-compass/skills/agent-compass-agents-md --target opencode
+# Optional model selection:
+apm install yohi/agent-compass/skills/agent-compass-model-selection --target opencode
 ~~~
 
 Use the appropriate supported harness target and pin a reviewed commit for
-reproducibility. Retain the consumer lockfile. Both skills retrieve scoped
-current guidance when used. Install either independently or both; neither
+reproducibility. Retain the consumer lockfile. All three skills retrieve scoped
+current guidance when used. Install any independently; none
 automatically changes persistent instructions or settings. See [APM distribution](docs/APM.md).
 
 ### CLI

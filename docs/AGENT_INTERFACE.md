@@ -23,6 +23,8 @@ They are static files, not search/execute RPC endpoints.
 | api/v1/generator.json | Exact profile to existing generated bundle path and digest |
 | skills/agent-compass/SKILL.md | General model/harness best-practice Skill |
 | skills/agent-compass-agents-md/SKILL.md | Specialized instruction-file Skill |
+| api/v1/model-selection.json | Validated task/model candidate matrix, source metadata and separate selection digest |
+| skills/agent-compass-model-selection/SKILL.md | Evidence-first model selection Skill |
 
 Japanese scoped pages end in .ja.md. All paths in JSON resolve against the
 public base URL, not the containing JSON directory. A target with no practices
@@ -44,7 +46,7 @@ does not imply local evaluation or permission to apply it.
 
 ## Skills
 
-Install either standalone package, or both, with the authorized harness
+Install any standalone package, with the authorized harness
 installation mechanism. See [APM distribution](APM.md). The same allowlisted
 files are published to Pages; their hashes and sizes appear in the existing
 manifest files map (schema v1 unchanged).
@@ -57,7 +59,11 @@ manifest files map (schema v1 unchanged).
   instruction-file draft, improvement or audit. Shares the public references
   and Generator/Auditor contracts; no installation dependency on the general skill.
 
-Neither skill grants permissions, installs tools, edits persistent
+The [model selection Skill](../skills/agent-compass-model-selection/SKILL.md)
+uses the separate [selection policy](MODEL_SELECTION.md), never ranks models
+from general best practices or assumes account availability.
+
+No skill grants permissions, installs tools, edits persistent
 instructions/settings or executes remote scripts automatically. Do not invoke
 both merely to repeat retrieval. Preserve project constraints.
 

@@ -388,6 +388,8 @@ def main(argv=None):
         load_generation(targets, practices)
         from auditor import load_rules
         load_rules(practices)
+        import model_selection
+        model_selection.load()
         print(f"{len(sources)} sources, {len(targets)} targets, {len(practices)} practices; "
               f"{len(indexes)} discovery indexes")
     elif args.cmd == "render":

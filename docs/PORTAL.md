@@ -29,9 +29,11 @@ Use HTTPS or localhost for browser cryptographic digest verification.
 ## Agent-ready exports
 
 The same build publishes llms.txt, scoped Markdown, static JSON API v1 and a
-two portable Agent Skills (general guidance and instruction-file specialization). See [agent interface](AGENT_INTERFACE.md). No separate data store.
+three portable Agent Skills (general guidance, instruction-file specialization and model selection). See [agent interface](AGENT_INTERFACE.md). No separate data store.
 
 ## Features and boundaries
+
+- Model selection: filter Python-validated exact-task evidence by explicitly confirmed available models and UTC freshness. Manifest digest verified before display; no ranking or automatic routing. See [policy](MODEL_SELECTION.md).
 
 - Japanese/English navigation and curated recommendations; English scope and
   metadata remain in the original registry language. Search target, model,

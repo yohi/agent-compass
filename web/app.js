@@ -99,13 +99,68 @@ function audit(){
     out.append(el("p",tr("0件でも適合性を保証しません。入力は送信・保存しません。","Zero findings does not imply compliance. Input is not sent or stored."),"muted"));
   }catch(e){out.append(el("p",tr("入力が上限を超えているか無効です。","Invalid or oversized input.")));}
 }
+let selectionData;
+async function loadSelection(){
+  const mr=await fetch("./api/v1/manifest.json",{cache:"no-store"});
+  if(!mr.ok)throw Error("manifest");
+  const m=await mr.json(),path="api/v1/model-selection.json";
+  if(m.schema_version!==1||m.base_url!=="https://yohi.github.io/agent-compass/")throw Error("schema");
+  const r=await fetch("./"+path,{cache:"no-store"});if(!r.ok)throw Error("selection");
+  const bytes=await r.arrayBuffer();
+  const hash=Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",bytes)),n=>n.toString(16).padStart(2,"0")).join("");
+  if(bytes.byteLength!==m.files[path].bytes||hash!==m.files[path].sha256)throw Error("identity");
+  const d=JSON.parse(new TextDecoder().decode(bytes));
+  if(d.schema_version!==1||d.policy.ranking!=="disabled"||d.evaluations.length!==0)throw Error("policy");
+  selectionData=d;selectionOptions();$("ms-run").disabled=false;
+}
+function selectionOptions(){
+  if(!selectionData)return;
+  options("ms-task",selectionData.tasks.map(t=>[t.id,t[lang]]));
+  const selected=new Set(Array.from($("ms-models").selectedOptions,o=>o.value));
+  $("ms-models").replaceChildren(...selectionData.models.map(m=>{
+    const o=el("option",m.family+" / "+m.name+" ("+m.id+")");
+    o.value=m.id;o.selected=selected.has(m.id);return o;
+  }));
+}
+function showSelection(){
+  const out=$("ms-output");out.replaceChildren();
+  if(!selectionData||!$("ms-confirm").checked){
+    out.append(el("p","INSUFFICIENT_EVIDENCE — "+tr("利用条件未確認","Operational constraints unconfirmed")));
+    return;
+  }
+  const task=$("ms-task").value,today=new Date().toISOString().slice(0,10);
+  const ids=Array.from($("ms-models").selectedOptions,o=>o.value).sort();
+  const rows=new Map((selectionData.matrix[task]||[]).map(x=>[x.model.id,x]));
+  let candidates=0;
+  for(const id of ids){
+    const row=rows.get(id),ev=(row?.evidence||[]).filter(e=>e.inspected<=today&&today<=e.expires);
+    const n=el("article",undefined,"practice");
+    n.append(el("h3",id+" — "+(ev.length?"CONDITIONAL":"INSUFFICIENT_EVIDENCE")));
+    if(ev.length){
+      candidates++;
+      for(const e of ev){
+        n.append(el("p",e[lang]),el("p",e.id+" · "+e.locator+" · "+e.inspected+" → "+e.expires,"scope"),
+                 el("p",e.effort||tr("推論設定未指定","Effort unspecified"),"scope"),link(e.publisher,e.url));
+      }
+      n.append(el("p",tr("提供元の試験候補。利用前に原典を確認。性能・互換性は未証明。","Vendor starting candidate; verify the original source. Performance and compatibility not established."),"muted"));
+    }else n.append(el("p",tr("対象タスク・モデルの有効な根拠なし。","No current exact task/model evidence."),"muted"));
+    out.append(n);
+  }
+  out.prepend(el("p",(candidates?"CONDITIONAL":"INSUFFICIENT_EVIDENCE")+" · NOT_COMPARABLE","tag"));
+}
+$("ms-run").addEventListener("click",showSelection);
+for(const id of ["ms-task","ms-models","ms-confirm"])$(id).addEventListener("change",()=>{
+  if(id==="ms-models")$("ms-confirm").checked=false;
+  $("ms-output").replaceChildren();
+});
+loadSelection().catch(()=>{$("ms-output").textContent="INSUFFICIENT_EVIDENCE — verified snapshot unavailable";});
 function render(){
   document.documentElement.lang=lang;$("language").textContent=lang==="ja"?"EN":"日本語";
   for(const n of document.querySelectorAll("[data-ja][data-en]"))n.textContent=n.dataset[lang];
   if(!data)return;
   const stats=$("stats");stats.replaceChildren(...[[data.practices.length,tr("推奨事項","Practices")],[data.sources.length,tr("公式情報源","Sources")],[data.targets.length,tr("対象","Targets")]].map(([v,t])=>{const n=el("div",undefined,"stat");n.append(el("strong",String(v)),el("span",t));return n;}));
   $("version").textContent="v"+data.version+" · Registry "+data.registry_sha256.slice(0,12);
-  filters();list();
+  filters();list();selectionOptions();$("ms-output").replaceChildren();
   const rows=data.targets.map(t=>[t.id,t.name]);options("compare-a",rows,"gpt-6.2-astra");options("compare-b",rows,"claude-sonnet-5.5");comparison();
   profileOptions("gen");profileOptions("audit");
   $("source-list").replaceChildren(...data.sources.map(s=>{const n=el("article");n.append(el("h3",s.publisher+" · "+s.id),el("p",s.kind+" · "+s.target+" · "+s.checked,"muted"),link(s.url,s.url));return n;}));
