@@ -9,8 +9,9 @@ Agent Compass provides three portable, independently installable Agent Skills:
 | agent-compass-model-selection | Evidence-gated model candidates | SKILL.md |
 
 APM supports manifestless single-skill subdirectories. Install any independently;
-the specialist links to the same public references and does not require the
-general skill to be installed. No separate apm.yml, plugin.json, runtime
+the instruction-file specialist links to the shared public references, and
+the model-selection specialist uses its separate evidence registry. Neither
+requires the general skill to be installed. No separate apm.yml, plugin.json, runtime
 script, dependency or MCP server is needed in any package.
 
 Official APM documentation:
@@ -56,7 +57,15 @@ local references and absence of scripts/dependencies. This is static contract
 validation, not actual APM installation or harness runtime discovery.
 To verify the installed APM version, use a disposable authorized consumer
 project, inspect the lockfile and expected deployed files (four for the
-general skill, one for the specialist), then invoke the general skill for a
-read-only model/harness lookup and the specialist for an instruction audit.
-These are suggested consumer checks, not prerequisites to publish packages. No consumer repository is modified
+general skill, one for each specialist). For each installed package, exercise
+its intended task:
+
+| Skill | Read-only consumer check |
+| --- | --- |
+| agent-compass | Request exact model/harness guidance and check cited practice IDs and sources. |
+| agent-compass-agents-md | Request an instruction-file audit without modifying the input. |
+| agent-compass-model-selection | Request candidates for an exact registered task and confirmed available model IDs; check manifest file size/digest and primary sources. Repeat with unconfirmed constraints and expect INSUFFICIENT_EVIDENCE; comparison remains NOT_COMPARABLE. |
+
+Actual APM installation and harness invocation are not established by the
+repository package tests. These are suggested consumer checks, not prerequisites to publish packages. No consumer repository is modified
 by Agent Compass CI.
