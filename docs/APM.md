@@ -1,16 +1,17 @@
 # APM distribution / APMによるSkill配布
 
-Agent Compass provides two portable, independently installable Agent Skills:
+Agent Compass provides three portable, independently installable Agent Skills:
 
 | Skill | Purpose | Package |
 | --- | --- | --- |
 | agent-compass | General model/harness best practices for relevant development, prompting, reasoning, context, tools, verification, configuration and migration tasks | SKILL.md + three reference files |
 | agent-compass-agents-md | Explicit instruction-file design, improvement and audit | SKILL.md |
+| agent-compass-model-selection | Evidence-gated model candidates | SKILL.md |
 
-APM supports manifestless single-skill subdirectories. Install either or both;
+APM supports manifestless single-skill subdirectories. Install any independently;
 the specialist links to the same public references and does not require the
 general skill to be installed. No separate apm.yml, plugin.json, runtime
-script, dependency or MCP server is needed in either package.
+script, dependency or MCP server is needed in any package.
 
 Official APM documentation:
 - https://microsoft.github.io/apm/consumer/manage-dependencies/
@@ -23,6 +24,7 @@ From an authorized consumer project, select the actual harness:
 apm install yohi/agent-compass/skills/agent-compass --target opencode
 # Optional standalone instruction-file specialization:
 apm install yohi/agent-compass/skills/agent-compass-agents-md --target opencode
+apm install yohi/agent-compass/skills/agent-compass-model-selection --target opencode
 # Or --target codex / claude / gemini / cursor / copilot as appropriate.
 ```
 
@@ -35,6 +37,7 @@ dependencies:
     - yohi/agent-compass/skills/agent-compass#<reviewed-commit-sha>
     # Optional:
     - yohi/agent-compass/skills/agent-compass-agents-md#<reviewed-commit-sha>
+    - yohi/agent-compass/skills/agent-compass-model-selection#<reviewed-commit-sha>
 ```
 
 Merge that entry into the existing consumer manifest, not replace it.

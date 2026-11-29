@@ -11,6 +11,7 @@ import agent_exports
 import auditor
 import compass
 import generator
+import model_selection
 
 ROOT = Path(__file__).resolve().parent
 ASSETS = ("index.html", "style.css", "app.js", "audit.js")
@@ -33,6 +34,7 @@ def build(output):
     sources, targets, practices = compass.load_registry()
     data = generator.load_generation(targets, practices)
     rules = auditor.load_rules(practices)
+    selection = model_selection.snapshot(model_selection.load())
     output = Path(output)
     # Exclusive directory creation. No cleanup or overwrite of arbitrary paths.
     output.mkdir(exist_ok=False)
@@ -59,7 +61,7 @@ def build(output):
                 "audit": {"advisory_line_count": rules["advisory_line_count"],
                           "rules": rules["rules"], "max_bytes": auditor.MAX_INPUT_BYTES,
                           "max_findings": auditor.MAX_FINDINGS},
-                "profiles": profiles}
+                "profiles": profiles, "model_selection": selection}
     write_json(output / "data.json", metadata)
     agent_exports.export(output, metadata)
     (output / ".nojekyll").touch()

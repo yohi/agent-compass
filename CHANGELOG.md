@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.12.0 — Unreleased
+
+- Separate evidence-first model selection registry, deterministic conditional-candidate gate, CLI, static API, portal filter and standalone Skill. No model ranking, invented scores, automatic routing or changes to Best Practices adoption.
+
 ## 0.11.0 — Unreleased
 
 - Broaden agent-compass to task-relevant LLM/harness best practices and add standalone agent-compass-agents-md. Share the existing registry and public references, without duplicate practices, runtime dependencies or implicit project changes.

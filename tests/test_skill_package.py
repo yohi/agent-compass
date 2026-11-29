@@ -12,6 +12,7 @@ class SkillPackageTests(unittest.TestCase):
             "agent-compass": {"SKILL.md", "references/usage.md",
                               "references/selection-rules.md", "references/evidence-policy.md"},
             "agent-compass-agents-md": {"SKILL.md"},
+            "agent-compass-model-selection": {"SKILL.md"},
         }
         self.assertEqual(set(p.name for p in root.iterdir()), set(expected))
         self.assertEqual({k: set(v) for k, v in agent_exports.SKILL_PACKAGES.items()}, expected)

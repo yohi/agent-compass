@@ -13,7 +13,7 @@
 <body>
 <header class="top"><div class="shell top-inner">
   <a class="brand" href="./"><span class="mark" aria-hidden="true">✳</span> Agent Compass</a>
-  <nav aria-label="Sections"><a href="#library" data-ja="ナレッジ" data-en="Library">ナレッジ</a><a href="#compare" data-ja="比較" data-en="Compare">比較</a><a href="#generator">Generator</a><a href="#auditor">Auditor</a><a href="#sources" data-ja="根拠" data-en="Sources">根拠</a></nav>
+  <nav aria-label="Sections"><a href="#library" data-ja="ナレッジ" data-en="Library">ナレッジ</a><a href="#compare" data-ja="比較" data-en="Compare">比較</a><a href="#model-selection" data-ja="モデル選択" data-en="Model selection">モデル選択</a><a href="#generator">Generator</a><a href="#auditor">Auditor</a><a href="#sources" data-ja="根拠" data-en="Sources">根拠</a></nav>
   <button id="language" type="button" aria-label="Switch language">EN</button>
 </div></header>
 <main class="shell">
@@ -21,7 +21,7 @@
     <p class="eyebrow">EVIDENCE FIRST · LIVING REGISTRY</p>
     <h1 data-ja="AI駆動開発の、確かな指針。" data-en="Grounded guidance for AI-driven development.">AI駆動開発の、確かな指針。</h1>
     <p class="lead" data-ja="公式資料に基づくモデル・エージェント別のベストプラクティス。推奨事項と実測結果を区別し、必要な指示だけを選ぶ。" data-en="Official-source guidance for coding agents and models. Separate recommendations from measured outcomes and select only relevant instructions.">公式資料に基づくモデル・エージェント別のベストプラクティス。推奨事項と実測結果を区別し、必要な指示だけを選ぶ。</p>
-    <div class="links"><a href="./llms.txt">llms.txt</a><a href="./llms.ja.txt">llms.txt (JA)</a><a href="./api/v1/manifest.json">Static API</a><a href="./skills/agent-compass/SKILL.md">Agent Skill</a><a href="./skills/agent-compass-agents-md/SKILL.md">AGENTS.md Skill</a></div>
+    <div class="links"><a href="./llms.txt">llms.txt</a><a href="./llms.ja.txt">llms.txt (JA)</a><a href="./api/v1/manifest.json">Static API</a><a href="./skills/agent-compass/SKILL.md">Agent Skill</a><a href="./skills/agent-compass-agents-md/SKILL.md">AGENTS.md Skill</a><a href="./skills/agent-compass-model-selection/SKILL.md">Model Selection Skill</a></div>
     <div id="stats" class="stats"></div><p id="version" class="muted"></p>
     <p id="status" role="status" aria-live="polite" class="muted">Loading registry…</p>
   </section>
@@ -40,6 +40,19 @@
     <p class="eyebrow">02 / COMPARISON</p><h2 data-ja="対象別の推奨事項を比較" data-en="Compare registered guidance">対象別の推奨事項を比較</h2>
     <p class="muted" data-ja="登録済みの指針を並べて表示します。性能ランキング・互換性評価ではありません。" data-en="Compare registered guidance, not performance rankings or compatibility.">登録済みの指針を並べて表示します。性能ランキング・互換性評価ではありません。</p>
     <div class="two"><div><label><span data-ja="対象 A" data-en="Target A">対象 A</span><select id="compare-a"></select></label><div id="compare-out-a" class="compare-list"></div></div><div><label><span data-ja="対象 B" data-en="Target B">対象 B</span><select id="compare-b"></select></label><div id="compare-out-b" class="compare-list"></div></div></div>
+  </section>
+  <section id="model-selection" class="section">
+    <p class="eyebrow">MODEL SELECTION / EVIDENCE FIRST</p>
+    <h2 data-ja="タスク別モデル選択" data-en="Task-based model selection">タスク別モデル選択</h2>
+    <p data-ja="公式根拠に基づく試験候補のみ。順位・性能保証・自動切替なし。" data-en="Source-supported starting candidates only. No ranking, performance guarantee or switching.">公式根拠に基づく試験候補のみ。順位・性能保証・自動切替なし。</p>
+    <div class="two">
+      <label><span data-ja="タスク" data-en="Task">タスク</span><select id="ms-task"></select></label>
+      <label><span data-ja="利用可能な正確なモデルID（複数選択可）" data-en="Exact available models (multiple selection)">利用可能な正確なモデルID（複数選択可）</span><select id="ms-models" multiple size="6"></select></label>
+    </div>
+    <label><span><input id="ms-confirm" type="checkbox"> <span data-ja="選択した全モデルのProvider・Harness・必要機能・予算・利用権限を確認済み" data-en="I confirmed provider, harness, required features, budget and access for all selected models">選択した全モデルのProvider・Harness・必要機能・予算・利用権限を確認済み</span></span></label>
+    <button id="ms-run" type="button" class="primary" disabled data-ja="根拠を確認" data-en="Check evidence">根拠を確認</button>
+    <div id="ms-output" aria-live="polite"></div>
+    <p><a href="./api/v1/model-selection.json">Evidence registry (JSON)</a> · <a href="https://github.com/yohi/agent-compass/blob/master/docs/MODEL_SELECTION.md">Policy</a></p>
   </section>
   <section id="generator" class="section">
     <p class="eyebrow">03 / TOOLKIT</p><h2>AGENTS.md Generator</h2>
