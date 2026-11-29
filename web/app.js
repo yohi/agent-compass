@@ -150,7 +150,7 @@ function showSelection(){
 }
 $("ms-run").addEventListener("click",showSelection);
 for(const id of ["ms-task","ms-models","ms-confirm"])$(id).addEventListener("change",()=>{
-  if(id==="ms-models")$("ms-confirm").checked=false;
+  if(id==="ms-models"||id==="ms-task")$("ms-confirm").checked=false;
   $("ms-output").replaceChildren();
 });
 loadSelection().catch(()=>{$("ms-output").textContent="INSUFFICIENT_EVIDENCE — verified snapshot unavailable";});

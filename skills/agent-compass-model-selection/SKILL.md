@@ -26,9 +26,10 @@ unregistered sources or family inheritance as selection evidence.
    exact task and exact confirmed available model ID. The evidence inspection
    and expiry dates must contain today's UTC date. Never infer a match from
    similar task names. If constraints, dates, identity or evidence are unknown,
-   return INSUFFICIENT_EVIDENCE for that model. Read the linked primary source
-   at the recorded locator to verify material guidance; if removed, changed,
-   inaccessible or contradictory, withhold the affected candidate.
+   return INSUFFICIENT_EVIDENCE for that model. For either local or remote
+   selection, read the linked primary source at the recorded locator to verify
+   material guidance; if removed, changed, inaccessible or contradictory,
+   withhold the affected candidate. A CLI result alone is not live verification.
 4. Report CONDITIONAL candidates as starting points, with model/family,
    evidence ID, publisher, URL, locator, effort if recorded, conditions and
    limitations. No score, ranking, winner or best-model claim. Comparison is
