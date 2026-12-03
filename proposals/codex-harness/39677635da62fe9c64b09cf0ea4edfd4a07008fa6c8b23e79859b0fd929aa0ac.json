@@ -1,0 +1,65 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "8ea566eb8dee33463ed6480cad5d6c87aa4c41eb",
+  "chunk_cursor": 14395,
+  "identity": "39677635da62fe9c64b09cf0ea4edfd4a07008fa6c8b23e79859b0fd929aa0ac",
+  "model": "gemini-3.6-flash",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 2587,
+        "chunk_normalized_line": 34,
+        "quote_length": 109,
+        "quote_sha256": "85554d080825d8809b14ad72714dcd7529f32fff9415cf1b40d8f70da8a773ab"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Encode explicit architectural principles into the repository and run recurring cleanup background tasks to prevent code drift and technical debt accumulation.",
+        "evidence": [
+          "codex-harness"
+        ],
+        "ja": "リポジトリに明確な原則を直接記述し、コードの乖離や技術的負債の蓄積を防ぐために定期的な自動クリーンアップタスクを実行する。",
+        "local_eval": "not_verified",
+        "reason": "Continuous automated cleanup guided by repository rules prevents AI code drift and maintains long-term code health.",
+        "scope": "Codex repository maintenance and continuous refactoring workflow.",
+        "status": "candidate",
+        "target": "codex"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1031,
+        "chunk_normalized_line": 14,
+        "quote_length": 94,
+        "quote_sha256": "dfd07b9b448e88f7a18ff8c7afc7010bd3bbfa08875d4c92ea1f120bb21496ba"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Treat agent failures as systemic signals to identify missing tools, guardrails, or documentation and feed them back into the repository.",
+        "evidence": [
+          "codex-harness"
+        ],
+        "ja": "エージェントの失敗をシステムのシグナルとして捉え、不足しているツール、ガードレール、ドキュメントを特定してリポジトリに還元する。",
+        "local_eval": "not_verified",
+        "reason": "Addressing agent struggles by improving repository tooling and documentation prevents recurring errors.",
+        "scope": "Agent failure analysis and developer experience feedback loops.",
+        "status": "candidate",
+        "target": "codex"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "1af7c6b078f1e824c653356b0c09106859b8a246ba7ba1a583ac7f8c77fe59ba",
+  "source_id": "codex-harness",
+  "source_sha256": "190b62bcd924e6c61d2609c7ac237bdff0a521b1f09e42869aa626e5603f7e1f",
+  "source_url": "https://openai.com/index/harness-engineering/"
+}
