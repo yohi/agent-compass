@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "8ea566eb8dee33463ed6480cad5d6c87aa4c41eb",
+  "chunk_cursor": 0,
+  "identity": "70ddfb78ea07713202e998758812c7094ed9907488771a1b0366335b39bf73fd",
+  "model": "gemini-3.8-flash",
+  "origin": "initial",
+  "partial_source": false,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 3318,
+        "chunk_normalized_line": 25,
+        "quote_length": 83,
+        "quote_sha256": "99426f202e49e91bd7a969da61f102aca6c392174e55932bda679b03ea4b3261"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "tools",
+        "en": "When an MCP server needs to maintain state across calls in a stateless transport, mint an explicit handle from a tool and have the model pass it back as an argument.",
+        "evidence": [
+          "mcp"
+        ],
+        "ja": "ステートレスなトランスポート上でMCPサーバーが呼び出し間の状態を保持する必要がある場合、ツールから明示的なハンドルを発行し、モデルに引数として後続の呼び出しへ渡させます。",
+        "local_eval": "not_verified",
+        "reason": "Explicit handles in tool arguments let models thread state transparently between stateless server instances without relying on transport-level sessions.",
+        "scope": "mcp/server/state-management",
+        "status": "candidate",
+        "target": "common"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 4749,
+        "chunk_normalized_line": 35,
+        "quote_length": 120,
+        "quote_sha256": "42c5181e7f0ee021e89742680069e2d6110d0ce62d69f0a00a42f45fe74ec6ea"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "security",
+        "en": "Validate the RFC 9207 iss parameter on the MCP client before redeeming an authorization code to prevent authorization-server mix-up attacks.",
+        "evidence": [
+          "mcp"
+        ],
+        "ja": "認可サーバーの混同攻撃を防ぐため、MCPクライアントは認可コードを引き換える前にRFC 9207のissパラメータを検証する必要があります。",
+        "local_eval": "not_verified",
+        "reason": "Validating the issuer parameter on OAuth clients closes an authorization-server mix-up security vulnerability.",
+        "scope": "mcp/client/oauth",
+        "status": "candidate",
+        "target": "common"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 4082,
+        "chunk_normalized_line": 30,
+        "quote_length": 65,
+        "quote_sha256": "c919fadc3fd8d27885e845d8fac41c3c05cd86a3efd42d55cc0c9f82b7f18531"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "integration",
+        "en": "Include Mcp-Method and Mcp-Name HTTP headers on streamable requests so gateways, rate limiters, and WAFs can route and meter traffic without parsing JSON payloads.",
+        "evidence": [
+          "mcp"
+        ],
+        "ja": "ゲートウェイやレートリミッター、WAFがJSONペイロードを解析せずにトラフィックのルーティングや計測を行えるよう、ストリーマブルなHTTPリクエストにMcp-MethodおよびMcp-Nameヘッダーを含めます。",
+        "local_eval": "not_verified",
+        "reason": "Header-based metadata enables infrastructure components to perform routing and authorization directly at the transport layer.",
+        "scope": "mcp/http/headers",
+        "status": "candidate",
+        "target": "common"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "66166ccd99d11f24e67f6aad0d90110ab8fa9ce9dfcabf42c3537cec434dcf24",
+  "source_id": "mcp",
+  "source_sha256": "aea07dba71447cbe041745493402b62ba68e7fb6a7057733eff970f0f50b8112",
+  "source_url": "https://blog.modelcontextprotocol.io/posts/2026-07-28/"
+}
