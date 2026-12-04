@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "8ea566eb8dee33463ed6480cad5d6c87aa4c41eb",
+  "chunk_cursor": 13980,
+  "identity": "ad2c76bb94d0e040973e93a885a0e3431108d150a32a5bc0e26ab439d1ede564",
+  "model": "gemini-3.8-flash",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 10448,
+        "chunk_normalized_line": 37,
+        "quote_length": 80,
+        "quote_sha256": "11aa12bd87a0b945dca506daaf84d9170fc4e4deb08859e5458c432e62b6c0cf"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "tools",
+        "en": "Implement tolerant tool-call handling in the harness by accepting unambiguous letter case mismatches or returning an is_error tool_result specifying the exact expected name.",
+        "evidence": [
+          "sonnet55-guide"
+        ],
+        "ja": "ハーネス側で大文字小文字の曖昧さのない不一致を許容するか、正確な名前を指定したis_errorのtool_resultを返してモデルに自己修正させる。",
+        "local_eval": "not_verified",
+        "reason": "Claude Sonnet 5.5 occasionally calls declared tools or parameters with letter case variations, which can be safely accepted or prompted for quick self-correction.",
+        "scope": "Harness tool dispatcher and error handling.",
+        "status": "candidate",
+        "target": "claude-sonnet-5.5"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 8008,
+        "chunk_normalized_line": 25,
+        "quote_length": 95,
+        "quote_sha256": "9c3ab17005fca4db8c85bb6cd61adca158881af956f493e880a2c00bda42afd7"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "security",
+        "en": "Deliver mid-turn user input as a user message after tool results rather than placing user text inside a tool_result block, avoiding false indirect injection warnings.",
+        "evidence": [
+          "sonnet55-guide"
+        ],
+        "ja": "間接プロンプトインジェクションの誤検知を防ぐため、途中入力のユーザーテキストをtool_result内に含めず、tool_result群の後のユーザーメッセージとして渡す。",
+        "local_eval": "not_verified",
+        "reason": "Placing user instructions inside tool_result blocks frequently causes safety classifiers to treat genuine user messages as untrusted injection attempts.",
+        "scope": "Harness message formatting during multi-turn agent execution.",
+        "status": "candidate",
+        "target": "claude-sonnet-5.5"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 642,
+        "chunk_normalized_line": 2,
+        "quote_length": 113,
+        "quote_sha256": "a29bbebbe41c397bb790f69eac5624a0ddc8d84b262f6d263297689ecc22146e"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "completion",
+        "en": "Treat any structured output response with stop_reason set to max_tokens as failed and retry, even if the output text contains valid JSON.",
+        "evidence": [
+          "sonnet55-guide"
+        ],
+        "ja": "構造化出力時にstop_reasonがmax_tokensとなった応答は、テキスト内に有効なJSONが含まれていても失敗とみなして再試行する。",
+        "local_eval": "not_verified",
+        "reason": "At low and medium effort, thinking may consume max_tokens before completing clean output, necessitating a retry with sufficient token budget.",
+        "scope": "Structured output parsing and retry handling.",
+        "status": "candidate",
+        "target": "claude-sonnet-5.5"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "07e140cb7ef68e0dc54e5795c8fb9e1cc61817cd76c9d4fd550816683578ef51",
+  "source_id": "sonnet55-guide",
+  "source_sha256": "1e67b6c18f73af84e1e0715ac469a63758b674dbe89707b740cf6443954f74d7",
+  "source_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5"
+}
