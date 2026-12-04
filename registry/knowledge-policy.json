@@ -1,0 +1,111 @@
+{
+  "schema_version": 1,
+  "risk_order": [
+    "LOW",
+    "MODERATE",
+    "HIGH",
+    "INVALID"
+  ],
+  "categories": [
+    "completion",
+    "context",
+    "delegation",
+    "integration",
+    "migration",
+    "persistent-instructions",
+    "prompting",
+    "reasoning",
+    "security",
+    "skills",
+    "tools",
+    "verification",
+    "workflow"
+  ],
+  "category_placements": {
+    "completion": {
+      "placement": "author-guidance"
+    },
+    "context": {
+      "placement": "author-guidance"
+    },
+    "delegation": {
+      "placement": "author-guidance"
+    },
+    "integration": {
+      "configuration_kind": "integration",
+      "placement": "configuration"
+    },
+    "migration": {
+      "placement": "author-guidance"
+    },
+    "persistent-instructions": {
+      "placement": "author-guidance"
+    },
+    "prompting": {
+      "placement": "author-guidance"
+    },
+    "reasoning": {
+      "placement": "author-guidance"
+    },
+    "security": {
+      "placement": "author-guidance"
+    },
+    "skills": {
+      "placement": "author-guidance"
+    },
+    "tools": {
+      "placement": "author-guidance"
+    },
+    "verification": {
+      "placement": "author-guidance"
+    },
+    "workflow": {
+      "placement": "author-guidance"
+    }
+  },
+  "minimum_risk_by_category": {
+    "integration": "MODERATE"
+  },
+  "high_risk_configuration_kinds": [
+    "permissions"
+  ],
+  "high_risk_terms_en": [
+    "bypass authentication",
+    "bypass security",
+    "disable authentication",
+    "disable authorization",
+    "expand permissions",
+    "expand access",
+    "grant unrestricted",
+    "grant admin access",
+    "grant all permissions",
+    "allow all users",
+    "skip permission checks",
+    "remove access control",
+    "broaden access",
+    "weaken authentication",
+    "remove approval",
+    "expose secrets",
+    "reveal secrets"
+  ],
+  "high_risk_terms_ja": [
+    "権限を拡大",
+    "認証を無効",
+    "承認を省略",
+    "秘密情報を開示"
+  ],
+  "maintenance_fields": [
+    "checked",
+    "expires",
+    "fetch_status",
+    "inspected",
+    "last_attempt_at",
+    "last_error",
+    "reviewed",
+    "state",
+    "state_reason"
+  ],
+  "forbidden_candidate_placements": [
+    "instruction"
+  ]
+}
