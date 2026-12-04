@@ -148,7 +148,13 @@ class Control(TypedDict):
     pipeline_mode: str
 
 
-class DecisionReceipt(TypedDict, total=False):
+class ReceiptPointer(TypedDict):
+    issue_number: int
+    comment_id: int
+    receipt_sha256: str
+
+
+class DecisionReceipt(TypedDict):
     schema_version: int
     kind: str
     repository: str
@@ -175,24 +181,29 @@ class DecisionReceipt(TypedDict, total=False):
     control_epoch: int
 
 
-class MaintenanceReceipt(TypedDict, total=False):
+class MaintenanceReceipt(TypedDict):
     schema_version: int
     kind: str
+    repository: str
     candidate_id: str
     revision_digest: str
-    observation_id: str
+    evidence_digest: str
+    context_digest: str
+    policy_identity: str
+    master_sha: str
+    workflow_path: str
+    workflow_blob_sha: str
+    run_id: int
+    run_attempt: int
+    job_id: int
+    control_epoch: int
     operation_kind: str
+    observation_id: str
     fetch_status: str
+    prior_decision_pointer: ReceiptPointer | None
     source_sha256: str | None
     locator_digest: str | None
     reason: str
-
-
-class ReceiptPointer(TypedDict):
-    issue_number: int
-    comment_id: int
-    receipt_sha256: str
-
 
 class BatchPlan(TypedDict, total=False):
     schema_version: int
@@ -201,6 +212,76 @@ class BatchPlan(TypedDict, total=False):
     items: list[dict]
     expected_tree: str
     policy_identity: str
+
+
+class StateAttempt(TypedDict):
+    reservation_id: str
+    candidate_id: str | None
+    kind: str
+    provider: str
+    model: str
+    purpose: str
+    role: str | None
+    reserved_at: str
+    status: str
+
+
+class CuratorBudget(TypedDict):
+    day_utc: str
+    month_utc: str
+    daily: int
+    monthly: int
+    last_request: int
+    blocked: list[str]
+    reconciliation_required: bool
+
+
+class ExtractorBudget(TypedDict):
+    day_pacific: str
+    usage: dict[str, int]
+    last_request: int
+    blocked: list[str]
+    reconciliation_required: bool
+
+
+class KnowledgeBudgets(TypedDict):
+    curator: CuratorBudget
+    extractor: ExtractorBudget
+
+
+class LegacyDisposition(TypedDict):
+    candidate_pr: int | None
+    candidate_state: str | None
+    curation_pr: int | None
+    curation_state: str | None
+    practice_id: str | None
+    disposition: str
+
+
+class MigrationReport(TypedDict):
+    adopted_identities: int
+    closed_unadopted: int
+    imported_advisory_attempts: int
+    curator_reconciliation_required: bool
+    extractor_reconciliation_required: bool
+
+
+class KnowledgeMigration(TypedDict):
+    identity_map: dict[str, str]
+    legacy_dispositions: dict[str, LegacyDisposition]
+    closed_unadopted: list[str]
+    source_cursors: dict[str, dict]
+    legacy_attempts: list[str]
+    report: MigrationReport
+
+
+class KnowledgeState(TypedDict):
+    schema_version: int
+    candidates: dict[str, Candidate]
+    attempts: dict[str, StateAttempt]
+    batches: dict[str, dict]
+    budgets: KnowledgeBudgets
+    migration: KnowledgeMigration
 
 
 _TOP_LEVEL_FIELDS = frozenset(Candidate.__annotations__)
