@@ -347,6 +347,13 @@ def payload_for(row, prompt):
     return p
 
 
+def parse_provider_content(content, limit=MAX_RESPONSE):
+    """Pure parser for a provider's JSON content, reusable without a provider call."""
+    require(isinstance(content, str), "response_content")
+    require(len(content.encode("utf-8")) <= limit, "response_size")
+    return adoption.parse_json(content, limit)
+
+
 def call_model(row, key, prompt):
     with stage("model_http_response", row=row):
         data = http_json(ENDPOINTS[row["provider"]] + "/chat/completions", key, payload_for(row, prompt))
@@ -365,7 +372,7 @@ def call_model(row, key, prompt):
         if not isinstance(content, str):
             raise InvalidAnswer("response_content")
         try:
-            return adoption.parse_json(content, 24000)
+            return parse_provider_content(content, 24000)
         except (ValueError, UnicodeError):
             raise InvalidAnswer("response_json") from None
     except (KeyError, TypeError, ValueError, IndexError):
