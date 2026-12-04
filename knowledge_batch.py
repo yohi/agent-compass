@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import re
+from datetime import date
 
 import auto_adoption
 import knowledge_domains
@@ -34,6 +35,59 @@ _REPLAN_ITEM_FIELDS = frozenset({
     "revision_digest", "receipt_sha256", "evidence_digest", "context_digest",
     "policy_identity", "receipt_master_sha", "receipt_workflow_blob_sha",
 })
+_SHARED_CONTEXT_FIELDS = (
+    "registry_sha256", "sources", "targets", "practices", "generation",
+    "audit", "selection_registry", "source_snapshots", "conflicts",
+    "today_utc", "context_digest", "policy_identity", "master_sha",
+    "workflow_blob_sha", "control_epoch",
+)
+
+
+def shared_context_complete(context: dict) -> bool:
+    """Check the required canonical registry and evidence snapshot envelope."""
+    if not isinstance(context, dict) or not set(_SHARED_CONTEXT_FIELDS) <= set(context):
+        return False
+    for field in (
+        "registry_sha256", "context_digest", "policy_identity",
+    ):
+        if not isinstance(context.get(field), str) \
+                or not _SHA256.fullmatch(context[field]):
+            return False
+    for field in ("master_sha", "workflow_blob_sha"):
+        if not isinstance(context.get(field), str) \
+                or not _GIT_SHA.fullmatch(context[field]):
+            return False
+    if type(context.get("control_epoch")) is not int \
+            or context["control_epoch"] < 1:
+        return False
+    if any(not isinstance(context.get(field), dict) for field in (
+        "sources", "targets", "practices", "generation", "audit",
+        "selection_registry", "source_snapshots",
+    )) or not isinstance(context.get("conflicts"), list):
+        return False
+    today = context.get("today_utc")
+    if not isinstance(today, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", today):
+        return False
+    try:
+        date.fromisoformat(today)
+    except ValueError:
+        return False
+    for source_id, snapshot in context["source_snapshots"].items():
+        if not isinstance(source_id, str) or not source_id \
+                or not isinstance(snapshot, dict) \
+                or set(snapshot) != {
+                    "sha256", "normalized_content", "complete", "final_url",
+                } \
+                or not isinstance(snapshot.get("normalized_content"), str) \
+                or type(snapshot.get("complete")) is not bool \
+                or not isinstance(snapshot.get("final_url"), str) \
+                or not snapshot["final_url"] \
+                or not isinstance(snapshot.get("sha256"), str) \
+                or not _SHA256.fullmatch(snapshot["sha256"]) \
+                or _sha256(snapshot["normalized_content"].encode("utf-8")) \
+                != snapshot["sha256"]:
+            return False
+    return True
 
 
 def _sha256(data: bytes) -> str:
@@ -749,7 +803,14 @@ def _validate_validation_snapshot(plan, base, head, endpoint, authority):
     contexts = snapshot.get("contexts")
     if not isinstance(contexts, dict):
         raise ValueError("batch_validation_contexts")
-    return snapshot, contexts
+    shared_context = snapshot.get("shared_context")
+    if not shared_context_complete(shared_context):
+        raise ValueError("batch_validation_shared_context")
+    if shared_context.get("master_sha") != base \
+            or shared_context.get("policy_identity") != plan.get("policy_identity") \
+            or shared_context.get("control_epoch") != plan.get("control_epoch"):
+        raise ValueError("batch_validation_shared_context_identity")
+    return snapshot, contexts, shared_context
 
 
 def validate_batch(
@@ -766,7 +827,7 @@ def validate_batch(
     authority_pair = _validation_authority(checked, base, authority)
     receipt_authority, _ = authority_pair
     try:
-        snapshot, contexts = _validate_validation_snapshot(
+        snapshot, contexts, shared_context = _validate_validation_snapshot(
             checked, base, head, endpoint, authority_pair,
         )
     except ValueError:
@@ -832,7 +893,7 @@ def validate_batch(
         candidate_contexts[candidate_id] = copy.deepcopy(candidate_context)
         candidates.append(candidate)
 
-    root_context = copy.deepcopy(candidate_contexts[candidates[0]["candidate_id"]])
+    root_context = copy.deepcopy(shared_context)
     root_context["receipts"] = wrappers
     root_context["candidate_contexts"] = candidate_contexts
     try:
@@ -856,7 +917,7 @@ def validate_batch(
     if snapshot["tree"] != checked["files"]:
         raise ValueError("batch_prepared_tree_mismatch")
     try:
-        final_snapshot, final_contexts = _validate_validation_snapshot(
+        final_snapshot, final_contexts, _final_shared_context = _validate_validation_snapshot(
             checked, base, head, endpoint, authority_pair,
         )
     except ValueError:
@@ -974,6 +1035,8 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
     """Plan complete dependency components without mutating the trusted context."""
     if not isinstance(ready, list) or not isinstance(context, dict):
         raise ValueError("batch_input")
+    if not shared_context_complete(context):
+        raise ValueError("batch_context")
     if type(limit) is not int or not 1 <= limit <= MAX_BATCH_CANDIDATES:
         raise ValueError("batch_limit")
     base = context.get("master_sha")

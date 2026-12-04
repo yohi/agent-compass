@@ -7,7 +7,7 @@ import knowledge_domains
 import knowledge_batch
 import model_selection
 from knowledge_types import canonical
-from knowledge_pipeline_fixtures import make_curator_result
+from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
 
 
 TODAY = "2026-12-04"
@@ -163,12 +163,19 @@ def _maintenance_case(*, status="VERIFIED_UNCHANGED", with_prior=True):
             },
             "verified_prior_decision_pointer": copy.deepcopy(prior),
         }
-    planning_context = {
-        "selection_registry": data,
+    planning_context = make_shared_context(
+        selection_registry=data,
+        source_snapshots={
+            source_id: copy.deepcopy(snapshot)
+            for candidate_context in candidate_contexts.values()
+            for source_id, snapshot in candidate_context["source_snapshots"].items()
+        },
+        today_utc=TODAY,
+    )
+    planning_context.update({
         "receipts": receipts,
         "candidate_contexts": candidate_contexts,
-        "today_utc": TODAY,
-    }
+    })
     source_evidence = [
         copy.deepcopy(row) for row in data["evidence"]
         if row["source"] == selection_source["id"]
@@ -440,17 +447,22 @@ class KnowledgeSelectionTests(unittest.TestCase):
 
     def test_batch_plans_authenticated_model_selection_admission(self):
         candidate, assessment_context, registry, receipt = _new_model_selection_candidate()
-        context = {
-            "master_sha": assessment_context["master_sha"],
-            "policy_identity": assessment_context["policy_identity"],
-            "control_epoch": assessment_context["control_epoch"],
-            "selection_registry": registry,
+        context = make_shared_context(
+            master_sha=assessment_context["master_sha"],
+            policy_identity=assessment_context["policy_identity"],
+            control_epoch=assessment_context["control_epoch"],
+            context_digest=assessment_context["context_digest"],
+            workflow_blob_sha=assessment_context["workflow_blob_sha"],
+            selection_registry=registry,
+            source_snapshots=assessment_context["source_snapshots"],
+            today_utc=TODAY,
+        )
+        context.update({
             "receipts": {candidate["candidate_id"]: receipt},
             "candidate_contexts": {
                 candidate["candidate_id"]: assessment_context,
             },
-            "today_utc": TODAY,
-        }
+        })
 
         plan = knowledge_batch.plan_batch([candidate], context)
 
@@ -467,11 +479,20 @@ class KnowledgeSelectionTests(unittest.TestCase):
             entry["candidate"] for entry in entries
             if entry["candidate"]["operation_kind"] != "SEMANTIC"
         ]
+        context.update(make_shared_context(
+            selection_registry=data,
+            master_sha="e" * 40,
+            policy_identity="d" * 64,
+            control_epoch=7,
+            practices={},
+            source_snapshots={
+                source_id: copy.deepcopy(snapshot)
+                for candidate_context in context["candidate_contexts"].values()
+                for source_id, snapshot in candidate_context["source_snapshots"].items()
+            },
+            today_utc=TODAY,
+        ))
         context.update({
-            "master_sha": "e" * 40,
-            "policy_identity": "d" * 64,
-            "control_epoch": 7,
-            "practices": {},
             "maintenance_observations": {
                 entry["candidate"]["candidate_id"]: entry["observation"]
                 for entry in entries

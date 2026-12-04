@@ -112,6 +112,31 @@ def _registry():
     return sources, targets, practices, generation, audit
 
 
+def make_shared_context(**overrides):
+    sources, targets, practices, generation, audit = _registry()
+    context = {
+        "registry_sha256": "1" * 64,
+        "sources": sources,
+        "targets": targets,
+        "practices": practices,
+        "generation": generation,
+        "audit": audit,
+        "selection_registry": compass.read_json(
+            compass.ROOT / "registry/model-selection.json",
+        ),
+        "source_snapshots": {},
+        "conflicts": [],
+        "today_utc": "2026-12-04",
+        "context_digest": "c" * 64,
+        "policy_identity": "d" * 64,
+        "master_sha": "e" * 40,
+        "workflow_blob_sha": "f" * 40,
+        "control_epoch": 7,
+    }
+    context.update(copy.deepcopy(overrides))
+    return context
+
+
 def make_context(candidate, *, complete=True, final_url=None):
     sources, targets, practices, generation, audit = _registry()
     source = sources[candidate["source_id"]]
@@ -137,7 +162,11 @@ def make_context(candidate, *, complete=True, final_url=None):
         "practices": practices,
         "generation": generation,
         "audit": audit,
+        "selection_registry": compass.read_json(
+            compass.ROOT / "registry/model-selection.json",
+        ),
         "source_snapshots": {candidate["source_id"]: snapshot},
+        "conflicts": [],
         "today_utc": "2026-12-04",
     }
 

@@ -109,6 +109,16 @@ def batch_fixture(count=3, *, blocked=(), dependencies=None):
     return candidates, context
 
 
+def shared_batch_context(context):
+    fields = (
+        "registry_sha256", "sources", "targets", "practices", "generation",
+        "audit", "selection_registry", "source_snapshots", "conflicts",
+        "today_utc", "context_digest", "policy_identity", "master_sha",
+        "workflow_blob_sha", "control_epoch",
+    )
+    return {field: copy.deepcopy(context[field]) for field in fields}
+
+
 def persisted_batch(plan, **fields):
     record = {"schema_version": 1}
     for key in (
@@ -208,6 +218,7 @@ def valid_validation_snapshot(plan, context, *, head="b" * 40):
         "tree": plan["files"],
         "base_tree": base_tree,
         "head_tree": head_tree,
+        "shared_context": shared_batch_context(context),
         "contexts": validation_contexts(context),
     }
 
@@ -498,6 +509,7 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
             "tree": plan["files"],
             "base_tree": base_tree,
             "head_tree": head_tree,
+            "shared_context": shared_batch_context(context),
             "contexts": validation_contexts(context),
         }
         endpoint.current_batch_head = "b" * 40
@@ -537,6 +549,54 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
                 knowledge_batch.validate_batch(
                     plan, plan["base"], "b" * 40, endpoint, batch_authority(plan)
                 )
+
+    def test_validation_requires_complete_shared_context_separate_from_candidates(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        endpoint = BatchEndpoint()
+        endpoint.snapshot = valid_validation_snapshot(plan, context)
+        endpoint.snapshot.pop("shared_context")
+        endpoint.current_batch_head = "b" * 40
+
+        with patch(
+            "knowledge_batch.authenticate_receipt",
+            return_value=context["receipts"][candidates[0]["candidate_id"]]["decision"],
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "batch_validation_shared_context",
+            ):
+                knowledge_batch.validate_batch(
+                    plan, plan["base"], "b" * 40, endpoint, batch_authority(plan),
+                )
+
+    def test_validation_materializes_against_shared_context_not_candidate_binding(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        endpoint = BatchEndpoint()
+        endpoint.snapshot = valid_validation_snapshot(plan, context)
+        candidate_id = candidates[0]["candidate_id"]
+        binding_fields = {
+            "verified_evidence", "evidence_digest", "context_digest",
+            "policy_identity", "master_sha", "workflow_blob_sha",
+            "control_epoch",
+        }
+        endpoint.snapshot["contexts"][candidate_id] = {
+            key: copy.deepcopy(value)
+            for key, value in context["candidate_contexts"][candidate_id].items()
+            if key in binding_fields
+        }
+        endpoint.snapshot["contexts"][candidate_id]["candidate_state"] = "BATCHED"
+        endpoint.current_batch_head = "b" * 40
+
+        with patch(
+            "knowledge_batch.authenticate_receipt",
+            return_value=context["receipts"][candidate_id]["decision"],
+        ):
+            result = knowledge_batch.validate_batch(
+                plan, plan["base"], "b" * 40, endpoint, batch_authority(plan),
+            )
+
+        self.assertTrue(result["valid"])
 
     def test_replan_reauthenticates_receipt_at_its_original_base(self):
         candidates, context = batch_fixture(1)
@@ -797,6 +857,7 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
             "tree": plan["files"],
             "base_tree": base_tree,
             "head_tree": head_tree,
+            "shared_context": shared_batch_context(context),
             "contexts": validation_contexts(context),
         }
         endpoint.current_batch_head = "b" * 40
@@ -868,6 +929,7 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
             "tree": plan["files"],
             "base_tree": base_tree,
             "head_tree": head_tree,
+            "shared_context": shared_batch_context(context),
             "contexts": validation_contexts(context),
         }
         authority = batch_authority(plan)

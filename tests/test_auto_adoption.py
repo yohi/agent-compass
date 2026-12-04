@@ -65,6 +65,167 @@ class AutoAdoptionTests(unittest.TestCase):
                 a.run(a.REPO, self.master, {"KNOWLEDGE_ADOPTION_MODE": "conservative"}, "workflow_run")
             gh.assert_not_called()
 
+    def test_workflow_run_verifies_exact_advisory_run_attempt_and_evaluator_job(self):
+        run = {
+            "id": 900,
+            "workflow_id": 501,
+            "name": "Independent adoption advisory",
+            "path": ".github/workflows/advisory.yml",
+            "run_attempt": 2,
+            "event": "schedule",
+            "status": "completed",
+            "conclusion": "success",
+            "head_branch": "master",
+            "head_sha": self.master,
+            "repository": {"full_name": a.REPO},
+            "head_repository": {"full_name": a.REPO},
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+        }
+        jobs = {
+            "total_count": 1,
+            "jobs": [{
+                "id": 901,
+                "run_id": 900,
+                "run_attempt": 2,
+                "head_sha": self.master,
+                "name": "advisory",
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [{
+                    "name": "Evaluate public candidate PRs",
+                    "status": "completed",
+                    "conclusion": "success",
+                }],
+            }],
+        }
+        env = {
+            "KNOWLEDGE_ADOPTION_MODE": "conservative",
+            "UPSTREAM_BRANCH": "master",
+            "UPSTREAM_REPO": a.REPO,
+            "UPSTREAM_CONCLUSION": "success",
+            "UPSTREAM_RUN_ID": "900",
+            "UPSTREAM_RUN_ATTEMPT": "2",
+            "UPSTREAM_WORKFLOW_ID": "501",
+            "UPSTREAM_EVENT": "schedule",
+            "UPSTREAM_HEAD_SHA": self.master,
+            "UPSTREAM_REPOSITORY": a.REPO,
+        }
+        calls = []
+
+        def gh(*args):
+            calls.append(args)
+            path = args[-1]
+            if path == f"{self.endpoint}/actions/runs/900":
+                return run
+            if path == f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100":
+                return jobs
+            if path == f"{self.endpoint}/pulls?state=open&base=master&per_page=100":
+                return [[]]
+            self.fail(f"unexpected GitHub API call: {path}")
+
+        with patch.object(a, "gh", side_effect=gh), \
+                patch.object(adoption, "current_ref", return_value=self.master):
+            result = a.run(a.REPO, self.master, env, "workflow_run")
+
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            [call[-1] for call in calls],
+            [
+                f"{self.endpoint}/actions/runs/900",
+                f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100",
+                f"{self.endpoint}/pulls?state=open&base=master&per_page=100",
+            ],
+        )
+
+    def test_workflow_run_rejects_untrusted_upstream_identity_or_job(self):
+        run = {
+            "id": 900,
+            "workflow_id": 501,
+            "name": "Independent adoption advisory",
+            "path": ".github/workflows/advisory.yml",
+            "run_attempt": 2,
+            "event": "schedule",
+            "status": "completed",
+            "conclusion": "success",
+            "head_branch": "master",
+            "head_sha": self.master,
+            "repository": {"full_name": a.REPO},
+            "head_repository": {"full_name": a.REPO},
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+        }
+        jobs = {
+            "total_count": 1,
+            "jobs": [{
+                "id": 901,
+                "run_id": 900,
+                "run_attempt": 2,
+                "head_sha": self.master,
+                "name": "advisory",
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [{
+                    "name": "Evaluate public candidate PRs",
+                    "status": "completed",
+                    "conclusion": "success",
+                }],
+            }],
+        }
+        cases = (
+            ("workflow id", lambda r, _j: r.update(workflow_id=502)),
+            ("workflow path", lambda r, _j: r.update(path=".github/workflows/other.yml")),
+            ("run attempt", lambda r, _j: r.update(run_attempt=1)),
+            ("event", lambda r, _j: r.update(event="pull_request")),
+            ("actor", lambda r, _j: r.update(actor={"login": "attacker"})),
+            ("triggering actor", lambda r, _j: r.update(
+                triggering_actor={"login": "attacker"},
+            )),
+            ("evaluator conclusion", lambda _r, j: j["jobs"][0]["steps"][0].update(
+                conclusion="failure",
+            )),
+            ("evaluator missing", lambda _r, j: j["jobs"][0].update(steps=[])),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                selected_run = copy.deepcopy(run)
+                selected_jobs = copy.deepcopy(jobs)
+                mutate(selected_run, selected_jobs)
+                env = {
+                    "KNOWLEDGE_ADOPTION_MODE": "conservative",
+                    "UPSTREAM_BRANCH": "master",
+                    "UPSTREAM_REPO": a.REPO,
+                    "UPSTREAM_CONCLUSION": "success",
+                    "UPSTREAM_RUN_ID": "900",
+                    "UPSTREAM_RUN_ATTEMPT": "2",
+                    "UPSTREAM_WORKFLOW_ID": "501",
+                    "UPSTREAM_EVENT": "schedule",
+                    "UPSTREAM_HEAD_SHA": self.master,
+                    "UPSTREAM_REPOSITORY": a.REPO,
+                }
+                calls = []
+
+                def gh(*args):
+                    calls.append(args[-1])
+                    if args[-1] == f"{self.endpoint}/actions/runs/900":
+                        return selected_run
+                    if args[-1] == (
+                        f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100"
+                    ):
+                        return selected_jobs
+                    self.fail(f"unexpected API call after invalid upstream: {args[-1]}")
+
+                with patch.object(a, "gh", side_effect=gh), \
+                        patch.object(adoption, "current_ref", return_value=self.master), \
+                        self.assertRaisesRegex(ValueError, "upstream_"):
+                    a.run(a.REPO, self.master, env, "workflow_run")
+                expected_calls = [f"{self.endpoint}/actions/runs/900"]
+                if name in {"evaluator conclusion", "evaluator missing"}:
+                    expected_calls.append(
+                        f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100",
+                    )
+                self.assertEqual(calls, expected_calls)
+
     def test_registry_base_identity(self):
         with patch.object(a, "gh", side_effect=[{"behind_by": 0, "status": "ahead"}] +
                           [{"type": "file", "sha": "same"}]*10):

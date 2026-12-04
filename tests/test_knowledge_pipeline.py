@@ -9,9 +9,11 @@ import auto_adoption
 import knowledge_pipeline
 import knowledge_batch
 import knowledge_domains
+import knowledge_state
 from knowledge_state import GitStateBackend, InMemoryStore, empty_state
 from knowledge_types import canonical, revision_digest
 from knowledge_pipeline_fixtures import make_candidate, make_context, make_curator_result
+from test_knowledge_receipts import ReceiptEndpoint
 
 
 REPOSITORY = "yohi/agent-compass"
@@ -61,10 +63,27 @@ def pipeline_context(epoch=7):
         "control_epoch": epoch,
         "context_digest": "c" * 64,
         "policy_identity": "d" * 64,
-        "sources": [],
+        "sources": {},
+        "targets": {},
+        "practices": {},
+        "generation": {},
+        "audit": {},
+        "selection_registry": {},
+        "source_snapshots": {},
+        "today_utc": "2026-12-05",
         "evidence": [],
         "conflicts": [],
     }
+
+
+def shared_pipeline_context(context):
+    fields = (
+        "registry_sha256", "sources", "targets", "practices", "generation",
+        "audit", "selection_registry", "source_snapshots", "conflicts",
+        "today_utc", "context_digest", "policy_identity", "master_sha",
+        "workflow_blob_sha", "control_epoch",
+    )
+    return {field: copy.deepcopy(context[field]) for field in fields}
 
 
 class Clock:
@@ -127,6 +146,12 @@ class PipelineEndpoint:
             "github_app_id": 15368,
             "github_app_slug": "github-actions",
         }
+
+
+class ReceiptPipelineEndpoint(PipelineEndpoint, ReceiptEndpoint):
+    def __init__(self, **kwargs):
+        PipelineEndpoint.__init__(self, **kwargs)
+        ReceiptEndpoint.__init__(self)
 
 
 def publish_maintenance(endpoint, candidate, observation, context, authority):
@@ -270,6 +295,7 @@ class BatchPipelineEndpoint(PipelineEndpoint):
             "tree": copy.deepcopy(self.plan["files"]),
             "base_tree": base_tree,
             "head_tree": head_tree,
+            "shared_context": shared_pipeline_context(self.context),
             "contexts": contexts,
         }
 
@@ -424,6 +450,28 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(store.commit_calls, 0)
         self.assertEqual(endpoint.snapshot_calls, 0)
+
+    def test_incomplete_shared_context_denies_before_provider_effects(self):
+        endpoint = PipelineEndpoint()
+        endpoint.snapshot["context"].pop("practices")
+        store = CountingStore()
+        calls = []
+
+        result = knowledge_pipeline.run(
+            "assisted",
+            store,
+            {
+                "discover_candidates": lambda *_: calls.append("discover") or [],
+                "fetch_source": lambda *_: calls.append("fetch"),
+                "curate": lambda *_: calls.append("curate"),
+            },
+            endpoint,
+            Clock(),
+        )
+
+        self.assertEqual(result["status"], "CONTEXT_STALE")
+        self.assertEqual(calls, [])
+        self.assertEqual(store.commit_calls, 0)
 
     def test_state_ref_update_is_fenced_after_commit_creation(self):
         endpoint = FencedGitEndpoint()
@@ -596,6 +644,38 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["suppressed"], 0)
         self.assertTrue(result["held_candidate_ids"])
 
+    def test_maintenance_receipt_authenticates_with_candidate_observation_bindings(self):
+        endpoint = ReceiptPipelineEndpoint(sources=[source("fixture-source")])
+        store = CountingStore()
+
+        def maintain(candidate, observation, context, _store, receipt_endpoint, _clock, authority):
+            receipt = knowledge_domains.maintenance_receipt(
+                candidate, observation, context, authority,
+            )
+            pointer = knowledge_state.publish_receipt(
+                receipt, receipt_endpoint, authority,
+            )
+            endpoint.attest(receipt)
+            return {"candidate": copy.deepcopy(candidate), "pointer": pointer}
+
+        result = knowledge_pipeline.run(
+            "assisted",
+            store,
+            {
+                "discover_candidates": lambda *_: [],
+                "fetch_source": lambda *_: {
+                    "status": "UNAVAILABLE",
+                    "error": "network_or_io_error",
+                },
+                "maintain": maintain,
+            },
+            endpoint,
+            Clock(),
+        )
+
+        self.assertEqual(result["suppressed"], 1)
+        self.assertEqual(result["receipts"][0]["kind"], "MAINTENANCE")
+
     def test_due_source_limit_carries_unprocessed_sources(self):
         endpoint = PipelineEndpoint(sources=[source(f"source-{n:02d}") for n in range(12)])
         result = knowledge_pipeline.run(
@@ -646,7 +726,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.snapshot["context"]["candidate_contexts"] = contexts
         for field in (
             "sources", "targets", "practices", "generation", "audit",
-            "source_snapshots", "today_utc",
+            "selection_registry", "source_snapshots", "today_utc",
         ):
             endpoint.snapshot["context"][field] = copy.deepcopy(
                 contexts[accepted["candidate_id"]][field],

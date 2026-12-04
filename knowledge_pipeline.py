@@ -22,6 +22,12 @@ REPOSITORY = "yohi/agent-compass"
 MASTER_REF = "refs/heads/master"
 CONTROL_PATH = "registry/knowledge-control.json"
 WRITER_GROUP = "agent-compass-knowledge-writer"
+WRITER_GROUPS = (
+    "agent-compass-knowledge-maintenance",
+    "agent-compass-advisory",
+    "agent-compass-adoption",
+    WRITER_GROUP,
+)
 MAX_CONTROL_BYTES = 4096
 GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -219,6 +225,9 @@ def _legacy_runtime_from_environment():
         "upstream_conclusion": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_CONCLUSION"),
         "upstream_head_branch": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_BRANCH"),
         "upstream_repository": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY"),
+        "upstream_verified": (
+            os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED") == "true"
+        ),
     }
 
 
@@ -379,6 +388,7 @@ def authorize_mutation(control, expected_epoch, operation, runtime):
             and runtime.get("upstream_conclusion") == "success"
             and runtime.get("upstream_head_branch") == "master"
             and runtime.get("upstream_repository") == REPOSITORY
+            and runtime.get("upstream_verified") is True
         )
         return (
             (current["writer_authority"], current["pipeline_mode"])
@@ -603,32 +613,49 @@ def attestation_identity_matches(actual, expected):
 
 
 def drain_writer_runs(endpoint, *, owner, actor, triggering_actor):
-    """Cancel active/queued shared writers, then reconcile each run's effects."""
+    """Cancel and reconcile active/queued shared and pre-cutover writers."""
     if owner != "yohi" or actor != owner or triggering_actor != owner:
         return {"status": "DENIED", "runs": []}
-    try:
-        rows = endpoint.list_writer_runs(WRITER_GROUP)
-    except Exception:
-        return {"status": "DRAIN_REQUIRED", "runs": []}
-    if not isinstance(rows, list):
-        return {"status": "DRAIN_REQUIRED", "runs": []}
     active_statuses = {"queued", "pending", "in_progress", "requested", "waiting"}
-    active = sorted({
-        row["id"] for row in rows
-        if isinstance(row, dict) and type(row.get("id")) is int
-        and row.get("status") in active_statuses
-    })
+    active_ids = set()
+    for group in WRITER_GROUPS:
+        try:
+            rows = endpoint.list_writer_runs(group)
+        except Exception:
+            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+        if not isinstance(rows, list):
+            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+        for row in rows:
+            if isinstance(row, dict) and row.get("status") in active_statuses:
+                if type(row.get("id")) is not int or row["id"] <= 0:
+                    return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+                active_ids.add(row["id"])
+    active = sorted(active_ids)
     try:
         for run_id in active:
             endpoint.cancel_run(run_id)
-        after = endpoint.list_writer_runs(WRITER_GROUP)
     except Exception:
         return {"status": "DRAIN_REQUIRED", "runs": active}
-    if not isinstance(after, list) or any(
-        row.get("id") in active and row.get("status") in active_statuses
-        for row in after if isinstance(row, dict)
-    ):
-        return {"status": "DRAIN_REQUIRED", "runs": active}
+    for group in WRITER_GROUPS:
+        try:
+            after = endpoint.list_writer_runs(group)
+        except Exception:
+            return {"status": "DRAIN_REQUIRED", "runs": active}
+        if not isinstance(after, list):
+            return {"status": "DRAIN_REQUIRED", "runs": active}
+        remaining = [
+            row for row in after
+            if isinstance(row, dict) and row.get("status") in active_statuses
+        ]
+        if remaining:
+            remaining_ids = {
+                row["id"] for row in remaining
+                if type(row.get("id")) is int and row["id"] > 0
+            }
+            return {
+                "status": "DRAIN_REQUIRED",
+                "runs": sorted(set(active) | remaining_ids),
+            }
     reconciled = []
     for run_id in active:
         try:
@@ -674,6 +701,7 @@ def _context_matches_control(context, control, runtime):
         and SHA256.fullmatch(context["policy_identity"]) is not None
         and isinstance(context.get("registry_sha256"), str)
         and SHA256.fullmatch(context["registry_sha256"]) is not None
+        and knowledge_batch.shared_context_complete(context)
     )
 
 
@@ -738,6 +766,10 @@ def _maintenance_candidate_context(
         "verified_prior_decision_pointer": deepcopy(
             observation.get("prior_decision_pointer"),
         ),
+        "observation_id": observation.get("observation_id"),
+        "operation_kind": observation.get("operation_kind"),
+        "source_sha256": observation.get("source_sha256"),
+        "locator_digest": observation.get("locator_digest"),
         "today_utc": today,
     })
     if isinstance(source, dict):
@@ -1098,9 +1130,17 @@ def run(mode, store, providers, endpoint, clock):
                     continue
                 authority = _receipt_authority(providers, endpoint, control, runtime)
                 fenced_endpoint = _FencedEndpoint(endpoint, control["epoch"], runtime)
+                maintenance_context = _maintenance_candidate_context(
+                    context,
+                    candidate,
+                    item["observation"],
+                    source_row,
+                    fetched,
+                    today,
+                )
                 try:
                     maintenance_result = maintainer(
-                        candidate, item["observation"], context,
+                        candidate, item["observation"], maintenance_context,
                         _FencedStore(store, endpoint, control["epoch"], runtime),
                         fenced_endpoint, clock, authority or {},
                     )
@@ -1110,7 +1150,7 @@ def run(mode, store, providers, endpoint, clock):
                     candidate,
                     maintenance_result,
                     item["observation"],
-                    context,
+                    maintenance_context,
                     fenced_endpoint,
                     authority or {},
                 )
@@ -1149,16 +1189,7 @@ def run(mode, store, providers, endpoint, clock):
                     maintenance_observations[candidate["candidate_id"]] = deepcopy(
                         item["observation"],
                     )
-                    candidate_contexts[candidate["candidate_id"]] = (
-                        _maintenance_candidate_context(
-                            context,
-                            candidate,
-                            item["observation"],
-                            source_row,
-                            fetched,
-                            today,
-                        )
-                    )
+                    candidate_contexts[candidate["candidate_id"]] = maintenance_context
                     result["ready_candidate_ids"].append(candidate["candidate_id"])
                 else:
                     result["held_candidate_ids"].append(candidate["candidate_id"])

@@ -182,6 +182,25 @@ class KnowledgeCutoverTests(unittest.TestCase):
             runtime("legacy", legacy_enabled=True),
         ))
 
+    def test_workflow_run_auto_adoption_requires_verified_upstream_attempt(self):
+        current = control("legacy", "manual")
+        upstream = runtime("legacy", owner=False)
+        upstream.update({
+            "event": "workflow_run",
+            "upstream_workflow": "Independent adoption advisory",
+            "upstream_conclusion": "success",
+            "upstream_head_branch": "master",
+            "upstream_repository": REPOSITORY,
+        })
+
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+        verified = dict(upstream, upstream_verified=True)
+        self.assertTrue(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", verified,
+        ))
+
     def test_epoch_changed_before_reserve_inference_write_or_merge_denies_effect(self):
         current = control("pipeline", "assisted")
         endpoint = ControlEndpoint(current)
@@ -436,6 +455,10 @@ class KnowledgeCutoverTests(unittest.TestCase):
         })
         current = control("legacy", "manual")
 
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+        upstream["upstream_verified"] = True
         self.assertTrue(knowledge_pipeline.authorize_mutation(
             current, current["epoch"], "legacy_auto_adoption", upstream,
         ))
@@ -575,6 +598,61 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(result["status"], "DRAINED")
         self.assertEqual(result["runs"], [11, 12])
 
+    def test_drain_reconciles_runs_from_legacy_and_shared_writer_groups(self):
+        legacy_groups = {
+            "agent-compass-knowledge-maintenance": [
+                {"id": 21, "status": "queued"},
+            ],
+            "agent-compass-advisory": [
+                {"id": 22, "status": "in_progress"},
+            ],
+            "agent-compass-adoption": [
+                {"id": 23, "status": "waiting"},
+            ],
+            WRITER_GROUP: [
+                {"id": 24, "status": "pending"},
+            ],
+        }
+
+        class Runs:
+            def __init__(self):
+                self.groups = []
+                self.cancelled = []
+                self.reconciled = []
+
+            def list_writer_runs(self, group):
+                self.groups.append(group)
+                return legacy_groups[group]
+
+            def cancel_run(self, run_id):
+                self.cancelled.append(run_id)
+                for rows in legacy_groups.values():
+                    for row in rows:
+                        if row["id"] == run_id:
+                            row["status"] = "completed"
+                            row["conclusion"] = "cancelled"
+
+            def reconcile_run_effects(self, run_id):
+                self.reconciled.append(run_id)
+                return {"status": "RECONCILED", "run_id": run_id}
+
+        endpoint = Runs()
+        result = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+        )
+
+        expected_groups = {
+            "agent-compass-knowledge-maintenance",
+            "agent-compass-advisory",
+            "agent-compass-adoption",
+            WRITER_GROUP,
+        }
+        self.assertEqual(set(endpoint.groups), expected_groups)
+        self.assertEqual(endpoint.cancelled, [21, 22, 23, 24])
+        self.assertEqual(endpoint.reconciled, [21, 22, 23, 24])
+        self.assertEqual(result["status"], "DRAINED")
+        self.assertEqual(result["runs"], [21, 22, 23, 24])
+
     def test_rollback_requires_owner_and_reconciled_reservations(self):
         stopped = control("stopped", "manual")
         rollback = runtime("rollback")
@@ -647,6 +725,21 @@ class KnowledgeCutoverTests(unittest.TestCase):
                 self.assertIn(operation, text)
                 self.assertIn("KNOWLEDGE_CONTROL_ENABLED", text)
                 self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+
+    def test_auto_adopt_workflow_passes_upstream_run_identity_for_api_verification(self):
+        text = (ROOT / ".github/workflows/auto-adopt.yml").read_text(
+            encoding="utf-8",
+        )
+        for field in (
+            "workflow_run.id",
+            "workflow_run.run_attempt",
+            "workflow_run.workflow_id",
+            "workflow_run.event",
+            "workflow_run.head_sha",
+            "workflow_run.repository.full_name",
+        ):
+            with self.subTest(field=field):
+                self.assertIn("${{ github.event." + field + " }}", text)
 
     def test_monitor_and_committed_pages_continue_while_stopped(self):
         stopped = control("stopped", "manual")

@@ -9,7 +9,7 @@ import knowledge_batch
 import knowledge_domains
 from knowledge_policy import assess
 from knowledge_types import canonical
-from knowledge_pipeline_fixtures import make_curator_result
+from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
 
 
 INDEX_ID = "google-models"
@@ -118,11 +118,23 @@ def registration_plan_context(candidates, index, observed, registry=None):
         candidates[0]["candidate_id"]
     ]["sources"][index["id"]]
     return {
-        **base,
+        **make_shared_context(
+            sources=base["sources"],
+            targets=base["targets"],
+            practices=base["practices"],
+            source_snapshots={
+                index["id"]: {
+                    "sha256": observed["sha256"],
+                    "normalized_content": observed["normalized_content"],
+                    "complete": observed["complete"],
+                    "final_url": observed["final_url"],
+                },
+            },
+            today_utc="2026-12-04",
+        ),
         "registration_group": copy.deepcopy(candidates),
         "candidate_contexts": candidate_contexts,
         "receipts": receipts,
-        "today_utc": "2026-12-04",
     }
 
 
