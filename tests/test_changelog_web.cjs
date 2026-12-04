@@ -1,0 +1,247 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const {webcrypto, createHash} = require("node:crypto");
+
+const scriptPath = path.resolve(__dirname, "../web/changelog.js");
+const hasScript = fs.existsSync(scriptPath);
+test("the dedicated changelog client is present", () => {
+  assert.ok(hasScript, "web/changelog.js must be built with the portal");
+});
+
+if (hasScript) {
+  const repo = "https://github.com/yohi/agent-compass";
+  const commit = "a".repeat(40);
+  const history = {
+    schema_version: 1,
+    history_complete: true,
+    latest_knowledge_update: "2026-12-04T12:00:00Z",
+    entries: [
+      {
+        id: "1".repeat(64),
+        timeline: "knowledge",
+        change_type: "added",
+        record_type: "practice",
+        record_id: "BP-001",
+        commit,
+        commit_utc: "2026-12-04T12:00:00Z",
+        summary: {
+          en: "<img src=x onerror=alert(1)> New practice",
+          ja: "新しいプラクティス",
+        },
+        source_links: [{
+          id: "fixture-source",
+          publisher: "Fixture",
+          url: "javascript:alert(1)",
+        }],
+        pull_request: null,
+      },
+      {
+        id: "2".repeat(64),
+        timeline: "software",
+        version: "0.12.0",
+        release_label: "Unreleased",
+        release_date: null,
+        summary: {en: "Offline changelog.", ja: "オフライン変更履歴。"},
+      },
+      {
+        id: "3".repeat(64),
+        timeline: "knowledge",
+        change_type: "updated",
+        record_type: "source",
+        record_id: "SRC-1",
+        commit: "b".repeat(40),
+        commit_utc: "2026-12-03T12:00:00Z",
+        summary: {en: "Source inspection metadata.", ja: "情報源の確認メタデータ。"},
+        source_links: [{
+          id: "fixture-source",
+          publisher: "Fixture",
+          url: "https://fixture.example/source",
+        }],
+        pull_request: {
+          number: 42,
+          url: repo + "/pull/42",
+        },
+      },
+    ],
+  };
+
+  class Element {
+    constructor(tag = "div") {
+      this.tagName = tag.toUpperCase();
+      this.children = [];
+      this.attrs = {};
+      this.handlers = {};
+      this.text = "";
+      this.type = "";
+      this.disabled = false;
+      this.tabIndex = tag === "button" ? 0 : -1;
+    }
+    get textContent() {
+      return this.text + this.children.map(child => child.textContent).join("");
+    }
+    set textContent(value) {
+      this.text = String(value);
+      this.children = [];
+    }
+    set innerHTML(_value) {
+      throw new Error("innerHTML is forbidden for changelog content");
+    }
+    append(...nodes) {
+      this.children.push(...nodes);
+    }
+    replaceChildren(...nodes) {
+      this.text = "";
+      this.children = nodes;
+    }
+    setAttribute(name, value) {
+      this.attrs[name] = String(value);
+    }
+    getAttribute(name) {
+      return this.attrs[name] ?? null;
+    }
+    addEventListener(name, callback) {
+      this.handlers[name] = callback;
+    }
+    fire(name) {
+      this.handlers[name]?.({currentTarget: this, target: this});
+    }
+    click() {
+      this.fire("click");
+    }
+  }
+
+  const textNode = text => {
+    const node = new Element("#text");
+    node.textContent = text;
+    return node;
+  };
+  const response = value => ({ok: true, json: async () => value});
+  const binary = value => ({ok: true, arrayBuffer: async () => value});
+  function countTag(node, tag) {
+    return (node.tagName === tag ? 1 : 0)
+      + node.children.reduce((count, child) => count + countTag(child, tag), 0);
+  }
+  function collect(node, tag, result = []) {
+    if (node.tagName === tag) result.push(node);
+    for (const child of node.children) collect(child, tag, result);
+    return result;
+  }
+  async function until(predicate) {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.fail("changelog page did not reach the expected state");
+  }
+
+  function harness({tamper = false} = {}) {
+    const nodes = new Map();
+    for (const id of [
+      "language", "filter-all", "filter-knowledge", "filter-software",
+      "changelog-status", "changelog-list",
+    ]) {
+      nodes.set(id, new Element(id.startsWith("filter-") || id === "language" ? "button" : "div"));
+    }
+    const raw = Buffer.from(JSON.stringify(history));
+    const manifest = {
+      schema_version: 1,
+      base_url: "https://yohi.github.io/agent-compass/",
+      files: {
+        "api/v1/changelog.json": {
+          bytes: raw.length,
+          sha256: tamper
+            ? "0".repeat(64)
+            : createHash("sha256").update(raw).digest("hex"),
+        },
+      },
+    };
+    const previous = new Map();
+    const appPath = scriptPath;
+    const previousModule = require.cache[appPath];
+    const fetch = url => {
+      if (url === "./api/v1/manifest.json") return Promise.resolve(response(manifest));
+      if (url === "./api/v1/changelog.json") return Promise.resolve(binary(raw));
+      throw new Error("unexpected network request: " + url);
+    };
+    const globals = {
+      document: {
+        getElementById: id => nodes.get(id) || new Element(),
+        createElement: tag => new Element(tag),
+        createTextNode: textNode,
+        documentElement: {lang: "en"},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      },
+      fetch,
+      crypto: webcrypto,
+    };
+    function cleanup() {
+      delete require.cache[appPath];
+      if (previousModule !== undefined) require.cache[appPath] = previousModule;
+      for (const [key, descriptor] of previous) {
+        if (descriptor === undefined) delete globalThis[key];
+        else Object.defineProperty(globalThis, key, descriptor);
+      }
+    }
+    try {
+      for (const [key, value] of Object.entries(globals)) {
+        previous.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
+        Object.defineProperty(globalThis, key, {
+          value, configurable: true, writable: true,
+        });
+      }
+      delete require.cache[appPath];
+      require(appPath);
+      return {nodes, cleanup};
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+
+  test("changelog filters, language toggle and untrusted content fail safely", async () => {
+    const h = harness();
+    try {
+      const list = h.nodes.get("changelog-list");
+      await until(() => list.children.length === 3);
+      assert.match(list.children[0].textContent, /New practice/);
+      assert.match(list.children[1].textContent, /Source inspection/);
+      assert.equal(countTag(list, "IMG"), 0);
+      assert.equal(
+        collect(list, "A").some(link => link.getAttribute("href")?.startsWith("javascript:")),
+        false,
+      );
+      assert.ok(collect(list, "A").some(
+        link => link.getAttribute("href") === repo + "/pull/42",
+      ));
+
+      const knowledge = h.nodes.get("filter-knowledge");
+      assert.equal(knowledge.tagName, "BUTTON");
+      assert.equal(knowledge.type, "button");
+      assert.equal(knowledge.tabIndex, 0);
+      knowledge.click();
+      assert.equal(list.children.length, 2);
+      assert.equal(knowledge.getAttribute("aria-pressed"), "true");
+      h.nodes.get("filter-software").click();
+      assert.equal(list.children.length, 1);
+      assert.match(list.textContent, /Offline changelog/);
+      h.nodes.get("language").click();
+      assert.match(list.textContent, /オフライン変更履歴/);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("manifest digest mismatch leaves the changelog empty", async () => {
+    const h = harness({tamper: true});
+    try {
+      await until(() => h.nodes.get("changelog-status").textContent.length > 0);
+      assert.equal(h.nodes.get("changelog-list").children.length, 0);
+      assert.match(h.nodes.get("changelog-status").textContent, /unavailable|取得できません/i);
+    } finally {
+      h.cleanup();
+    }
+  });
+}

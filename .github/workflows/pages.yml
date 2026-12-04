@@ -16,14 +16,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - run: python compass.py validate
       - run: python compass.py render --check
       - run: python -m unittest discover -s tests -v
-      - run: node --check web/app.js && node --test tests/test_web.cjs
+      - run: node --check web/app.js && node --check web/changelog.js && node --test tests/test_web.cjs tests/test_model_selection_web.cjs tests/test_changelog_web.cjs
       - run: python build_site.py --output _site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:

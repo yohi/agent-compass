@@ -214,6 +214,8 @@ class MaintenanceTests(unittest.TestCase):
 
     def test_portal_health(self):
         paths = health.ENDPOINTS
+        self.assertIn("changelog.html", paths)
+        self.assertIn("api/v1/changelog.json", paths)
         files = {p: p.encode() for p in paths}
         manifest = {"schema_version": 1, "base_url": health.BASE, "registry_sha256": "a"*64,
                     "files": {p: {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}

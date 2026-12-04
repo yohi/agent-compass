@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="description" content="Committed knowledge changes and software releases, with source and commit provenance.">
+  <title>Changelog — Agent Compass</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./changelog.js" defer></script>
+</head>
+<body>
+<header class="top"><div class="shell top-inner">
+  <a class="brand" href="./"><span class="mark" aria-hidden="true">✳</span> Agent Compass</a>
+  <nav aria-label="Sections">
+    <a href="./" data-ja="ポータルへ戻る" data-en="Portal home">ポータルへ戻る</a>
+    <a href="./api/v1/changelog.json">JSON</a>
+  </nav>
+  <button id="language" type="button" aria-label="Switch language">EN</button>
+</div></header>
+<main class="shell changelog-page">
+  <header class="changelog-heading">
+    <p class="eyebrow">COMMITTED RECORD · NO LIVE INFERENCE</p>
+    <h1 data-ja="変更履歴" data-en="Changelog">変更履歴</h1>
+    <p class="lead" data-ja="ナレッジの変更は信頼済みGit履歴から、ソフトウェアの変更はCHANGELOGから表示します。確認日は公開日ではありません。"
+       data-en="Knowledge changes come from trusted Git history; software changes come from CHANGELOG.md. Inspection dates are not publication dates.">ナレッジの変更は信頼済みGit履歴から、ソフトウェアの変更はCHANGELOGから表示します。確認日は公開日ではありません。</p>
+  </header>
+  <section class="changelog-controls" aria-labelledby="filter-title">
+    <h2 id="filter-title" class="visually-hidden" data-ja="履歴を絞り込む" data-en="Filter history">履歴を絞り込む</h2>
+    <div class="filter-buttons" role="group" aria-label="Changelog filter">
+      <button id="filter-all" type="button" aria-pressed="true" data-ja="すべて" data-en="All">すべて</button>
+      <button id="filter-knowledge" type="button" aria-pressed="false" data-ja="ナレッジ" data-en="Knowledge">ナレッジ</button>
+      <button id="filter-software" type="button" aria-pressed="false" data-ja="ソフトウェア" data-en="Software">ソフトウェア</button>
+    </div>
+    <p id="changelog-status" role="status" aria-live="polite" class="muted" data-ja="履歴を確認中…" data-en="Verifying history…">履歴を確認中…</p>
+  </section>
+  <ol id="changelog-list" class="changelog-list" aria-label="Committed changes"></ol>
+</main>
+<footer class="shell footer">
+  <a href="https://github.com/yohi/agent-compass">GitHub / yohi/agent-compass</a>
+  <span data-ja="根拠とコミットを確認してください。公開状態は別途検証が必要です。"
+        data-en="Inspect sources and commits. Publication status requires separate verification.">根拠とコミットを確認してください。公開状態は別途検証が必要です。</span>
+</footer>
+<noscript>JavaScript is required to verify and filter this history.</noscript>
+</body>
+</html>

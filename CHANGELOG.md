@@ -2,6 +2,8 @@
 
 ## 0.12.0 — Unreleased
 
+- Add deterministic knowledge history from trusted first-parent registry changes, separately from software versions, with committed-date provenance and explicit Unreleased labels.
+- Publish bilingual, manifest-verified changelog endpoints and full snapshot identities; do not infer publication time or invoke live inference.
 - Separate evidence-first model selection registry, deterministic conditional-candidate gate, CLI, static API, portal filter and standalone Skill. No model ranking, invented scores, automatic routing or changes to Best Practices adoption.
 - Align consumer and operator documentation with three standalone Skills, the independent model-selection registry, CLI/API usage and verification boundaries. No runtime changes.
 
