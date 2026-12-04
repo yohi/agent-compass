@@ -25,8 +25,10 @@ SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}\Z")
 VERSION_HEADING = re.compile(r"^##\s+(\S+)\s+—\s+(.+?)\s*$")
-PR_MERGE = re.compile(r"^Merge pull request #([1-9][0-9]*) from [^\s]+$")
-PR_SUFFIX = re.compile(r"^.+\(#([1-9][0-9]*)\)$")
+VERIFIED_PR_MERGES = {
+    "fd9c0a407d83ac2021007ca839f088dfac799b67": 4,
+    "2a34a53ca1a073d4bac07a1466474382ef5ed8c4": 17,
+}
 
 INSPECTION_FIELDS = {
     "checked", "inspected", "reviewed", "expires", "last_attempt_at", "last_error",
@@ -440,20 +442,8 @@ def _entry(repo, commit, parents, timestamp, record_type, ident, change_type,
         "pull_request": None,
     }
     if len(parents) > 1:
-        subject = _git(repo, "show", "-s", "--format=%s", commit).stdout.strip()
-        committer_email = _git(
-            repo, "show", "-s", "--format=%ce", commit,
-        ).stdout.strip().lower()
-        github_commit = (
-            committer_email == "noreply@github.com"
-            or committer_email.endswith("@users.noreply.github.com")
-        )
-        match = (
-            (PR_MERGE.fullmatch(subject) or PR_SUFFIX.fullmatch(subject))
-            if github_commit else None
-        )
-        if match:
-            number = int(match.group(1))
+        number = VERIFIED_PR_MERGES.get(commit)
+        if number is not None:
             entry["pull_request"] = {
                 "number": number,
                 "url": f"{REPOSITORY_URL}/pull/{number}",

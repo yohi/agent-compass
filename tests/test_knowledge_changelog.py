@@ -163,13 +163,8 @@ class KnowledgeChangelogTests(unittest.TestCase):
             "22 practices added in the latest knowledge commit.",
         )
         self.assertNotIn(feature, {entry["commit"] for entry in result["entries"]})
-        self.assertTrue(all(
-            entry["pull_request"] == {
-                "number": 17,
-                "url": "https://github.com/yohi/agent-compass/pull/17",
-            }
-            for entry in practice_additions
-        ))
+        self.assertTrue(all(entry["pull_request"] is None
+                            for entry in practice_additions))
         self.assertTrue(all(len(entry["id"]) == 64 for entry in practice_additions))
         self.assertTrue(all(entry["source_links"][0]["url"]
                             == "https://fixture.example/source"
@@ -194,6 +189,34 @@ class KnowledgeChangelogTests(unittest.TestCase):
             head = repo.head()
 
             result = changelog.history(repo.path, head)
+
+        row = next(entry for entry in result["entries"]
+                   if entry.get("record_id") == "BP-099")
+        self.assertIsNone(row["pull_request"])
+
+    def test_forged_github_merge_identity_does_not_create_pr_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline()
+            repo.git("checkout", "-q", "-b", "feature/fake-pr")
+            repo.write_json("registry/practices.json", [
+                practice("BP-000"), practice("BP-099"),
+            ])
+            repo.commit("Add practice", date="2026-12-02T12:00:00+00:00")
+            repo.git("checkout", "-q", "main")
+            repo.git(
+                "merge", "--no-ff", "feature/fake-pr",
+                "-m", "Merge pull request #99 from yohi/fake-pr",
+                date="2026-12-03T12:00:00+00:00",
+                env_overrides={
+                    "GIT_AUTHOR_NAME": "GitHub",
+                    "GIT_AUTHOR_EMAIL": "noreply@github.com",
+                    "GIT_COMMITTER_NAME": "GitHub",
+                    "GIT_COMMITTER_EMAIL": "noreply@github.com",
+                },
+            )
+
+            result = changelog.history(repo.path, repo.head())
 
         row = next(entry for entry in result["entries"]
                    if entry.get("record_id") == "BP-099")
