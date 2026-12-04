@@ -324,6 +324,103 @@
       "id": "BP-054",
       "placement": "configuration",
       "configuration_kind": "api-or-runtime"
+    },
+    {
+      "id": "BP-055",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-056",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-057",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-058",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-059",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-060",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-061",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-062",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-063",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-064",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-065",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-066",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-067",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-068",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-069",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-070",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-071",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-072",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-073",
+      "placement": "configuration",
+      "configuration_kind": "integration"
+    },
+    {
+      "id": "BP-074",
+      "placement": "configuration",
+      "configuration_kind": "api-or-runtime"
+    },
+    {
+      "id": "BP-075",
+      "placement": "author-guidance"
+    },
+    {
+      "id": "BP-076",
+      "placement": "configuration",
+      "configuration_kind": "integration"
     }
   ]
 }
