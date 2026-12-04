@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "8ea566eb8dee33463ed6480cad5d6c87aa4c41eb",
+  "chunk_cursor": 0,
+  "identity": "826de6e6ddaec8d7060d296a0fbd723f567c394f3e9492ffa4cb1a3126c6243f",
+  "model": "gemini-3.6-flash",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 2406,
+        "chunk_normalized_line": 15,
+        "quote_length": 101,
+        "quote_sha256": "919002d044ef233a76345eb91f02a5bab7d629a9c39828174cb44aa683585d4a"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "prompting",
+        "en": "Remove prompt instructions that request upfront planning, preambles, or status updates to prevent premature rollout termination.",
+        "evidence": [
+          "codex-prompting"
+        ],
+        "ja": "ローアウトの途中停止を防ぐため、事前計画や前置き、状況更新を要求するプロンプト指示を削除する。",
+        "local_eval": "not_verified",
+        "reason": "Prompting Codex models to output upfront plans or preambles during rollouts can cause them to halt before completing execution.",
+        "scope": "prompting",
+        "status": "candidate",
+        "target": "codex"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 9406,
+        "chunk_normalized_line": 59,
+        "quote_length": 70,
+        "quote_sha256": "312833e58abb450d7d859975d7c27d3c2a0c04e2236a41ff2509c02e7296b02c"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "tools",
+        "en": "Restrict tool call parallelization exclusively to multi_tool_use.parallel rather than custom scripting or alternative methods.",
+        "evidence": [
+          "codex-prompting"
+        ],
+        "ja": "スクリプトなどの独自手法を避け、ツール呼び出しの並行処理には multi_tool_use.parallel のみを指定する。",
+        "local_eval": "not_verified",
+        "reason": "Codex agents achieve optimal tool execution efficiency when parallelization is strictly routed through multi_tool_use.parallel.",
+        "scope": "tool-calling",
+        "status": "candidate",
+        "target": "codex"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 3710,
+        "chunk_normalized_line": 24,
+        "quote_length": 63,
+        "quote_sha256": "a7f7c0f6c366b49e3846faa7c92e574989381111ebb2c9ba8f7958ae5f6315a3"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "tools",
+        "en": "Avoid raw terminal commands when dedicated tools like file reading or searching exist for the task.",
+        "evidence": [
+          "codex-prompting"
+        ],
+        "ja": "ファイル読み込みや検索など専用ツールが存在する場合は、生シェルコマンドの使用を回避する。",
+        "local_eval": "not_verified",
+        "reason": "Directing the agent to prefer specialized tools over raw terminal execution improves reliability and task safety.",
+        "scope": "tool-selection",
+        "status": "candidate",
+        "target": "codex"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "df9f55a49cdc02c72357a66b30c35d69ccb1087dab3340c199ca8325e1fb3a59",
+  "source_id": "codex-prompting",
+  "source_sha256": "3bb028338f4c6035ee7e1c35a964f15f0e90a98b1e4ea350619134032316b2a4",
+  "source_url": "https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide"
+}
