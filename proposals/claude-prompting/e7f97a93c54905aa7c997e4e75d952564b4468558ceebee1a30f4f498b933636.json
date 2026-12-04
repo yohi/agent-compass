@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "8ea566eb8dee33463ed6480cad5d6c87aa4c41eb",
+  "chunk_cursor": 30608,
+  "identity": "e7f97a93c54905aa7c997e4e75d952564b4468558ceebee1a30f4f498b933636",
+  "model": "gemini-4-hydrogen",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1033,
+        "chunk_normalized_line": 2,
+        "quote_length": 139,
+        "quote_sha256": "5a3fdd6f6ebe7aae4def91f818bb065b4a53f8f426b1945d912b2472564131a1"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "reasoning",
+        "en": "Use adaptive thinking with output_config.effort instead of manual budget_tokens on Claude 4.6 and later models, calibrating effort via your own evaluations rather than converting token budgets.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "Claude 4.6以降のモデルでは手動のbudget_tokensの代わりにoutput_config.effortを伴うアダプティブ思考を使用し、トークン予算を換算するのではなく独自の評価でeffortを調整する。",
+        "local_eval": "not_verified",
+        "reason": "Current source guidance recommends migrating from extended thinking with budget_tokens to adaptive thinking and effort calibration for newer models, while BP-008 does not cover thinking mode selection.",
+        "scope": "Claude 4.6 and later models; Claude 4.5 and earlier models require budget_tokens.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 13165,
+        "chunk_normalized_line": 269,
+        "quote_length": 132,
+        "quote_sha256": "04b037962df531dd8d63299ee8ccfefa3cfcc96acb9d1084136cae7211c99bf3"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "verification",
+        "en": "Ask Claude to verify its answer against test criteria before finishing, except on Claude Opus 5 where carried-over verification instructions should be removed to avoid over-verification.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "終了前にテスト基準に照らして回答を検証するようClaudeに指示する。ただしClaude Opus 5では過剰検証を避けるため既存の検証指示を削除する。",
+        "local_eval": "not_verified",
+        "reason": "The source excerpt documents a concrete model-specific exception for self-verification on Claude Opus 5, matching BP-008's note that model-specific exceptions need separate records.",
+        "scope": "General Claude models for self-check prompting, with an explicit exception for Claude Opus 5.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 11194,
+        "chunk_normalized_line": 265,
+        "quote_length": 101,
+        "quote_sha256": "00712c5434f6606e41aa9db78d75aae38b26a48c510f02dac02980d5b7bed61b"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "integration",
+        "en": "Select response content blocks by type rather than position and reserve max_tokens headroom when using models where thinking is on by default or always on.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "思考がデフォルト有効または常時有効なモデルを利用する場合は、位置ではなくtypeでレスポンスのコンテンツブロックを選択し、max_tokensに十分な余裕を確保する。",
+        "local_eval": "not_verified",
+        "reason": "Responses from newer models with default or always-on thinking can start with thinking blocks, requiring type-based block selection and max_tokens headroom.",
+        "scope": "API integrations targeting models where thinking is on by default or always on even when the thinking parameter is omitted.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "b98b935e810ad8999ba5839a285b24fc69fb84ff1aaf79211e85a4c9acb8c71b",
+  "source_id": "claude-prompting",
+  "source_sha256": "c15a4b48fc888cb18646e0f37a0a03f62e818a4c1e1adead01de4c8d7643abe5",
+  "source_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices"
+}
