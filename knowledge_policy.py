@@ -751,6 +751,154 @@ def _semantic_source_update_assessment(candidate, decision, context, policy):
     return _result(risk, "READY", "authenticated_adopt")
 
 
+def _selection_evidence_assessment(candidate, decision, context, policy):
+    if candidate["operation_kind"] != "SEMANTIC" \
+            or candidate["type"] not in {
+                "SELECTION_EVIDENCE_ADD", "SELECTION_EVIDENCE_UPDATE",
+            }:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_operation_unsupported")
+    proposed = candidate["proposed"]
+    new_identity = candidate["type"] == "SELECTION_EVIDENCE_ADD" \
+        and set(proposed) == {
+        "model_record", "source_record", "evidence_record",
+    }
+    existing_identity = candidate["type"] == "SELECTION_EVIDENCE_UPDATE" \
+        and set(proposed) == {"source_record", "evidence_record"}
+    if not (new_identity or existing_identity):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_shape")
+    registry = context.get("selection_registry")
+    if not isinstance(registry, dict) or registry.get("schema_version") != 2:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_registry_missing")
+    try:
+        import model_selection
+
+        model_selection.validate(registry)
+        require_fields = model_selection.require_fields
+        model_record = proposed.get("model_record")
+        source_record = proposed["source_record"]
+        evidence_record = proposed["evidence_record"]
+        if model_record is not None:
+            require_fields(model_record, model_selection.RECORD_FIELDS_V1["models"],
+                           "selection model")
+        require_fields(source_record, model_selection.RECORD_FIELDS_V2["sources"], "selection source")
+        require_fields(evidence_record, model_selection.RECORD_FIELDS_V2["evidence"],
+                       "selection evidence")
+    except (ImportError, ValueError, TypeError, KeyError):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_schema")
+
+    model_id = candidate["target"]
+    source_id = candidate["source_id"]
+    models = {row["id"]: row for row in registry["models"]}
+    sources = {row["id"]: row for row in registry["sources"]}
+    if new_identity:
+        if model_id in models or source_id in sources \
+                or candidate["expected_record_digest"] is not None:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_identity")
+    else:
+        current_source = sources.get(source_id)
+        current_evidence = next(
+            (
+                row for row in registry["evidence"]
+                if row.get("id") == evidence_record.get("id")
+            ),
+            None,
+        )
+        if model_id not in models or current_source is None \
+                or current_evidence is None \
+                or candidate["expected_record_digest"] != _hash(current_evidence):
+            return _result(candidate["risk"], "OWNER_REQUIRED", "selection_record_changed")
+        if model_record is not None:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_shape")
+        if current_evidence.get("source") != source_id \
+                or current_evidence.get("model") != model_id \
+                or any(
+                    current_source.get(field) != source_record.get(field)
+                    for field in (
+                        "id", "publisher", "url", "model_ids", "kind",
+                        "trust_anchor_id", "observed_link",
+                    )
+                ):
+            return _result(candidate["risk"], "OWNER_REQUIRED", "selection_source_identity")
+
+    target = context.get("targets", {}).get(model_id) \
+        if isinstance(context.get("targets"), dict) else None
+    registered_model = model_record if new_identity else models.get(model_id)
+    if not isinstance(target, dict) or target.get("kind") != "model" \
+            or registered_model.get("id") != model_id \
+            or registered_model.get("name") != target.get("name"):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_model_unregistered")
+    if source_record.get("id") != source_id \
+            or source_record.get("kind") != "official_recommendation" \
+            or model_id not in source_record.get("model_ids", []):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_source_identity")
+    if evidence_record.get("source") != source_id \
+            or evidence_record.get("model") != model_id \
+            or evidence_record.get("kind") != "official_recommendation":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_evidence_identity")
+    if candidate["source_sha256"] is None or candidate["source_sha256"] \
+            != source_record.get("content_sha256") \
+            or evidence_record.get("source_sha256") != candidate["source_sha256"] \
+            or len(candidate["evidence"]) != 1 \
+            or candidate["evidence"][0]["source_id"] != source_id \
+            or candidate["evidence"][0]["source_sha256"] != candidate["source_sha256"] \
+            or evidence_record.get("evidence_locator") != candidate["evidence"][0]["locator"]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_evidence_binding")
+
+    today = context.get("today_utc")
+    if not isinstance(today, str) or source_record.get("inspected") != today \
+            or evidence_record.get("reviewed") != today:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_review_date")
+    if source_record.get("verification_state") != "ACTIVE" \
+            or source_record.get("last_error") is not None \
+            or source_record.get("last_attempt_at") is None \
+            or evidence_record.get("state") != "ACTIVE" \
+            or evidence_record.get("state_reason") is not None:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_not_verified")
+
+    new_registry = copy.deepcopy(registry)
+    if new_identity:
+        new_registry["models"].append(copy.deepcopy(model_record))
+        new_registry["sources"].append(copy.deepcopy(source_record))
+        new_registry["evidence"].append(copy.deepcopy(evidence_record))
+    else:
+        for index, row in enumerate(new_registry["sources"]):
+            if row["id"] == source_id:
+                new_registry["sources"][index] = copy.deepcopy(source_record)
+                break
+        for index, row in enumerate(new_registry["evidence"]):
+            if row["id"] == evidence_record["id"]:
+                new_registry["evidence"][index] = copy.deepcopy(evidence_record)
+                break
+    try:
+        model_selection.validate(new_registry)
+    except (ValueError, TypeError, KeyError):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_scope")
+    if _has_domain_conflict(candidate, context):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "unresolved_conflict")
+
+    if decision["verdict"] == "REJECT":
+        return _result(candidate["risk"], "REJECTED", "curator_rejected")
+    if decision["verdict"] == "OWNER_REQUIRED":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
+    risk_order = policy["risk_order"]
+    minimum = policy["minimum_risk_by_registration_type"]["SOURCE_UPDATE"]
+    risk = max(
+        (candidate["risk"], decision["semantic_risk"], minimum),
+        key=risk_order.index,
+    )
+    if risk == "INVALID":
+        return _result(risk, "REJECTED", "semantic_invalid")
+    if risk == "HIGH":
+        return _result(risk, "OWNER_REQUIRED", "high_risk")
+    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
+        return _result(risk, "RECOVERABLE", "exact_recuration_required")
+    if decision["verdict"] != "ADOPT":
+        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
+    if candidate["state"] != "CURATED":
+        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
+    return _result(risk, "READY", "authenticated_adopt")
+
+
 def assess(candidate: dict, receipt: dict, context: dict) -> dict:
     """Assess one candidate using the authenticated T3 result and trusted snapshots.
 
@@ -803,6 +951,11 @@ def assess(candidate: dict, receipt: dict, context: dict) -> dict:
         return _registration_assessment(value, decision, context, policy)
     if value["type"] == CandidateType.SOURCE_UPDATE:
         return _semantic_source_update_assessment(value, decision, context, policy)
+    if value["type"] in {
+        CandidateType.SELECTION_EVIDENCE_ADD,
+        CandidateType.SELECTION_EVIDENCE_UPDATE,
+    }:
+        return _selection_evidence_assessment(value, decision, context, policy)
     if value["type"] not in {
         CandidateType.PRACTICE_ADD, CandidateType.PRACTICE_UPDATE,
         CandidateType.PRACTICE_RETIRE,

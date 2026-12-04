@@ -1201,6 +1201,268 @@ def maintenance_receipt(
     return receipt
 
 
+def _selection_context_value(context, candidate, field):
+    values = context.get(field)
+    if not isinstance(values, dict) or candidate["candidate_id"] not in values:
+        raise ValueError("selection_" + field + "_missing")
+    return values[candidate["candidate_id"]]
+
+
+def _selection_assess(candidate, context):
+    from model_selection import validate
+
+    registry = context.get("selection_registry")
+    if not isinstance(registry, dict) or registry.get("schema_version") != 2:
+        raise ValueError("selection_registry_missing")
+    validate(registry)
+    receipt = _selection_context_value(context, candidate, "receipts")
+    candidate_context = _candidate_context(
+        context, candidate["candidate_id"],
+    )
+    result = assess(candidate, receipt, candidate_context)
+    if result["disposition"] != "READY":
+        raise ValueError("selection_candidate_not_ready:" + result["reason"])
+    return registry, candidate_context
+
+
+def _selection_record_index(rows, candidate, *, source_field):
+    expected = candidate.get("expected_record_digest")
+    if not isinstance(expected, str):
+        raise ValueError("selection_record_digest_missing")
+    matches = [
+        index for index, row in enumerate(rows)
+        if row.get(source_field) == candidate["source_id"]
+        and hashlib.sha256(canonical(row)).hexdigest() == expected
+    ]
+    if len(matches) != 1:
+        raise ValueError("selection_record_changed")
+    return matches[0]
+
+
+def _apply_selection_maintenance(registry, candidate, candidate_context):
+    proposed = candidate["proposed"]
+    if candidate["type"] == "SOURCE_UPDATE":
+        rows = registry["sources"]
+        matches = [
+            index for index, row in enumerate(rows)
+            if row["id"] == candidate["source_id"]
+        ]
+        if len(matches) != 1:
+            raise ValueError("selection_source_missing")
+        row = rows[matches[0]]
+        allowed = {
+            "verification_state", "content_sha256", "inspected", "expires",
+            "last_attempt_at", "last_error", "checked",
+        }
+        if not set(proposed) or not set(proposed) <= allowed:
+            raise ValueError("selection_source_maintenance_fields")
+        for field in allowed - {"checked"}:
+            if field in proposed:
+                row[field] = copy.deepcopy(proposed[field])
+        return
+
+    if candidate["type"] != "SELECTION_EVIDENCE_UPDATE":
+        raise ValueError("selection_candidate_type")
+    rows = registry["evidence"]
+    index = _selection_record_index(rows, candidate, source_field="source")
+    row = rows[index]
+    if row.get("model") != candidate["target"]:
+        raise ValueError("selection_evidence_target")
+    allowed = {
+        "state", "state_reason", "reviewed", "last_attempt_at", "last_error",
+    }
+    if not set(proposed) or not set(proposed) <= allowed:
+        raise ValueError("selection_evidence_maintenance_fields")
+    for field in ("state", "state_reason", "reviewed"):
+        if field in proposed:
+            row[field] = copy.deepcopy(proposed[field])
+    # T6 uses SUPPRESSED as an operation disposition. The v2 registry keeps
+    # the narrower evidence-state enum and records the reason as STALE.
+    if row.get("state") == "SUPPRESSED":
+        row["state"] = "STALE"
+
+
+def _apply_selection_add(registry, candidate):
+    proposed = candidate["proposed"]
+    new_identity = set(proposed) == {
+        "model_record", "source_record", "evidence_record",
+    }
+    existing_identity = set(proposed) == {"source_record", "evidence_record"}
+    if not (new_identity or existing_identity):
+        raise ValueError("selection_add_shape")
+    model_id, source_id = candidate["target"], candidate["source_id"]
+    if proposed["source_record"].get("id") != source_id \
+            or proposed["evidence_record"].get("model") != model_id \
+            or proposed["evidence_record"].get("source") != source_id:
+        raise ValueError("selection_add_identity")
+    if candidate["type"] == "SELECTION_EVIDENCE_ADD":
+        if any(row["id"] == model_id for row in registry["models"]) \
+                or any(row["id"] == source_id for row in registry["sources"]) \
+                or any(row["id"] == proposed["evidence_record"].get("id")
+                       for row in registry["evidence"]) \
+                or proposed["model_record"].get("id") != model_id:
+            raise ValueError("selection_add_duplicate")
+        registry["models"].append(copy.deepcopy(proposed["model_record"]))
+        registry["sources"].append(copy.deepcopy(proposed["source_record"]))
+        registry["evidence"].append(copy.deepcopy(proposed["evidence_record"]))
+        return
+
+    if candidate["type"] != "SELECTION_EVIDENCE_UPDATE" or not existing_identity:
+        raise ValueError("selection_add_type")
+    else:
+        if not any(row["id"] == model_id for row in registry["models"]):
+            raise ValueError("selection_model_missing")
+        matches = [
+            index for index, row in enumerate(registry["sources"])
+            if row["id"] == source_id
+        ]
+        if len(matches) != 1:
+            raise ValueError("selection_source_missing")
+        registry["sources"][matches[0]] = copy.deepcopy(proposed["source_record"])
+        evidence_matches = [
+            index for index, row in enumerate(registry["evidence"])
+            if row["id"] == proposed["evidence_record"].get("id")
+        ]
+        if len(evidence_matches) != 1:
+            raise ValueError("selection_evidence_missing")
+        registry["evidence"][evidence_matches[0]] = copy.deepcopy(
+            proposed["evidence_record"],
+        )
+
+
+def plan_selection(candidate: dict, context: dict) -> dict[str, bytes]:
+    """Materialize one authenticated selection admission or maintenance candidate."""
+    try:
+        value = validate_candidate(candidate)
+    except (ValueError, TypeError, KeyError):
+        raise ValueError("selection_candidate_invalid") from None
+    if not isinstance(context, dict):
+        raise ValueError("selection_context_invalid")
+    semantic_add = value["type"] == "SELECTION_EVIDENCE_ADD" \
+        and value["operation_kind"] == "SEMANTIC"
+    semantic_update = value["type"] == "SELECTION_EVIDENCE_UPDATE" \
+        and value["operation_kind"] == "SEMANTIC"
+    maintenance_update = value["type"] == "SELECTION_EVIDENCE_UPDATE" \
+        and value["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}
+    if not (semantic_add or semantic_update or maintenance_update):
+        raise ValueError("selection_candidate_type")
+    registry, candidate_context = _selection_assess(value, context)
+    updated = copy.deepcopy(registry)
+    if semantic_add or semantic_update:
+        _apply_selection_add(updated, value)
+    else:
+        _apply_selection_maintenance(updated, value, candidate_context)
+
+    # A single record cannot advance a shared source/evidence cohort. Callers
+    # must use refresh_cohort for REFRESH/RESTORE operations.
+    if maintenance_update and value["operation_kind"] in {"REFRESH", "RESTORE"}:
+        raise ValueError("selection_cohort_required")
+    from model_selection import validate as validate_selection
+
+    validate_selection(updated)
+    return {
+        "registry/model-selection.json": _encode(updated),
+    }
+
+
+def refresh_cohort(
+    source: dict,
+    evidence: list[dict],
+    observation: dict,
+    context: dict,
+) -> dict[str, bytes]:
+    """Apply one T6 maintenance observation as an authenticated atomic cohort."""
+    from model_selection import validate as validate_selection
+
+    if not isinstance(source, dict) or not isinstance(evidence, list) \
+            or not isinstance(observation, dict) or not isinstance(context, dict):
+        raise ValueError("selection_cohort_input")
+    registry = context.get("selection_registry")
+    if not isinstance(registry, dict) or registry.get("schema_version") != 2:
+        raise ValueError("selection_registry_missing")
+    validate_selection(registry)
+    current_sources = [
+        row for row in registry["sources"] if row.get("id") == source.get("id")
+    ]
+    if len(current_sources) != 1 or current_sources[0] != source:
+        raise ValueError("selection_source_changed")
+    current_evidence = [
+        row for row in registry["evidence"] if row.get("source") == source["id"]
+    ]
+    supplied = {row.get("id"): row for row in evidence if isinstance(row, dict)}
+    if len(supplied) != len(evidence) or len(supplied) != len(evidence) \
+            or any(supplied.get(row["id"]) != row for row in current_evidence):
+        raise ValueError("selection_evidence_changed")
+    if set(supplied) != {row["id"] for row in current_evidence}:
+        raise ValueError("selection_evidence_incomplete")
+
+    entries = observation.get("entries")
+    if not isinstance(entries, list):
+        raise ValueError("selection_observation_entries")
+    maintenance_entries = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("candidate"), dict):
+            raise ValueError("selection_observation_entry")
+        candidate = validate_candidate(entry["candidate"])
+        if candidate["operation_kind"] == "SEMANTIC":
+            continue
+        if candidate["type"] not in {"SOURCE_UPDATE", "SELECTION_EVIDENCE_UPDATE"} \
+                or candidate["source_id"] != source["id"]:
+            raise ValueError("selection_observation_scope")
+        if entry.get("observation", {}).get("operation_kind") \
+                != candidate["operation_kind"]:
+            raise ValueError("selection_observation_binding")
+        maintenance_entries.append((candidate, entry["observation"]))
+    if not maintenance_entries:
+        raise ValueError("selection_maintenance_missing")
+
+    expected_active = {
+        row["id"] for row in current_evidence
+        if row["state"] not in {"WITHDRAWN", "UNVERIFIED"}
+    }
+    evidence_candidates = [
+        candidate for candidate, _ in maintenance_entries
+        if candidate["type"] == "SELECTION_EVIDENCE_UPDATE"
+    ]
+    record_ids = []
+    for candidate in evidence_candidates:
+        index = _selection_record_index(
+            current_evidence, candidate, source_field="source",
+        )
+        record_ids.append(current_evidence[index]["id"])
+    if len(record_ids) != len(set(record_ids)) or set(record_ids) != expected_active:
+        raise ValueError("selection_cohort_evidence_incomplete")
+
+    source_candidates = [
+        candidate for candidate, _ in maintenance_entries
+        if candidate["type"] == "SOURCE_UPDATE"
+    ]
+    if len(source_candidates) > 1:
+        raise ValueError("selection_cohort_source_duplicate")
+    source_candidate = source_candidates[0] if source_candidates else None
+    if source_candidate is not None:
+        if any(
+            candidate["dependencies"] != [source_candidate["candidate_id"]]
+            for candidate in evidence_candidates
+        ):
+            raise ValueError("selection_cohort_dependency")
+    elif any(
+        candidate["dependencies"]
+        or candidate["operation_kind"] in {"REFRESH", "RESTORE"}
+        for candidate in evidence_candidates
+    ):
+        raise ValueError("selection_cohort_source_missing")
+
+    updated = copy.deepcopy(registry)
+    for candidate, _ in maintenance_entries:
+        _, candidate_context = _selection_assess(candidate, context)
+        _apply_selection_maintenance(updated, candidate, candidate_context)
+    validate_selection(updated)
+    return {
+        "registry/model-selection.json": _encode(updated),
+    }
+
+
 def _evidence_excerpt(candidate, context):
     snapshots = context.get("source_snapshots")
     if not isinstance(snapshots, dict) or candidate["source_id"] not in snapshots:

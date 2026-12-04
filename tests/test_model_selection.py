@@ -1,5 +1,7 @@
 import copy
+from contextlib import redirect_stdout
 import hashlib
+import io
 import json
 import shutil
 import subprocess
@@ -7,14 +9,65 @@ import sys
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build_site
 import model_selection as m
 
 
+def legacy_v1(value):
+    result = copy.deepcopy(value)
+    result["schema_version"] = 1
+    for source in result["sources"]:
+        for field in (
+            "verification_state", "last_attempt_at", "last_error",
+            "trust_anchor_id", "observed_link",
+        ):
+            source.pop(field, None)
+    for evidence in result["evidence"]:
+        for field in (
+            "state", "state_reason", "source_sha256", "evidence_locator",
+        ):
+            evidence.pop(field, None)
+    return result
+
+
+AS_OF = "2026-12-04"
+FIXTURE_CONTENT = "Synthetic primary-source text for an exact selection locator."
+
+
+def active_registry_fixture(value):
+    data = copy.deepcopy(value)
+    source = next(row for row in data["sources"] if row["id"] == "openai-selection")
+    evidence = next(row for row in data["evidence"] if row["id"] == "MS-003")
+    source_hash = hashlib.sha256(FIXTURE_CONTENT.encode("utf-8")).hexdigest()
+    source.update({
+        "verification_state": "ACTIVE",
+        "content_sha256": source_hash,
+        "inspected": AS_OF,
+        "expires": "2027-03-04",
+        "last_attempt_at": AS_OF + "T12:00:00Z",
+        "last_error": None,
+    })
+    evidence.update({
+        "reviewed": AS_OF,
+        "state": "ACTIVE",
+        "state_reason": None,
+        "source_sha256": source_hash,
+        "evidence_locator": {
+            "unit": "unicode-codepoint",
+            "start": 0,
+            "end": len(FIXTURE_CONTENT),
+            "excerpt_sha256": source_hash,
+        },
+    })
+    return m.validate(data)
+
+
 class ModelSelectionTests(unittest.TestCase):
     def setUp(self):
-        self.data = m.load()
+        self.internal = m.load()
+        self.data = legacy_v1(self.internal)
 
     def test_exact_candidates_not_ranked(self):
         result = m.select(self.data, "long-horizon-coding",
@@ -106,12 +159,10 @@ class ModelSelectionTests(unittest.TestCase):
             out = Path(tmp) / "site"
             build_site.build(out)
             public = json.loads((out / "api/v1/model-selection.json").read_text())
-            self.assertEqual(public, m.snapshot(self.data))
-            expected = hashlib.sha256(json.dumps(
-                self.data, sort_keys=True, ensure_ascii=False, separators=(",", ":")
-            ).encode("utf-8")).hexdigest()
+            self.assertEqual(public, m.snapshot(self.internal))
+            expected = m.snapshot(self.internal)["selection_sha256"]
             self.assertEqual(public["selection_sha256"], expected)
-            self.assertEqual(m.select(self.data, "review", [], today="2026-11-29")["selection_sha256"],
+            self.assertEqual(m.select(self.internal, "review", [], today="2026-12-05")["selection_sha256"],
                              expected)
             cli = subprocess.run([sys.executable, str(m.ROOT / "model_selection.py"), "--task", "review"],
                                  cwd=m.ROOT, capture_output=True, text=True, check=True, timeout=15)
@@ -123,6 +174,45 @@ class ModelSelectionTests(unittest.TestCase):
                              {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
             self.assertIn("skills/agent-compass-model-selection/SKILL.md", manifest["files"])
             self.assertIn("model-selection.json", (out / "llms.ja.txt").read_text())
+
+    def test_public_export_and_cli_share_injected_utc_projection(self):
+        data = active_registry_fixture(self.internal)
+        expected = m.snapshot(data, AS_OF)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "site"
+            with patch.object(m, "load", return_value=data):
+                metadata = build_site.build(out, today_utc=AS_OF)
+            api = json.loads((out / "api/v1/model-selection.json").read_text())
+            self.assertEqual(api, expected)
+            self.assertEqual(metadata["model_selection"], expected)
+
+        cli_output = io.StringIO()
+        with patch.object(m, "load", return_value=data), redirect_stdout(cli_output):
+            m.main(
+                ["--task", "implementation", "--available", "gpt-6.2-sol",
+                 "--constraints-confirmed"],
+                today_utc=AS_OF,
+            )
+        cli = json.loads(cli_output.getvalue())
+        self.assertEqual(cli["as_of"], AS_OF)
+        self.assertEqual(cli["results"][0]["status"], "CONDITIONAL")
+        self.assertEqual([row["id"] for row in cli["results"][0]["evidence"]], ["MS-003"])
+        self.assertEqual(cli["selection_sha256"], expected["selection_sha256"])
+
+    def test_selection_docs_and_skill_distinguish_internal_v2_from_public_v1(self):
+        docs = (m.ROOT / "docs/MODEL_SELECTION.md").read_text(encoding="utf-8")
+        skill = (
+            m.ROOT / "skills/agent-compass-model-selection/SKILL.md"
+        ).read_text(encoding="utf-8")
+        docs_contract = " ".join(docs.lower().split())
+
+        self.assertIn("uses strict schema v2", docs_contract)
+        self.assertIn("public v1", docs_contract)
+        self.assertIn("unverified", docs_contract)
+        self.assertIn("does not fabricate verification", docs_contract)
+        self.assertIn("today's UTC date", skill)
+        self.assertIn("INSUFFICIENT_EVIDENCE", skill)
 
 
 class ModelSelectionWebTests(unittest.TestCase):

@@ -30,11 +30,11 @@ def bundle_name(harness, model, framework, language):
     return "__".join(parts) + ".json"
 
 
-def build(output):
+def build(output, *, today_utc=None):
     sources, targets, practices = compass.load_registry()
     data = generator.load_generation(targets, practices)
     rules = auditor.load_rules(practices)
-    selection = model_selection.snapshot(model_selection.load())
+    selection = model_selection.snapshot(model_selection.load(), today_utc)
     output = Path(output)
     # Exclusive directory creation. No cleanup or overwrite of arbitrary paths.
     output.mkdir(exist_ok=False)

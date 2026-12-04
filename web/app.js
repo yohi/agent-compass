@@ -146,7 +146,9 @@ function showSelection(){
   const rows=new Map((selectionData.matrix[task]||[]).map(x=>[x.model.id,x]));
   let candidates=0;
   for(const id of ids){
-    const row=rows.get(id),ev=(row?.evidence||[]).filter(e=>e.inspected<=today&&today<=e.expires);
+   const row=rows.get(id),ev=(row?.evidence||[]).filter(e=>
+     (!Object.prototype.hasOwnProperty.call(e,"state")||e.state==="ACTIVE")&&
+     e.inspected<=today&&today<=e.expires);
     const n=el("article",undefined,"practice");
     n.append(el("h3",id+" — "+(ev.length?"CONDITIONAL":"INSUFFICIENT_EVIDENCE")));
     if(ev.length){

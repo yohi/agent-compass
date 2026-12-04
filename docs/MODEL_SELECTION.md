@@ -2,65 +2,80 @@
 
 No Evidence, No Recommendation.
 
-## Scope (v0.12.0)
+## Scope
 
-Use a separate registry/model-selection.json for task taxonomy, exact model
-identities, source allowlist metadata, curated evidence, benchmark-method
-references and future evaluation records. The independent Python allowlist
-binds publishers, exact URLs, model IDs and families. Changes to approved
-sources or evidence require an Owner-approved repository change; existing
-LLM maintenance/adoption must not write this registry.
+The internal `registry/model-selection.json` uses strict schema v2. It retains
+the task taxonomy, exact model identities, source metadata, curated evidence,
+benchmark-method references and evaluation records. Rankings remain disabled
+and `evaluations` must remain empty.
 
-The seed uses official provider usage recommendations and design intent only,
-inspected on 2026-11-29. It is not a human review certificate or local
-measurement. Source section locators and short paraphrases are preserved.
-Full source bytes were not archived or independently hashed; source digest
-is explicitly null. Verify the original source for material decisions.
-No raw third-party documents, benchmark tables or scores are redistributed.
+The checked-in v2 registry is an offline migration preview. Its sources and
+evidence are `UNVERIFIED`, with null source hashes and evidence locators.
+Migration preserves the legacy IDs, dates and paraphrases but does not
+fabricate verification or fresh review dates. This preview is not a live
+registry migration or an authorization to publish recommendations.
 
-## Decision contract
+Public consumers retain the exact v1 shape at
+`api/v1/model-selection.json`. The shared Python projection removes v2-only
+fields, sets public source hashes to null, and includes evidence only when the
+source and evidence are `ACTIVE`, their hashes match, the review dates match,
+and the evidence is within its inspection/expiry window. As a result, the
+checked-in preview currently produces no public evidence.
 
-- Only exact task and model ID matches from current registered evidence.
-  Family or provider aliases are not automatic mappings.
-- The caller must explicitly confirm that the chosen IDs are available,
-  compatible with its provider/harness and required features, permitted and
-  within budget. This is an operational attestation, not quality evidence.
-  Unconfirmed constraints mean abstention; no availability/pricing claim.
-- Current means the UTC day is within the recorded inspection/expiry window
-  (maximum 90 days). This policy is a conservative freshness limit, not a
-  promise that the source has not changed.
-- CONDITIONAL means a provider-supported starting candidate under those
-  conditions. INSUFFICIENT_EVIDENCE means no recommendation. No inferred
-  incompatibility. NOT_COMPARABLE is always the comparison result in v1.
-- No model scores, weighting, winner, ordering by performance or automatic
-  model switching. Unknown and contradictory evidence must not be filled in
-  by the consuming LLM. Duplicate same-source model/task assertions are rejected.
-- The gate validates structure, source identity, exact scope and freshness,
-  not semantic entailment or live provider availability. Human curation is
-  required. If a source is withdrawn, contradictory or inaccessible when
-  checked, withhold that candidate.
+## Evidence and maintenance
 
-The browser verifies manifest-listed file bytes and uses the Python-generated
-matrix, exact selected IDs and UTC date. The CLI additionally validates local
-registry structure. The Skill requires digest verification and source review.
-These are advisory surfaces, not an authorization or enforcement mechanism
-for an external agent's model switch.
+- Only exact task and model ID matches are considered. A family or provider
+  alias does not inherit evidence. A model must map by exact ID and name to a
+  registered model target.
+- Existing exact approved source roots remain trusted. New sources must come
+  from a trusted discovery index, match its publisher/host/path/model scope,
+  and use the exact observed official link. A candidate cannot extend a trust
+  root by itself.
+- `ACTIVE` evidence requires an active source, matching verified source hash,
+  a valid locator into the normalized source, an authenticated admission or
+  unchanged-cohort refresh, and matching review/inspection dates. Freshness is
+  capped at 90 days.
+- Task 6 maintenance receipts are distinct from semantic `ADOPT`. A
+  same-hash refresh may advance a source/evidence cohort only after the source
+  and retained claims are revalidated together. A failed or unavailable fetch
+  does not advance successful inspection dates or imply withdrawal.
+- Changed, unavailable, withdrawn, conflicting, or unsupported evidence is
+  withheld. Missing prior admission proof requires suppression; restoring a
+  recommendation requires independent authenticated re-admission.
+- The public projection and browser fail closed for unknown or inactive
+  evidence. `CONDITIONAL` means only a source-supported starting candidate,
+  not measured quality, compatibility, availability, or authorization.
+- The caller must explicitly confirm exact model availability, provider and
+  harness compatibility, required features, permitted access and budget.
+  Unconfirmed constraints mean `INSUFFICIENT_EVIDENCE`.
+- No score, weighting, performance ordering, winner, automatic model
+  switching, numeric evaluation, external inference or backend is provided.
+  Comparison remains `NOT_COMPARABLE`.
+
+The Python CLI and static API snapshot use the same v1 projection and default
+to the current UTC day. Python callers, tests and reproducible offline builds
+may inject `today_utc`. The browser verifies manifest-listed bytes before use
+and rechecks the current UTC day; same-day CLI, API and browser decisions
+conform. A cached snapshot cannot add evidence omitted at build time or
+retroactively revoke evidence already delivered.
 
 ## CLI and API
 
-~~~sh
-python model_selection.py --task long-horizon-coding \
-  --available kimi-k2.7-code --available kimi-k3 \
-  --constraints-confirmed
-~~~
+```sh
+python model_selection.py --task implementation \
+  --available gpt-6.2-sol --constraints-confirmed
+```
 
-Omit the confirmation flag unless all operational constraints have actually
-been checked. Use registry IDs, not vendor aliases. The JSON output includes
-task, selection digest, date, candidate status, source IDs/URLs/locators,
-effort, and comparison NOT_COMPARABLE. Unknown task is rejected; an empty
-candidate list is valid. Read api/v1/model-selection.json through the
-existing manifest on Pages; its selection_sha256 is separate from the
-Best Practices registry digest. No API key, external inference or backend.
+Use the confirmation flag only after checking all operational constraints.
+The CLI reports `as_of`, exact candidate status, evidence IDs and source
+locators. With the checked-in unverified preview, the result is
+`INSUFFICIENT_EVIDENCE`.
+
+For the public API, read `api/v1/manifest.json` and verify the exact byte count
+and SHA-256 for `api/v1/model-selection.json`. Its `selection_sha256` covers
+the exact public v1 registry, separately from the Best Practices registry
+digest. The browser does not fetch third-party sources or call an inference
+service.
 
 ## Benchmarks and comparison
 
@@ -68,25 +83,17 @@ METR Time Horizon 1.1 and LiveCodeBench are methodology references only.
 METR's page explicitly stopped active updates; its metric estimates task
 difficulty using human completion time, not agent wall-clock duration.
 LiveCodeBench depends on dataset release and problem date window.
-No independently checked exact model result with sufficiently complete
-conditions has been admitted in this initial snapshot. evaluations is
-empty and the gate rejects any nonempty list.
 
-For later measured evidence, require an approved source, exact model revision,
-provider, harness/version, inference settings, benchmark/version, metric,
-sample count, measurement date, results, uncertainty, provenance and
-redistribution rights. Only comparable protocols can support a relative
-judgment. A vendor benchmark is not an independent benchmark. Model claims,
-LLM opinions, social posts and untraceable rankings are excluded.
-A separate Owner decision is required before implementing numeric comparison
-or automatic ingestion. No benchmark execution or paid API is required for
-this version.
+No independently checked exact model result with sufficiently complete
+conditions has been admitted. `evaluations` is empty and the gate rejects any
+nonempty list. A separate Owner decision is required before numeric
+comparison or automatic ingestion. No benchmark execution or paid API is
+required.
 
 ## Initial sources
 
-The official OpenAI and Anthropic model-choice guides and Moonshot/Z.ai
-model cards are linked with exact section locators in the registry. The
-initial taxonomy is an editorial mapping from source use cases, not a
-benchmark taxonomy. Unsupported tasks (including code review and security
-audit) deliberately return no candidate. Models without evidence are not
-considered inferior. See source URLs in registry/model-selection.json.
+The initial taxonomy maps official provider recommendations to exact
+registered model targets; it is not a benchmark taxonomy. Unsupported tasks
+(including code review and security audit) deliberately return no candidate.
+Models without evidence are not considered inferior. See the source URLs in
+`registry/model-selection.json`.
