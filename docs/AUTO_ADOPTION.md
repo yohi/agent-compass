@@ -1,8 +1,12 @@
 # Controlled auto adoption
 
-Default: manual, no new adoption writes. The repository Owner enables the
-explicit standing policy via Settings → Secrets and variables → Actions → Variables.
-This is the repository operator's runbook, not a consumer project instruction.
+The legacy adoption mode defaults to manual, but the mode Variable is only an
+additional policy gate. A live `legacy/manual` control in
+`registry/knowledge-control.json` is also required. The checked-in control is
+`stopped/manual` (epoch 1), so setting `KNOWLEDGE_ADOPTION_MODE` alone cannot
+enable legacy writers. This is the repository operator's runbook, not a
+consumer project instruction. Live activation is outside the offline Task 9
+authorization; see [the pipeline cutover runbook](KNOWLEDGE_PIPELINE.md).
 
 ## Setup and stop
 
@@ -10,9 +14,10 @@ This is the repository operator's runbook, not a consumer project instruction.
 2. Enable only confirmed free maintenance/advisory routes using Secrets and
    confirmation Variables in [Maintenance](MAINTENANCE.md) and [Advisory](ADVISORY.md).
    Advisory is independently enabled by ADVISORY_ENABLED=true.
-3. Set KNOWLEDGE_ADOPTION_MODE to assisted or conservative only after accepting
-   the policy below. Keep manual (or unset) otherwise.
-4. For the first exercise, run Controlled auto adoption on master from Actions.
+3. After separate Owner authorization, retain the legacy control as
+   `legacy/manual`; set KNOWLEDGE_ADOPTION_MODE to assisted or conservative
+   only after accepting the policy below. Keep it manual/unset otherwise.
+4. For an authorized exercise, run Controlled auto adoption on master from Actions.
    An eligible untouched bot candidate with existing ADOPT advice is required;
    a prepared conservative receipt is eligible only for Owner-dispatched recovery.
    No additional LLM request occurs in this workflow.
@@ -22,12 +27,16 @@ Example commands (execute only as the repository Owner):
 ~~~sh
 gh variable set KNOWLEDGE_ADOPTION_MODE --repo yohi/agent-compass --body conservative
 gh workflow run auto-adopt.yml --repo yohi/agent-compass --ref master
-# Stop new adoption jobs:
+# This variable alone is not the control-plane stop or activation:
 gh variable set KNOWLEDGE_ADOPTION_MODE --repo yohi/agent-compass --body manual
 ~~~
 
-A running job is not revoked by a variable change; cancel it explicitly if
-immediate stop is required. Never reset ledger markers to recover.
+Do not run these commands as part of the offline implementation. For a real
+stop, first commit a higher-epoch `stopped/manual` control, then cancel active
+and queued writer runs (including runs from pre-cutover workflow versions),
+wait for terminal status, and reconcile reservations and all ambiguous writes.
+A Variable change neither revokes an in-flight run nor authorizes a rollback.
+Never reset ledger markers to recover.
 
 ## Model variables
 
@@ -89,16 +98,19 @@ The receipt identifies the bot advisory, policy, exact proposal, decisions
 and model; it does not assert human semantic evidence review.
 
 Runs after successful master advisory, daily 05:57 UTC (14:57 JST), or
-Owner manual dispatch. At most one preparation per run. Uses existing
-adoption concurrency group. If registry changed since advice, leave for
+Owner manual dispatch, subject to the live legacy control fence. At most one
+preparation per run. Uses the shared `agent-compass-knowledge-writer`
+concurrency group. If registry changed since advice, leave for
 Owner; no automatic repeated LLM review. Only unmodified candidate drafts may be prepared.
 A previously prepared conservative-policy PR may resume without changing
 its commit, only if the complete tree, original candidate, policy receipt,
 advisory, source and unchanged registry base are reconstructed exactly.
 Resume existing preparations only on explicit Owner workflow_dispatch;
 scheduled/upstream runs skip them to avoid repeated CI/merge attempts.
-Assisted/owner-selected or modified preparations remain manual. A manual mode change stops newly
-started jobs, not a job already executing; cancel any active run to stop it.
+Assisted/owner-selected or modified preparations remain manual. Changing the
+mode Variable is not the control-plane stop and does not stop an executing run;
+for an operational stop, commit a higher-epoch `stopped/manual` control, cancel
+active and queued runs, and reconcile their effects as described above.
 
 ## Merge and publication
 

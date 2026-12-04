@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -61,6 +62,49 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 m.reserve(m.empty_state(), "classify", self.c,
                           lambda: (_ for _ in ()).throw(OSError("failed")), now=lambda: 1000)
+
+    def test_model_inference_uses_live_legacy_control_guard(self):
+        guarded = []
+
+        def run_guard(operation, effect, **_):
+            guarded.append(operation)
+            return effect()
+
+        class BrokenOpener:
+            def open(self, *_args, **_kwargs):
+                raise OSError("synthetic provider outage")
+
+        with patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance"},
+            clear=False,
+        ), patch(
+            "knowledge_pipeline.guard_legacy_effect",
+            side_effect=run_guard,
+            create=True,
+        ), patch.object(m, "build_opener", return_value=BrokenOpener()):
+            with self.assertRaises(OSError):
+                m.call_model(
+                    "gemini-3.8-flash", "synthetic-key", "synthetic prompt",
+                    {}, self.c,
+                )
+
+        self.assertEqual(guarded, ["legacy_maintenance"])
+
+    def test_model_inference_is_denied_when_operation_is_unset(self):
+        class UnexpectedOpener:
+            def open(self, *_args, **_kwargs):
+                raise OSError("provider request escaped the control fence")
+
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            m, "build_opener", return_value=UnexpectedOpener(),
+        ) as opener:
+            with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+                m.call_model(
+                    "gemini-3.8-flash", "synthetic-key", "synthetic prompt",
+                    {}, self.c,
+                )
+
+        opener.assert_not_called()
 
     def test_validate_proposal_and_evidence(self):
         text = "A source sentence provides project setup guidance."

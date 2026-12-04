@@ -14,9 +14,12 @@ from knowledge_types import canonical, revision_digest, validate_candidate
 
 MAX_BATCH_CANDIDATES = 25
 _DATA_PATHS = {
+    "registry/sources.json",
+    "registry/targets.json",
     "registry/practices.json",
     "registry/generation.json",
     "registry/audit.json",
+    "registry/model-selection.json",
     "docs/BEST_PRACTICES.md",
 }
 _RECEIPT_PATH = re.compile(r"adoptions/[0-9a-f]{64}\.json\Z")
@@ -74,9 +77,56 @@ def _record_digests(before: dict, after: dict) -> dict:
     return result
 
 
+def _all_record_digests(before: dict, after: dict) -> dict:
+    """Digest changed records across every registry materialized by a batch."""
+    result = _record_digests(
+        before.get("practices")
+        if isinstance(before.get("practices"), dict) else {},
+        after.get("practices")
+        if isinstance(after.get("practices"), dict) else {},
+    )
+    tables = (
+        ("sources", "registry/sources.json"),
+        ("targets", "registry/targets.json"),
+    )
+    for field, namespace in tables:
+        old, new = before.get(field, {}), after.get(field, {})
+        if not isinstance(old, dict) or not isinstance(new, dict):
+            continue
+        for ident in sorted(set(old) | set(new)):
+            if old.get(ident) == new.get(ident):
+                continue
+            result[f"{namespace}#{ident}"] = {
+                "before": None if ident not in old else _sha256(canonical(old[ident])),
+                "after": None if ident not in new else _sha256(canonical(new[ident])),
+            }
+
+    for field in ("sources", "models", "tasks", "benchmarks", "evidence", "evaluations"):
+        old_registry = before.get("selection_registry")
+        new_registry = after.get("selection_registry")
+        old_rows = old_registry.get(field, []) if isinstance(old_registry, dict) else []
+        new_rows = new_registry.get(field, []) if isinstance(new_registry, dict) else []
+        if not isinstance(old_rows, list) or not isinstance(new_rows, list):
+            continue
+        old = {row["id"]: row for row in old_rows if isinstance(row, dict)
+               and isinstance(row.get("id"), str)}
+        new = {row["id"]: row for row in new_rows if isinstance(row, dict)
+               and isinstance(row.get("id"), str)}
+        for ident in sorted(set(old) | set(new)):
+            if old.get(ident) == new.get(ident):
+                continue
+            result[f"registry/model-selection.json#{field}/{ident}"] = {
+                "before": None if ident not in old else _sha256(canonical(old[ident])),
+                "after": None if ident not in new else _sha256(canonical(new[ident])),
+            }
+    return dict(sorted(result.items()))
+
+
 def _updated_context(context: dict, files: dict[str, bytes]) -> dict:
     working = copy.deepcopy(context)
     for path, field in (
+        ("registry/sources.json", "sources"),
+        ("registry/targets.json", "targets"),
         ("registry/practices.json", "practices"),
         ("registry/generation.json", "generation"),
         ("registry/audit.json", "audit"),
@@ -85,9 +135,102 @@ def _updated_context(context: dict, files: dict[str, bytes]) -> dict:
             parsed = json.loads(files[path].decode("utf-8"))
             if field == "practices":
                 working[field] = {row["id"]: row for row in parsed}
+            elif field in {"sources", "targets"}:
+                working[field] = {row["id"]: row for row in parsed}
             else:
                 working[field] = parsed
+    if "registry/model-selection.json" in files:
+        working["selection_registry"] = json.loads(
+            files["registry/model-selection.json"].decode("utf-8"),
+        )
     return working
+
+
+_PRACTICE_TYPES = {
+    "PRACTICE_ADD", "PRACTICE_UPDATE", "PRACTICE_RETIRE",
+}
+_REGISTRATION_TYPES = {
+    "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+}
+_SELECTION_TYPES = {
+    "SOURCE_UPDATE", "SELECTION_EVIDENCE_ADD", "SELECTION_EVIDENCE_UPDATE",
+    "SELECTION_EVIDENCE_WITHDRAW",
+}
+
+
+def _materialize_component(group: list[dict], context: dict) -> dict[str, bytes]:
+    """Materialize one typed domain component from authenticated receipts."""
+    types = {item["type"] for item in group}
+    if types <= _PRACTICE_TYPES:
+        return knowledge_domains.materialize_group(group, context)
+    if types <= _REGISTRATION_TYPES:
+        registration_context = copy.deepcopy(context)
+        registration_context["registration_group"] = copy.deepcopy(group)
+        return knowledge_domains.plan_registration(group[0], registration_context)
+    if not types <= _SELECTION_TYPES:
+        raise ValueError("batch_domain_component_mixed")
+
+    working = copy.deepcopy(context)
+    ordered = knowledge_domains._ordered_group(group)
+    maintenance = [
+        item for item in ordered
+        if item["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}
+    ]
+    if maintenance:
+        if len(maintenance) != len(ordered):
+            raise ValueError("batch_selection_component_mixed")
+        source_ids = {item["source_id"] for item in maintenance}
+        if len(source_ids) != 1:
+            raise ValueError("batch_selection_cohort_mixed")
+        source_id = next(iter(source_ids))
+        registry = working.get("selection_registry")
+        if not isinstance(registry, dict):
+            raise ValueError("selection_registry_missing")
+        sources = [
+            row for row in registry.get("sources", [])
+            if isinstance(row, dict) and row.get("id") == source_id
+        ]
+        if len(sources) != 1:
+            raise ValueError("selection_source_missing")
+        evidence = [
+            copy.deepcopy(row) for row in registry.get("evidence", [])
+            if isinstance(row, dict) and row.get("source") == source_id
+        ]
+        observations = working.get("maintenance_observations", {})
+        entries = []
+        for candidate in ordered:
+            observation = (
+                observations.get(candidate["candidate_id"])
+                if isinstance(observations, dict) else None
+            )
+            if not isinstance(observation, dict):
+                wrapper = working.get("receipts", {}).get(candidate["candidate_id"], {})
+                receipt = wrapper.get("decision") if isinstance(wrapper, dict) else None
+                if not isinstance(receipt, dict):
+                    raise ValueError("maintenance_observation_missing")
+                observation = {
+                    "operation_kind": receipt.get("operation_kind"),
+                    "observation_id": receipt.get("observation_id"),
+                    "fetch_status": receipt.get("fetch_status"),
+                    "reason": receipt.get("reason"),
+                    "prior_decision_pointer": copy.deepcopy(
+                        receipt.get("prior_decision_pointer"),
+                    ),
+                }
+            entries.append({
+                "candidate": candidate,
+                "observation": observation,
+            })
+        return knowledge_domains.refresh_cohort(
+            sources[0], evidence, {"entries": entries}, working,
+        )
+
+    files = {}
+    for candidate in ordered:
+        candidate_files = knowledge_domains.plan_selection(candidate, working)
+        files.update(candidate_files)
+        working = _updated_context(working, candidate_files)
+    return files
 
 
 def _checked_files(files: dict[str, bytes]) -> dict[str, str]:
@@ -693,15 +836,14 @@ def validate_batch(
     root_context["receipts"] = wrappers
     root_context["candidate_contexts"] = candidate_contexts
     try:
-        files = knowledge_domains.materialize_group(candidates, root_context)
+        files = _materialize_component(candidates, root_context)
     except Exception:
         raise ValueError("batch_materialization_rejected") from None
     try:
-        rows = json.loads(files["registry/practices.json"].decode("utf-8"))
-        after_practices = {row["id"]: row for row in rows}
+        updated_context = _updated_context(root_context, files)
     except (KeyError, TypeError, ValueError, UnicodeError):
         raise ValueError("batch_materialized_records_invalid") from None
-    if _record_digests(root_context["practices"], after_practices) \
+    if _all_record_digests(root_context, updated_context) \
             != checked["record_digests"]:
         raise ValueError("batch_record_digest_mismatch")
     expected_data = {
@@ -793,7 +935,7 @@ def reconcile_merge(batch: dict, endpoint: object, store: object) -> dict:
     row = state["batches"].get(batch_id)
     if not isinstance(row, dict):
         raise ValueError("batch_state_missing")
-    if row.get("status") not in {"BATCHED", "PREPARED", "MERGED"}:
+    if row.get("status") not in {"BATCHED", "PREPARED", "MERGED", "PUBLISHED"}:
         raise ValueError("batch_state_conflict")
     for field in (
         "base", "items", "record_digests", "file_digests", "expected_tree",
@@ -804,7 +946,8 @@ def reconcile_merge(batch: dict, endpoint: object, store: object) -> dict:
     if row.get("status") == "MERGED":
         if row.get("merge_sha") != snapshot["merge_sha"]:
             raise ValueError("batch_merge_conflict")
-    changed = row.get("status") != "MERGED"
+    published = row.get("status") == "PUBLISHED"
+    changed = row.get("status") not in {"MERGED", "PUBLISHED"}
     for item in row.get("items", []):
         candidate = state["candidates"].get(item["candidate_id"])
         if not isinstance(candidate, dict) \
@@ -815,7 +958,7 @@ def reconcile_merge(batch: dict, endpoint: object, store: object) -> dict:
             candidate["state"] = "MERGED"
             changed = True
     row.update({
-        "status": "MERGED",
+        "status": "PUBLISHED" if published else "MERGED",
         "merge_sha": snapshot["merge_sha"],
         "merge_tree_digest": snapshot["tree_digest"],
     })
@@ -842,7 +985,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
         raise ValueError("batch_policy_identity")
     if type(control_epoch) is not int or control_epoch < 1:
         raise ValueError("batch_control_epoch")
-    canonical_records = context.get("practices")
+    canonical_records = context.get("practices", {})
     receipts = context.get("receipts")
     if not isinstance(canonical_records, dict) or not isinstance(receipts, dict):
         raise ValueError("batch_context")
@@ -858,7 +1001,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
             omitted.append([item["candidate_id"] for item in group])
             continue
         try:
-            candidate_files = knowledge_domains.materialize_group(group, working)
+            candidate_files = _materialize_component(group, working)
             _checked_files(candidate_files)
         except (ValueError, TypeError, KeyError):
             omitted.append([item["candidate_id"] for item in group])
@@ -868,9 +1011,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
         working = _updated_context(working, candidate_files)
 
     selected.sort(key=lambda item: item["candidate_id"])
-    before = context["practices"]
-    after = working["practices"]
-    changed_records = _record_digests(before, after)
+    changed_records = _all_record_digests(context, working)
     if not selected:
         return {
             "schema_version": 1,

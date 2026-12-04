@@ -304,8 +304,19 @@ def http_json(url, key, payload=None, limit=MAX_RESPONSE):
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, ensure_ascii=False).encode()
     request = Request(url, data=data, headers=headers)
-    with stage("http_open"):
-        response = build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+
+    def send_request():
+        with stage("http_open"):
+            return build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+
+    operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
+    if payload is not None:
+        if operation != "legacy_advisory":
+            raise ValueError("legacy_control_denied")
+        import knowledge_pipeline
+        response = knowledge_pipeline.guard_legacy_effect(operation, send_request)
+    else:
+        response = send_request()
     with response:
         with stage("http_read"):
             raw = response.read(limit + 1)

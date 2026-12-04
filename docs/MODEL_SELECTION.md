@@ -59,6 +59,12 @@ and rechecks the current UTC day; same-day CLI, API and browser decisions
 conform. A cached snapshot cannot add evidence omitted at build time or
 retroactively revoke evidence already delivered.
 
+The internal v2 file is still an offline migration preview. Knowledge-writer
+automation does not independently authorize a registry change: the current
+control is `stopped/manual`, and live selection-evidence admission remains
+subject to the pipeline's separately authorized cutover. See
+[the pipeline operator guide](KNOWLEDGE_PIPELINE.md).
+
 ## CLI and API
 
 ```sh

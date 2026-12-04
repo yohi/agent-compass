@@ -1,6 +1,7 @@
 import copy
 from contextlib import redirect_stdout
 import io
+import os
 import subprocess
 import json
 from types import SimpleNamespace
@@ -39,6 +40,48 @@ class AdvisoryTests(unittest.TestCase):
         self.decision = {"index": 1, "status": "recommended", "placement": "author-guidance"}
         self.answer = {"items": [{"index": 1, "verdict": "ADOPT", "reason": "根拠が一致。",
                                   "decision": self.decision}]}
+
+    def test_advisory_inference_uses_live_legacy_control_guard(self):
+        guarded = []
+
+        def run_guard(operation, effect, **_):
+            guarded.append(operation)
+            return effect()
+
+        class BrokenOpener:
+            def open(self, *_args, **_kwargs):
+                raise OSError("synthetic provider outage")
+
+        with patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "legacy_advisory"},
+            clear=False,
+        ), patch(
+            "knowledge_pipeline.guard_legacy_effect",
+            side_effect=run_guard,
+            create=True,
+        ), patch.object(a, "build_opener", return_value=BrokenOpener()):
+            with self.assertRaises(OSError):
+                a.http_json(
+                    "https://provider.invalid/chat/completions",
+                    "synthetic-key",
+                    {"messages": [{"role": "user", "content": "synthetic"}]},
+                )
+
+        self.assertEqual(guarded, ["legacy_advisory"])
+
+    def test_advisory_post_is_denied_when_operation_is_unset(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            a, "build_opener",
+            side_effect=OSError("provider request escaped the control fence"),
+        ) as opener:
+            with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+                a.http_json(
+                    "https://provider.invalid/chat/completions",
+                    "synthetic-key",
+                    {"messages": [{"role": "user", "content": "synthetic"}]},
+                )
+
+        opener.assert_not_called()
 
     def test_model_variables(self):
         c = a.config({"NVIDIA_PRIMARY_MODEL": "example/model-v2",

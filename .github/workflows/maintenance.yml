@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: agent-compass-knowledge-maintenance
+  group: agent-compass-knowledge-writer
   cancel-in-progress: false
 jobs:
   maintenance:
@@ -29,6 +29,10 @@ jobs:
       - name: Analyze public sources and propose updates
         env:
           GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_CONTROL_OPERATION: legacy_maintenance
+          KNOWLEDGE_CONTROL_MODE: legacy
+          KNOWLEDGE_CONTROL_ENABLED: ${{ vars.GEMINI_FREE_TIER_CONFIRMED == 'true' && secrets.GEMINI_API_KEY != '' }}
+          KNOWLEDGE_CONTROL_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           FREE_TIER_CONFIRMED: ${{ vars.GEMINI_FREE_TIER_CONFIRMED }}
           GEMINI_CLASSIFY_MODEL: ${{ vars.GEMINI_CLASSIFY_MODEL }}

@@ -882,6 +882,42 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
 
 
 class KnowledgeBatchLifecycleTests(unittest.TestCase):
+    def test_published_batch_still_rechecks_canonical_merge_before_resume(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        batch = {
+            **persisted_batch(plan),
+            "status": "PUBLISHED",
+            "head": "b" * 40,
+            "branch": f"knowledge-batches/{plan['batch_id']}",
+            "merge_sha": "c" * 40,
+            "publication_manifest_sha256": "9" * 64,
+        }
+        for candidate in candidates:
+            candidate["state"] = "MERGED"
+        store = candidate_store(candidates, batch)
+        endpoint = BatchEndpoint()
+        endpoint.canonical_merge_result = {
+            "status": "MERGED",
+            "ancestor": True,
+            "base": plan["base"],
+            "batch_id": plan["batch_id"],
+            "tree_digest": plan["expected_tree"],
+            "receipt_digest": plan["file_digests"][
+                f"adoptions/{plan['batch_id']}.json"
+            ],
+            "record_digests": plan["record_digests"],
+            "merge_sha": "c" * 40,
+        }
+
+        reconciled = knowledge_batch.reconcile_merge(batch, endpoint, store)
+
+        self.assertEqual(reconciled["status"], "PUBLISHED")
+        self.assertEqual(
+            store.load()[1]["batches"][plan["batch_id"]]["status"],
+            "PUBLISHED",
+        )
+
     def test_merge_reconciliation_uses_canonical_ancestry_and_exact_records(self):
         candidates, context = batch_fixture(1)
         plan = knowledge_batch.plan_batch(candidates, context)

@@ -4,6 +4,7 @@ import json
 import unittest
 
 import knowledge_domains
+import knowledge_batch
 import model_selection
 from knowledge_types import canonical
 from knowledge_pipeline_fixtures import make_curator_result
@@ -436,6 +437,54 @@ class KnowledgeSelectionTests(unittest.TestCase):
     def test_selection_domain_exposes_planning_and_cohort_refresh(self):
         self.assertTrue(callable(getattr(knowledge_domains, "plan_selection", None)))
         self.assertTrue(callable(getattr(knowledge_domains, "refresh_cohort", None)))
+
+    def test_batch_plans_authenticated_model_selection_admission(self):
+        candidate, assessment_context, registry, receipt = _new_model_selection_candidate()
+        context = {
+            "master_sha": assessment_context["master_sha"],
+            "policy_identity": assessment_context["policy_identity"],
+            "control_epoch": assessment_context["control_epoch"],
+            "selection_registry": registry,
+            "receipts": {candidate["candidate_id"]: receipt},
+            "candidate_contexts": {
+                candidate["candidate_id"]: assessment_context,
+            },
+            "today_utc": TODAY,
+        }
+
+        plan = knowledge_batch.plan_batch([candidate], context)
+
+        self.assertIsInstance(plan.get("batch_id"), str)
+        self.assertIn("registry/model-selection.json", plan["files"])
+        admitted = json.loads(plan["files"]["registry/model-selection.json"])
+        self.assertIn("gpt-6-astra", {row["id"] for row in admitted["models"]})
+
+    def test_batch_plans_authenticated_maintenance_cohort(self):
+        data, _source, _evidence, entries, context = _maintenance_case(
+            status="UNAVAILABLE",
+        )
+        candidates = [
+            entry["candidate"] for entry in entries
+            if entry["candidate"]["operation_kind"] != "SEMANTIC"
+        ]
+        context.update({
+            "master_sha": "e" * 40,
+            "policy_identity": "d" * 64,
+            "control_epoch": 7,
+            "practices": {},
+            "maintenance_observations": {
+                entry["candidate"]["candidate_id"]: entry["observation"]
+                for entry in entries
+                if entry["candidate"]["operation_kind"] != "SEMANTIC"
+            },
+        })
+
+        plan = knowledge_batch.plan_batch(candidates, context)
+
+        self.assertIsInstance(plan.get("batch_id"), str)
+        updated = json.loads(plan["files"]["registry/model-selection.json"])
+        self.assertEqual(updated["schema_version"], 2)
+        self.assertTrue(any(row["state"] == "UNAVAILABLE" for row in updated["evidence"]))
 
     def test_verified_same_hash_refresh_updates_source_and_evidence_as_one_cohort(self):
         data, source, evidence, entries, context = _maintenance_case()

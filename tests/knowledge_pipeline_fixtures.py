@@ -124,6 +124,7 @@ def make_context(candidate, *, complete=True, final_url=None):
     }
     evidence = copy.deepcopy(candidate["evidence"])
     return {
+        "registry_sha256": "1" * 64,
         "verified_evidence": evidence,
         "evidence_digest": digest(canonical(evidence)),
         "context_digest": "c" * 64,
@@ -142,6 +143,8 @@ def make_context(candidate, *, complete=True, final_url=None):
 
 
 def make_curator_result(candidate, context, *, verdict="ADOPT", risk="LOW"):
+    state = "CURATED" if verdict == "ADOPT" and risk in {"LOW", "MODERATE"} \
+        else "OWNER_REQUIRED"
     decision = {
         "schema_version": 1,
         "kind": "CURATOR",
@@ -173,10 +176,11 @@ def make_curator_result(candidate, context, *, verdict="ADOPT", risk="LOW"):
         "comment_id": 103,
         "receipt_sha256": digest(canonical(decision)),
     }
+    resolved = copy.deepcopy(candidate)
+    resolved["state"] = state
     return {
-        "state": "CURATED" if verdict == "ADOPT" and risk in {"LOW", "MODERATE"}
-        else "OWNER_REQUIRED",
-        "candidate": copy.deepcopy(candidate),
+        "state": state,
+        "candidate": resolved,
         "authenticated": True,
         "decision": decision,
         "pointer": pointer,

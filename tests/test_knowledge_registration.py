@@ -5,6 +5,7 @@ import unittest
 
 import compass
 import discovery
+import knowledge_batch
 import knowledge_domains
 from knowledge_policy import assess
 from knowledge_types import canonical
@@ -307,6 +308,45 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         self.assertEqual(targets[MODEL]["kind"], "model")
         self.assertEqual(targets[MODEL]["lifecycle"]["status"], "unknown")
         self.assertEqual((context["sources"], context["targets"]), before)
+
+    def test_batch_plans_authenticated_registration_component(self):
+        observed = index_observation(self.index)
+        candidates = [
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+            or (
+                item["type"] == "SOURCE_REGISTER"
+                and item["proposed"]["candidate_value"] == LINK
+            )
+        ]
+        context = registration_plan_context(candidates, self.index, observed)
+        context.update({
+            "master_sha": "e" * 40,
+            "policy_identity": "d" * 64,
+            "control_epoch": 7,
+        })
+
+        plan = knowledge_batch.plan_batch(candidates, context)
+
+        self.assertIsInstance(plan.get("batch_id"), str)
+        self.assertEqual(
+            set(plan["files"]) - {f"adoptions/{plan['batch_id']}.json"},
+            {
+                "registry/sources.json",
+                "registry/targets.json",
+                "docs/BEST_PRACTICES.md",
+            },
+        )
+        sources = compass.index(json.loads(plan["files"]["registry/sources.json"]))
+        targets = compass.index(json.loads(plan["files"]["registry/targets.json"]))
+        self.assertIn(
+            next(item["proposed"]["source_id"] for item in candidates
+                 if item["type"] == "MODEL_REGISTER"),
+            sources,
+        )
+        self.assertIn(MODEL, targets)
 
     def test_failed_related_registration_is_atomic_while_unrelated_source_progresses(self):
         observed = index_observation(self.index)

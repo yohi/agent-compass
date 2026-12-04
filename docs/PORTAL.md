@@ -69,6 +69,11 @@ three portable Agent Skills (general guidance, instruction-file specialization a
   The JSON changelog and HTML page are included in the existing file-digest
   manifest and portal health check. No deployment time is inferred from build
   time, and an exact HTTP check remains separate from a successful build.
+- The knowledge-writer control governs inference and registry/PR writes; it
+  does not disable read-only monitoring, health checks, or publication of
+  already committed master content. The offline Task 9 pipeline does not
+  authorize a live merge or Pages dispatch. See
+  [the pipeline cutover runbook](KNOWLEDGE_PIPELINE.md).
 
 Only allowlisted web assets, validated registry data and generated public
 bundles are published. Deployment uses separate build and deploy jobs,
