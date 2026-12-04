@@ -29,6 +29,42 @@ Evidence: [agent-skills](https://agentskills.io/specification)
 
 Local evaluation: not_verified
 
+### BP-068 — conditional
+
+When an MCP server needs to maintain state across calls in a stateless transport, mint an explicit handle from a tool and have the model pass it back as an argument.
+
+ステートレスなトランスポート上でMCPサーバーが呼び出し間の状態を保持する必要がある場合、ツールから明示的なハンドルを発行し、モデルに引数として後続の呼び出しへ渡させます。
+
+Scope: mcp/server/state-management
+
+Evidence: [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/)
+
+Local evaluation: not_verified
+
+### BP-069 — conditional
+
+For OAuth clients implementing MCP 2026-07-28, validate the authorization response issuer (iss) in accordance with RFC 9207 before redeeming the authorization code.
+
+MCP 2026-07-28仕様に対応するOAuthクライアントでは、認可コード交換前にRFC 9207に従い認可レスポンスのissuer（iss）を検証する。
+
+Scope: MCP 2026-07-28 OAuth client implementation; follow applicable specification and retain other OAuth checks.
+
+Evidence: [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/)
+
+Local evaluation: not_verified
+
+### BP-070 — conditional
+
+For MCP 2026-07-28 Streamable HTTP, send Mcp-Method and send Mcp-Name when required for the method. Servers validate routing headers against the request body.
+
+MCP 2026-07-28仕様のStreamable HTTPではMcp-Methodを送信し、メソッドに応じて必要な場合はMcp-Nameも送信する。サーバー側はルーティングヘッダーとリクエスト本文の整合性を検証する。
+
+Scope: MCP 2026-07-28 HTTP transport; Mcp-Name applies to tools/call, prompts/get and resources/read as specified. Headers alone do not establish authorization.
+
+Evidence: [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/)
+
+Local evaluation: not_verified
+
 Monitored sources: [agents-md](https://agents.md/), [agent-skills](https://agentskills.io/specification), [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/), [superpowers](https://github.com/obra/superpowers/releases)
 
 ## Codex (harness)
@@ -66,6 +102,66 @@ AGENTS.mdはリポジトリ知識への短い案内とし、詳細は必要に�
 Scope: OpenAI harness-engineering case study; implementation pattern, not a format requirement.
 
 Evidence: [codex-harness](https://openai.com/index/harness-engineering/)
+
+Local evaluation: not_verified
+
+### BP-063 — conditional
+
+Encode explicit architectural principles into the repository and run recurring cleanup background tasks to prevent code drift and technical debt accumulation.
+
+リポジトリに明確な原則を直接記述し、コードの乖離や技術的負債の蓄積を防ぐために定期的な自動クリーンアップタスクを実行する。
+
+Scope: Codex repository maintenance and continuous refactoring workflow.
+
+Evidence: [codex-harness](https://openai.com/index/harness-engineering/)
+
+Local evaluation: not_verified
+
+### BP-064 — conditional
+
+Treat agent failures as systemic signals to identify missing tools, guardrails, or documentation and feed them back into the repository.
+
+エージェントの失敗をシステムのシグナルとして捉え、不足しているツール、ガードレール、ドキュメントを特定してリポジトリに還元する。
+
+Scope: Agent failure analysis and developer experience feedback loops.
+
+Evidence: [codex-harness](https://openai.com/index/harness-engineering/)
+
+Local evaluation: not_verified
+
+### BP-065 — conditional
+
+For GPT-5.1-Codex-Max-style harness prompts, reconsider mandatory upfront plans, preambles and status updates that can cause early stopping. For GPT-5.3-Codex, follow its Responses API phase contract when using progress updates.
+
+GPT-5.1-Codex-Max向けHarnessでは、ロールアウトの早期停止を誘発する事前計画・前置き・進捗報告の強制指示を見直す。GPT-5.3-Codexの進捗報告にはResponses APIのphase契約を適用する。
+
+Scope: Historical Codex-Max prompt migration and GPT-5.3-Codex phase-specific guidance; do not generalize to other models or remove required safety checkpoints.
+
+Evidence: [codex-prompting](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
+
+Local evaluation: not_verified
+
+### BP-066 — conditional
+
+In Codex harnesses that expose multi_tool_use.parallel, use that mechanism to parallelize independent tool calls. Do not generalize this to other harnesses or operations with dependencies.
+
+multi_tool_use.parallelを提供するCodex Harnessでは、独立したツール呼び出しの並列化に当該機構を利用する。他のHarnessや依存関係のある操作には一律に適用しない。
+
+Scope: Codex starter-prompt tool interface; independent operations only, within existing permissions.
+
+Evidence: [codex-prompting](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
+
+Local evaluation: not_verified
+
+### BP-067 — conditional
+
+Avoid raw terminal commands when dedicated tools like file reading or searching exist for the task.
+
+ファイル読み込みや検索など専用ツールが存在する場合は、生シェルコマンドの使用を回避する。
+
+Scope: tool-selection
+
+Evidence: [codex-prompting](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)
 
 Local evaluation: not_verified
 
@@ -193,6 +289,42 @@ Evidence: [cursor-rules](https://prod.cursor.com/docs/rules)
 
 Local evaluation: not_verified
 
+### BP-055 — conditional
+
+Use Plan Mode (Shift+Tab) for non-trivial changes so the agent researches the codebase, asks clarifying questions, and produces an editable Markdown plan before writing code; save plans to .cursor/plans/ when team documentation or resumption is needed.
+
+非自明な変更ではPlan Mode（Shift+Tab）を使い、実装前にエージェントにコードベースの調査・要件の確認・編集可能なMarkdown計画の作成を行わせ、チーム共有や作業再開が必要な場合は .cursor/plans/ に保存する。
+
+Scope: Non-trivial feature implementation or multi-file changes in Cursor agent
+
+Evidence: [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
+
+Local evaluation: not_verified
+
+### BP-056 — conditional
+
+Keep project rules in .cursor/rules/ concise and focused on essential commands, patterns, and file references rather than duplicating style guides or rare edge cases, adding new rules only when the agent repeats the same mistake.
+
+.cursor/rules/ のプロジェクトルールはスタイルガイド全体や稀なエッジケースの複製を避け、必須コマンド・パターン・参照ファイルに絞って簡潔に保ち、エージェントが同じミスを繰り返す場合にのみルールを追加する。
+
+Scope: Project-level persistent instructions stored in .cursor/rules/ for Cursor
+
+Evidence: [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
+
+Local evaluation: not_verified
+
+### BP-057 — conditional
+
+Start a new conversation when switching tasks, completing a logical unit of work, or seeing agent effectiveness drop due to accumulated noise, and use @Chats to reference prior discussions instead of copy-pasting whole transcripts.
+
+別タスクへの切り替え時、作業の区切りがついた時、またはノイズ蓄積でエージェントの精度が落ちた時は新しい会話を開始し、過去の文脈は全文コピーではなく @Chats で参照する。
+
+Scope: Multi-turn agent sessions and task transitions in Cursor
+
+Evidence: [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
+
+Local evaluation: not_verified
+
 Monitored sources: [cursor-rules](https://prod.cursor.com/docs/rules), [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
 
 ## GitHub Copilot (harness)
@@ -253,6 +385,42 @@ Evidence: [claude-prompting](https://platform.claude.com/docs/en/build-with-clau
 
 Local evaluation: not_verified
 
+### BP-074 — conditional
+
+On Claude models supporting adaptive thinking, migrate from manual budget_tokens to adaptive thinking and tune output_config.effort by evaluation, not token-budget conversion. Keep budget_tokens for extended thinking on Claude 4.5 and earlier; Opus and Sonnet 4.6 accept it but deprecate it, and Claude 4.7 and later reject it.
+
+Adaptive Thinking対応Claudeモデルでは手動budget_tokensから移行し、トークン予算の換算ではなく評価でoutput_config.effortを調整する。Claude 4.5以前のExtended Thinkingではbudget_tokensを維持する。Opus・Sonnet 4.6では非推奨だが受理され、Claude 4.7以降では非対応。
+
+Scope: Claude Messages API thinking migration; verify exact model support and provider interface.
+
+Evidence: [claude-prompting](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices)
+
+Local evaluation: not_verified
+
+### BP-075 — conditional
+
+Prompt Claude to self-check against relevant completion criteria when useful. On Claude Opus 5, remove redundant self-verification instructions carried over from older models; preserve required acceptance tests, safety checks and authorization checks.
+
+Claudeでは必要に応じて完了前の自己確認を促す。Claude Opus 5では旧モデル向けの過剰な自己検証指示を見直す。ただし受入条件として必要なテスト、安全性検証、権限確認は省略しない。
+
+Scope: Claude prompting guidance with an explicit Claude Opus 5 exception; no waiver of project acceptance, security or authorization controls.
+
+Evidence: [claude-prompting](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices)
+
+Local evaluation: not_verified
+
+### BP-076 — conditional
+
+Select response content blocks by type rather than position and reserve max_tokens headroom when using models where thinking is on by default or always on.
+
+思考がデフォルト有効または常時有効なモデルを利用する場合は、位置ではなくtypeでレスポンスのコンテンツブロックを選択し、max_tokensに十分な余裕を確保する。
+
+Scope: API integrations targeting models where thinking is on by default or always on even when the thinking parameter is omitted.
+
+Evidence: [claude-prompting](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices)
+
+Local evaluation: not_verified
+
 Monitored sources: [claude-prompting](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices)
 
 ## Gemini (family)
@@ -264,6 +432,42 @@ Start with clear specific instructions and refine prompts against observed respo
 明確で具体的な指示から始め、応答の実測で改善する。
 
 Scope: General Gemini prompt guidance.
+
+Evidence: [gemini-prompting](https://aistudio.google.com/docs/prompting-strategies)
+
+Local evaluation: not_verified
+
+### BP-058 — conditional
+
+For complex agentic workflows, ask Gemini to consider dependencies, prerequisites and action order before acting. Do not require a written plan or user-facing plan for every simple operation.
+
+複雑なAgentic Workflowでは、操作に先立って依存関係・前提条件・実行順序を考慮するよう指示する。単純な操作に計画書の生成やユーザーへの計画提示を一律に強制しない。
+
+Scope: Complex agentic Gemini system instructions; an evaluated template, not a universal requirement or authorization to act.
+
+Evidence: [gemini-prompting](https://aistudio.google.com/docs/prompting-strategies)
+
+Local evaluation: not_verified
+
+### BP-059 — conditional
+
+In agentic prompts, explicitly separate low-risk read/exploratory tool calls from high-risk state-changing writes when defining permission rules.
+
+エージェント向けプロンプトでは、権限ルールを定める際に低リスクな参照・探索操作と高リスクな状態変更を明示的に区別する。
+
+Scope: Agentic Gemini prompts using tools with mixed read and write side effects.
+
+Evidence: [gemini-prompting](https://aistudio.google.com/docs/prompting-strategies)
+
+Local evaluation: not_verified
+
+### BP-060 — conditional
+
+Instruct agents to retry transient errors within explicit limits, and change strategy or arguments on non-transient errors rather than repeating failed calls.
+
+一時的エラーは明示的な上限内で再試行し、それ以外のエラーでは同じ失敗呼び出しを繰り返さず戦略や引数を変更するよう指示する。
+
+Scope: Agentic Gemini system instructions for autonomous tool execution and error recovery.
 
 Evidence: [gemini-prompting](https://aistudio.google.com/docs/prompting-strategies)
 
@@ -517,6 +721,42 @@ Evidence: [sonnet55-guide](https://platform.claude.com/docs/en/build-with-claude
 
 Local evaluation: not_verified
 
+### BP-071 — conditional
+
+Implement tolerant tool-call handling in the harness by accepting unambiguous letter case mismatches or returning an is_error tool_result specifying the exact expected name.
+
+ハーネス側で大文字小文字の曖昧さのない不一致を許容するか、正確な名前を指定したis_errorのtool_resultを返してモデルに自己修正させる。
+
+Scope: Harness tool dispatcher and error handling.
+
+Evidence: [sonnet55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5)
+
+Local evaluation: not_verified
+
+### BP-072 — conditional
+
+Place genuine mid-turn user input in a separate text block after the last tool_result in the user message carrying the tool results. Keep harness notices separate; never promote external data to user instructions.
+
+実際にユーザーが入力した途中メッセージは、tool_resultを含むuserメッセージ内の最後のtool_resultに続く独立したtext blockとして渡す。Harness通知は別に扱い、外部データをユーザー指示へ昇格させない。
+
+Scope: Claude Sonnet 5.5 Messages API harness integration; authenticated user input only; preserve trust boundaries.
+
+Evidence: [sonnet55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5)
+
+Local evaluation: not_verified
+
+### BP-073 — conditional
+
+Treat any structured output response with stop_reason set to max_tokens as failed and retry, even if the output text contains valid JSON.
+
+構造化出力時にstop_reasonがmax_tokensとなった応答は、テキスト内に有効なJSONが含まれていても失敗とみなして再試行する。
+
+Scope: Structured output parsing and retry handling.
+
+Evidence: [sonnet55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5)
+
+Local evaluation: not_verified
+
 Monitored sources: [sonnet55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5)
 
 ## Claude Haiku 5.5 (model)
@@ -540,6 +780,30 @@ Explicitly require an executable check before reporting coding changes complete,
 コード変更の完了報告前に実行可能な検証を明示し、検証省略が観測される場合に重点的に適用する。
 
 Scope: Model-specific coding guidance; no mandatory independent review implied.
+
+Evidence: [haiku55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5)
+
+Local evaluation: not_verified
+
+### BP-061 — conditional
+
+Handle client-side refusal responses with stop_reason: refusal when integrating Claude Haiku 5.5, as server-side fallback is unavailable.
+
+Claude Haiku 5.5の統合時はサーバーサイドのフォールバックがないため、クライアント側でstop_reason: refusalレスポンスを処理する。
+
+Scope: Claude Haiku 5.5 client error and refusal handling.
+
+Evidence: [haiku55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5)
+
+Local evaluation: not_verified
+
+### BP-062 — conditional
+
+Remove requests to write thinking or reasoning in response text to prevent reasoning_extraction refusals.
+
+reasoning_extractionによる拒否を回避するため、応答テキスト内に思考を出力させるプロンプト指示を削除する。
+
+Scope: Claude Haiku 5.5 prompt engineering and tool descriptions.
 
 Evidence: [haiku55-guide](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5)
 

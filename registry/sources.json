@@ -23,7 +23,7 @@
     "url": "https://blog.modelcontextprotocol.io/posts/2026-07-28/",
     "target": "common",
     "kind": "official-blog",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -50,7 +50,7 @@
     "url": "https://openai.com/index/harness-engineering/",
     "target": "codex",
     "kind": "official-blog",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -59,7 +59,7 @@
     "url": "https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide",
     "target": "codex",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -95,7 +95,7 @@
     "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices",
     "target": "claude",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -140,7 +140,7 @@
     "url": "https://aistudio.google.com/docs/prompting-strategies",
     "target": "gemini",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -158,7 +158,7 @@
     "url": "https://cursor.com/blog/agent-best-practices",
     "target": "cursor",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -257,7 +257,7 @@
     "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-sonnet-5-5",
     "target": "claude-sonnet-5.5",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
@@ -266,7 +266,7 @@
     "url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-haiku-5-5",
     "target": "claude-haiku-5.5",
     "kind": "official-guide",
-    "checked": "2026-11-27",
+    "checked": "2026-12-04",
     "format": "html"
   },
   {
