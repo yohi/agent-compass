@@ -1,0 +1,25 @@
+name: Validate knowledge batch contract
+on:
+  workflow_dispatch:
+permissions:
+  actions: read
+  checks: read
+  contents: read
+  issues: read
+  pull-requests: read
+  statuses: read
+jobs:
+  trusted-fixtures:
+    if: github.repository == 'yohi/agent-compass' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run trusted offline batch-validation fixtures
+        run: python -m unittest discover -s tests -p 'test_knowledge_batch.py' -v
