@@ -901,6 +901,12 @@ def _validate_authority(authority):
                  "receipt_authority_job")
 
 
+def validate_receipt_authority(authority: dict) -> dict:
+    """Validate and copy the trusted receipt authority configuration."""
+    _validate_authority(authority)
+    return deepcopy(authority)
+
+
 def _validate_decision_receipt(receipt, authority):
     _require(set(receipt) == DECISION_FIELDS, "decision_receipt_fields")
     _require(isinstance(receipt["kind"], str) and receipt["kind"] == "CURATOR",
@@ -1290,3 +1296,87 @@ def recover_receipt(
     if len(digests) != 1:
         raise ValueError("conflicting_authenticated_receipts")
     return deepcopy(usable[0])
+
+
+def recover_receipt_with_pointer(
+    candidate: dict,
+    reservation_id: str,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> dict:
+    """Recover authenticated proof and distinguish API outages from unusable proof."""
+    try:
+        comments = endpoint.find_comments(
+            authority["issue_number"], RECEIPT_MARKER, MAX_RECEIPT_LOOKUP
+        )
+    except Exception:
+        return {"status": "UNAVAILABLE"}
+    if not isinstance(comments, list) or len(comments) >= MAX_RECEIPT_LOOKUP:
+        return {"status": "UNAVAILABLE"}
+    matching = []
+    for comment in comments:
+        receipt = _receipt_from_comment(comment)
+        if isinstance(receipt, dict) and receipt.get("kind") == "CURATOR" \
+                and receipt.get("reservation_id") == reservation_id:
+            matching.append((comment, receipt))
+    if not matching:
+        return {"status": "MISSING"}
+
+    try:
+        receipt = recover_receipt(candidate, reservation_id, context, endpoint, authority)
+    except (ValueError, TypeError, KeyError):
+        raise
+    if receipt is None:
+        recovered = []
+        for comment, published in matching:
+            comment_id = comment.get("id") if isinstance(comment, dict) else None
+            if type(comment_id) is not int or comment_id <= 0:
+                continue
+            pointer = {
+                "issue_number": authority["issue_number"],
+                "comment_id": comment_id,
+                "receipt_sha256": hashlib.sha256(_canonical_bytes(published)).hexdigest(),
+            }
+            try:
+                trusted = authenticate_receipt(pointer, candidate, context, endpoint, authority)
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                continue
+            if trusted == published:
+                recovered.append((trusted, pointer))
+        if len(recovered) > 1:
+            raise ValueError("duplicate_authenticated_receipt_pointers")
+        if recovered:
+            return {
+                "status": "AUTHENTICATED",
+                "receipt": deepcopy(recovered[0][0]),
+                "pointer": recovered[0][1],
+            }
+        return {"status": "UNAUTHENTICATED"}
+
+    matches = []
+    for comment, published in matching:
+        if not isinstance(comment, dict):
+            continue
+        comment_id = comment.get("id")
+        if published != receipt or type(comment_id) is not int or comment_id <= 0:
+            continue
+        pointer = {
+            "issue_number": authority["issue_number"],
+            "comment_id": comment_id,
+            "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
+        }
+        try:
+            if authenticate_receipt(pointer, candidate, context, endpoint, authority) == receipt:
+                matches.append(pointer)
+        except (ValueError, TypeError, KeyError) as exc:
+            if str(exc).endswith("_unavailable"):
+                return {"status": "UNAVAILABLE"}
+            continue
+    if len(matches) != 1:
+        if len(matches) > 1:
+            raise ValueError("duplicate_authenticated_receipt_pointers")
+        return {"status": "UNAUTHENTICATED"}
+    return {"status": "AUTHENTICATED", "receipt": deepcopy(receipt), "pointer": matches[0]}
