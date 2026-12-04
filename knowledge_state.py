@@ -968,17 +968,15 @@ def _validate_maintenance_receipt(receipt, authority):
     _require(locator_digest is None or isinstance(locator_digest, str)
              and SHA256_RE.fullmatch(locator_digest) is not None,
              "maintenance_receipt_locator_digest")
-    if source_hash is None or locator_digest is None:
+    if source_hash is None:
         _require(receipt["operation_kind"] == "SUPPRESS"
-                 and prior is None and source_hash is None and locator_digest is None,
+                 and prior is None and locator_digest is None,
                  "maintenance_receipt_unverified_suppression")
-    if receipt["operation_kind"] != "SUPPRESS":
+    else:
         _sha256(source_hash, "maintenance_receipt_source_hash")
         _sha256(locator_digest, "maintenance_receipt_locator_digest")
-        _require(prior is not None, "maintenance_receipt_prior_required")
-    elif prior is not None:
-        _sha256(source_hash, "maintenance_receipt_source_hash")
-        _sha256(locator_digest, "maintenance_receipt_locator_digest")
+        if receipt["operation_kind"] != "SUPPRESS":
+            _require(prior is not None, "maintenance_receipt_prior_required")
     _bounded_text(receipt["reason"], "maintenance_receipt_reason")
     return receipt
 

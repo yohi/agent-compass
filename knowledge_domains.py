@@ -2,16 +2,20 @@
 from __future__ import annotations
 
 import copy
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import hashlib
+import json
 import re
 
 import adoption
 import compass
+import discovery
 import generator
 import maintenance
+import registration
 from knowledge_policy import assess, placement_for_category
-from knowledge_types import canonical, validate_candidate
+from knowledge_state import _validate_receipt
+from knowledge_types import canonical, revision_digest, validate_candidate
 
 
 _PRACTICE_ID = re.compile(r"BP-[0-9]+\Z")
@@ -21,6 +25,18 @@ _OUT_PATHS = {
     "registry/audit.json",
     "docs/BEST_PRACTICES.md",
 }
+_MAINTENANCE_STATUS = {
+    "VERIFIED_UNCHANGED", "VERIFIED_CHANGED", "VERIFIED_WITHDRAWN",
+    "UNAVAILABLE", "INCOMPLETE", "SUPPRESSED", "STALE", "WITHDRAWN",
+}
+_ERROR_CODES = {
+    "timeout", "network_or_io_error", "decode_error", "endpoint_not_allowed",
+    "unsupported_content_type", "size_limit", "empty_or_short_content",
+    "invalid_response", "incomplete_document",
+}
+_REVALIDATION_WINDOW_DAYS = 7
+_REVALIDATION_SLOTS = 10
+_REVALIDATION_RESERVED_NONURGENT = 2
 
 
 def _record_key(candidate):
@@ -125,11 +141,1064 @@ def _candidate_context(context, candidate_id):
         for field in (
             "verified_evidence", "evidence_digest", "context_digest",
             "policy_identity", "master_sha", "workflow_blob_sha",
-            "control_epoch", "source_snapshots", "conflicts",
+            "control_epoch", "source_snapshots", "registration_snapshots",
+            "discovery_indexes", "observed_candidates", "sources", "targets",
+            "practices", "conflicts", "verified_prior_decision_pointer",
+            "today_utc",
         ):
             if field in binding:
                 result[field] = copy.deepcopy(binding[field])
     return result
+
+
+def _registration_candidate(
+    *,
+    index,
+    observation,
+    text,
+    kind,
+    value,
+    target_id,
+    target_name,
+    source_id,
+    source_url,
+    source_candidate_id=None,
+    registry_digest,
+    assessment_target=None,
+    expected_record_digest=None,
+    lifecycle="unknown",
+    evidence_quote=None,
+):
+    quote = evidence_quote or value
+    start = text.find(quote)
+    if start < 0:
+        return None
+    end = start + len(quote)
+    if kind == "SOURCE_REGISTER" and value not in quote \
+            or kind != "SOURCE_REGISTER" \
+            and not registration.literal_model(quote, value):
+        return None
+    source_hash = observation["sha256"]
+    locator = {
+        "unit": "unicode-codepoint",
+        "start": start,
+        "end": end,
+        "excerpt_sha256": hashlib.sha256(text[start:end].encode("utf-8")).hexdigest(),
+    }
+    candidate_kind = "link" if kind == "SOURCE_REGISTER" else "model-mention"
+    proposed = {
+        "index": index["id"],
+        "candidate_kind": candidate_kind,
+        "candidate_value": value,
+        "target_id": target_id,
+        "target_name": target_name,
+        "source_id": source_id,
+        "source_url": source_url,
+        "source_kind": "official-docs",
+        "source_format": index["format"],
+        "lifecycle": lifecycle,
+    }
+    candidate_identity = _new_candidate_id([
+        "official-index-registration-v1",
+        kind,
+        index["id"],
+        value,
+        source_hash,
+    ])
+    candidate = {
+        "schema_version": 1,
+        "candidate_id": candidate_identity,
+        "revision": 1,
+        "type": kind,
+        "operation_kind": "SEMANTIC",
+        "target": assessment_target or index["target"],
+        "source_id": index["id"],
+        "source_sha256": source_hash,
+        "evidence": [{
+            "source_id": index["id"],
+            "source_sha256": source_hash,
+            "locator": locator,
+        }],
+        "proposed": proposed,
+        "expected_record_digest": expected_record_digest,
+        "dependencies": [source_candidate_id] if source_candidate_id else [],
+        "risk": "LOW",
+        "state": "DISCOVERED",
+        "attempts": {
+            "extraction": 0, "curation": 0, "recovery": 0,
+            "revision": 0, "evidence": 0,
+        },
+        "provenance": {
+            "origin": "official-index-discovery",
+            "source_snapshot": {
+                "sha256": source_hash,
+                "chunk": {"start": start, "end": end},
+            },
+            "registry_sha256": registry_digest,
+            "checked_at": observation["checked_at"],
+            "model_route": {
+                "provider": "discovery",
+                "model": "official-index-observation",
+            },
+            "parent_revision_digest": None,
+        },
+    }
+    return validate_candidate(candidate)
+
+
+def _explicit_lifecycle(text, model):
+    sentence_pattern = re.compile(r"[^.!?\n]+(?:[.!?]+|$)")
+    markers = (
+        ("generally-available", re.compile(r"\bgenerally available\b|\bGA\b", re.I)),
+        ("deprecated", re.compile(r"\bdeprecated\b", re.I)),
+        ("retired", re.compile(r"\bretired\b", re.I)),
+        ("preview", re.compile(r"\bpreview\b", re.I)),
+    )
+    for match in sentence_pattern.finditer(text):
+        sentence = match.group().strip()
+        if not registration.literal_model(sentence, model):
+            continue
+        states = [state for state, marker in markers if marker.search(sentence)]
+        if len(states) == 1:
+            return states[0], sentence
+        if len(states) > 1:
+            return None, None
+    return None, None
+
+
+def discover_candidates(indexes: dict, observations: list[dict], canonical: dict) -> list[dict]:
+    """Build stable, untrusted candidates only from current observations of trusted indexes."""
+    if not isinstance(indexes, dict) or not isinstance(observations, list) \
+            or not isinstance(canonical, dict):
+        raise ValueError("registration_discovery_input")
+    targets = canonical.get("targets")
+    sources = canonical.get("sources")
+    if not isinstance(targets, dict) or not isinstance(sources, dict):
+        raise ValueError("registration_canonical_registry")
+    trusted_indexes = discovery.load_indexes(targets)
+    for index_id, index in indexes.items():
+        if not isinstance(index_id, str) or index_id not in trusted_indexes \
+                or index != trusted_indexes[index_id]:
+            raise ValueError("registration_untrusted_index")
+    registry_digest = hashlib.sha256(canonical_bytes({
+        "sources": sources,
+        "targets": targets,
+        "practices": canonical.get("practices", {}),
+    })).hexdigest()
+    by_observation = {}
+    for observation in observations:
+        if not isinstance(observation, dict):
+            raise ValueError("registration_observation")
+        index_id = observation.get("id")
+        index = indexes.get(index_id)
+        if index is None:
+            raise ValueError("registration_observation_index")
+        text = observation.get("normalized_content")
+        if not isinstance(text, str) or observation.get("complete") is not True \
+                or observation.get("final_url") != index["url"] \
+                or hashlib.sha256(text.encode("utf-8")).hexdigest() != observation.get("sha256"):
+            raise ValueError("registration_observation_stale")
+        checked_at = observation.get("checked_at")
+        if not isinstance(checked_at, str) \
+                or re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", checked_at) is None:
+            raise ValueError("registration_observation_time")
+        pairs = observation.get("candidates")
+        if not isinstance(pairs, list):
+            raise ValueError("registration_observation_candidates")
+        normalized_pairs = []
+        for item in pairs:
+            if not isinstance(item, (tuple, list)) or len(item) != 2 \
+                    or item[0] not in {"link", "model-mention"} \
+                    or not isinstance(item[1], str):
+                raise ValueError("registration_observation_candidate")
+            normalized_pairs.append((item[0], item[1]))
+        normalized_pairs = sorted(
+            set(normalized_pairs), key=lambda pair: (pair[0], pair[1]),
+        )
+        normalized_observation = copy.deepcopy(observation)
+        normalized_observation["candidates"] = normalized_pairs
+        key = (index_id, observation["sha256"])
+        if key in by_observation and by_observation[key] != normalized_observation:
+            raise ValueError("registration_observation_conflict")
+        by_observation[key] = normalized_observation
+
+    result = []
+    for (index_id, _), observation in sorted(by_observation.items()):
+        index = indexes[index_id]
+        text = observation["normalized_content"]
+        pairs = observation["candidates"]
+        observed_links = {
+            value for kind, value in pairs
+            if kind == "link"
+            and discovery.candidate_url(value, index["url"], index) == value
+            and re.search(re.escape(value), text)
+        }
+        source_candidates = {}
+        target = targets.get(index["target"])
+        if not isinstance(target, dict) or target.get("id") != index["target"]:
+            raise ValueError("registration_index_target")
+        for value in sorted(observed_links):
+            if any(
+                row.get("url", "").rstrip("/") == value.rstrip("/")
+                and row.get("target") == index["target"]
+                for row in sources.values()
+                if isinstance(row, dict)
+            ):
+                continue
+            source_id = "discovered-" + _new_candidate_id(
+                [index_id, value, observation["sha256"]],
+            )[:24]
+            candidate = _registration_candidate(
+                index=index,
+                observation=observation,
+                text=text,
+                kind="SOURCE_REGISTER",
+                value=value,
+                target_id=index["target"],
+                target_name=target["name"],
+                source_id=source_id,
+                source_url=value,
+                registry_digest=registry_digest,
+            )
+            if candidate is not None:
+                source_candidates[value] = candidate
+                result.append(candidate)
+
+        for kind, value in pairs:
+            if kind != "model-mention" \
+                    or not any(value.startswith(prefix) for prefix in index["model_prefixes"]) \
+                    or not re.search(r"\d", value) \
+                    or not registration.literal_model(text, value):
+                continue
+            lifecycle, lifecycle_quote = _explicit_lifecycle(text, value)
+            existing_model = targets.get(value)
+            if existing_model is not None:
+                if not isinstance(existing_model, dict):
+                    continue
+                existing_lifecycle = existing_model.get("lifecycle")
+                existing_lifecycle = existing_lifecycle.get("status") \
+                    if isinstance(existing_lifecycle, dict) else None
+                if existing_model.get("kind") != "model" \
+                        or existing_model.get("id") != value \
+                        or lifecycle is None \
+                        or lifecycle == existing_lifecycle:
+                    continue
+                lifecycle_kind = "MODEL_LIFECYCLE_UPDATE"
+            else:
+                lifecycle_kind = "MODEL_REGISTER"
+                lifecycle = lifecycle or "unknown"
+                lifecycle_quote = lifecycle_quote or value
+            related_link = next(
+                (link for link in sorted(observed_links)
+                 if value.casefold() in link.casefold()),
+                None,
+            )
+            source_candidate = source_candidates.get(related_link)
+            registration_target = value if existing_model is not None else index["target"]
+            existing_source = next(
+                (row for row in sources.values()
+                 if isinstance(row, dict)
+                 and row.get("url", "").rstrip("/") == (related_link or index["url"]).rstrip("/")
+                 and row.get("target") == registration_target),
+                None,
+            )
+            if existing_source is not None:
+                proposed_source_id = existing_source["id"]
+            else:
+                proposed_source_id = "discovered-" + _new_candidate_id(
+                    [index_id, related_link or value, value, observation["sha256"]],
+                )[:24]
+            candidate = _registration_candidate(
+                index=index,
+                observation=observation,
+                text=text,
+                kind=lifecycle_kind,
+                value=value,
+                target_id=value,
+                target_name=(
+                    existing_model["name"] if existing_model is not None else value
+                ),
+                source_id=proposed_source_id,
+                source_url=related_link or index["url"],
+                source_candidate_id=(
+                    source_candidate["candidate_id"] if source_candidate else None
+                ),
+                registry_digest=registry_digest,
+                assessment_target=(
+                    value if existing_model is not None else index["target"]
+                ),
+                expected_record_digest=(
+                    hashlib.sha256(canonical_bytes(existing_model)).hexdigest()
+                    if existing_model is not None else None
+                ),
+                lifecycle=lifecycle,
+                evidence_quote=lifecycle_quote,
+            )
+            if candidate is not None:
+                result.append(candidate)
+    return sorted(result, key=lambda item: item["candidate_id"])
+
+
+def canonical_bytes(value):
+    return canonical(value)
+
+
+def _utc_day(value):
+    try:
+        parsed = date.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None or parsed.isoformat() != value:
+        raise ValueError("maintenance_date_invalid")
+    return parsed
+
+
+def _utc_stamp(day):
+    return day.isoformat() + "T00:00:00Z"
+
+
+def _valid_digest(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _valid_git_sha(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _valid_pointer(value):
+    return isinstance(value, dict) and set(value) == {
+        "issue_number", "comment_id", "receipt_sha256",
+    } and type(value["issue_number"]) is int and value["issue_number"] > 0 \
+        and type(value["comment_id"]) is int and value["comment_id"] > 0 \
+        and _valid_digest(value["receipt_sha256"])
+
+
+def _canonical_admission_pointer(evidence, context, source_hash):
+    admissions = context.get("canonical_admissions")
+    proof = admissions.get(evidence["id"]) if isinstance(admissions, dict) else None
+    if not isinstance(proof, dict) or set(proof) != {
+        "status", "ancestor", "merge_sha", "source_sha256",
+        "record_sha256", "policy_identity", "prior_decision_pointer",
+    }:
+        return None
+    pointer = proof["prior_decision_pointer"]
+    if proof["status"] != "MERGED" or proof["ancestor"] is not True \
+            or not _valid_git_sha(proof["merge_sha"]) \
+            or proof["source_sha256"] != source_hash \
+            or proof["record_sha256"] != hashlib.sha256(canonical(evidence)).hexdigest() \
+            or proof["policy_identity"] != context.get("policy_identity") \
+            or not _valid_pointer(pointer):
+        return None
+    return copy.deepcopy(pointer)
+
+
+def _prior_pointer(evidence, context, source_hash):
+    if context.get("receipt_log_status") == "EXPIRED":
+        return _canonical_admission_pointer(evidence, context, source_hash)
+    admissions = context.get("canonical_admissions")
+    proof = admissions.get(evidence["id"]) if isinstance(admissions, dict) else None
+    if isinstance(proof, dict):
+        pointer = _canonical_admission_pointer(evidence, context, source_hash)
+        if pointer is not None:
+            return pointer
+    pointers = context.get("prior_decision_pointers")
+    pointer = pointers.get(evidence["id"]) if isinstance(pointers, dict) else None
+    return copy.deepcopy(pointer) if _valid_pointer(pointer) else None
+
+
+def _evidence_binding(row, source, *, source_hash=None):
+    source_hash = source_hash or row.get("source_sha256") or source.get("content_sha256")
+    locator = row.get("evidence_locator")
+    if not _valid_digest(source_hash) or not isinstance(locator, dict) \
+            or set(locator) != {"unit", "start", "end", "excerpt_sha256"} \
+            or locator.get("unit") != "unicode-codepoint" \
+            or type(locator.get("start")) is not int or locator["start"] < 0 \
+            or type(locator.get("end")) is not int or locator["end"] <= locator["start"] \
+            or not _valid_digest(locator.get("excerpt_sha256")):
+        return None
+    return {
+        "source_id": source["id"],
+        "source_sha256": source_hash,
+        "locator": copy.deepcopy(locator),
+    }
+
+
+def _new_candidate_id(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def _make_domain_candidate(
+    source,
+    context,
+    today,
+    *,
+    candidate_type,
+    operation_kind,
+    proposed,
+    evidence,
+    identity_parts,
+    expected_record_digest=None,
+    source_hash=None,
+    state="VALIDATED",
+):
+    if source_hash is None and operation_kind != "SUPPRESS":
+        raise ValueError("maintenance_source_hash")
+    if source_hash is not None and not _valid_digest(source_hash):
+        raise ValueError("maintenance_source_hash")
+    bindings = copy.deepcopy(evidence)
+    if source_hash is None:
+        bindings = []
+        snapshot = {"sha256": None, "chunk": None}
+    else:
+        if not bindings:
+            raise ValueError("maintenance_evidence_locator_missing")
+        locator = bindings[0]["locator"]
+        snapshot = {
+            "sha256": source_hash,
+            "chunk": {"start": locator["start"], "end": locator["end"]},
+        }
+    candidate_id = _new_candidate_id(identity_parts)
+    candidate = {
+        "schema_version": 1,
+        "candidate_id": candidate_id,
+        "revision": 1,
+        "type": candidate_type,
+        "operation_kind": operation_kind,
+        "target": source["target"],
+        "source_id": source["id"],
+        "source_sha256": source_hash,
+        "evidence": bindings,
+        "proposed": copy.deepcopy(proposed),
+        "expected_record_digest": expected_record_digest,
+        "dependencies": [],
+        "risk": "LOW",
+        "state": state,
+        "attempts": {
+            "extraction": 0, "curation": 0, "recovery": 0,
+            "revision": 0, "evidence": 0,
+        },
+        "provenance": {
+            "origin": "source-maintenance",
+            "source_snapshot": snapshot,
+            "registry_sha256": context["registry_sha256"],
+            "checked_at": _utc_stamp(today),
+            "model_route": {"provider": "maintenance", "model": "offline-no-inference"},
+            "parent_revision_digest": None,
+        },
+    }
+    return validate_candidate(candidate)
+
+
+def _observation_id(source, today, source_hash, evidence_rows, operation_kind, status, error):
+    prior_digest = hashlib.sha256(canonical(evidence_rows)).hexdigest()
+    observed_hash = source_hash if source_hash is not None else error or status
+    return _new_candidate_id([
+        source["id"],
+        today.isoformat(),
+        observed_hash,
+        sorted(row["id"] for row in evidence_rows),
+        prior_digest,
+        operation_kind,
+    ])
+
+
+def _maintenance_entry(candidate, *, observation_id, status, pointer, reason):
+    return {
+        "candidate": candidate,
+        "observation": {
+            "observation_id": observation_id,
+            "source_id": candidate["source_id"],
+            "operation_kind": candidate["operation_kind"],
+            "fetch_status": status,
+            "source_sha256": candidate["source_sha256"],
+            "locator_digest": hashlib.sha256(canonical(candidate["evidence"])).hexdigest()
+            if candidate["source_sha256"] is not None else None,
+            "prior_decision_pointer": copy.deepcopy(pointer),
+            "reason": reason,
+        },
+    }
+
+
+def _source_pointer(source, context, fallback=None):
+    if context.get("receipt_log_status") == "EXPIRED":
+        return _canonical_admission_pointer(
+            source, context, source.get("content_sha256"),
+        )
+    pointers = context.get("source_decision_pointers")
+    pointer = pointers.get(source["id"]) if isinstance(pointers, dict) else None
+    if _valid_pointer(pointer):
+        return copy.deepcopy(pointer)
+    return copy.deepcopy(fallback) if _valid_pointer(fallback) else None
+
+
+def _source_evidence(source, evidence_rows, context, content=None, source_hash=None):
+    if evidence_rows:
+        result = _evidence_binding(evidence_rows[0], source, source_hash=source_hash)
+        if result is not None:
+            return [result]
+    locators = context.get("source_locators")
+    locator = locators.get(source["id"]) if isinstance(locators, dict) else None
+    if content is not None and source_hash is not None and len(content) > 0:
+        locator = {
+            "unit": "unicode-codepoint",
+            "start": 0,
+            "end": len(content),
+            "excerpt_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        }
+    if not isinstance(locator, dict) or set(locator) != {
+        "unit", "start", "end", "excerpt_sha256",
+    }:
+        return []
+    if source_hash is None or not _valid_digest(source_hash) \
+            or locator.get("unit") != "unicode-codepoint" \
+            or type(locator.get("start")) is not int or type(locator.get("end")) is not int \
+            or locator["start"] < 0 or locator["end"] <= locator["start"] \
+            or not _valid_digest(locator.get("excerpt_sha256")):
+        return []
+    return [{
+        "source_id": source["id"],
+        "source_sha256": source_hash,
+        "locator": copy.deepcopy(locator),
+    }]
+
+
+def _semantic_source_candidate(source, context, today, content, source_hash, observation_id):
+    if not content or not source_hash:
+        return None
+    evidence = _source_evidence(source, [], context, content, source_hash)
+    if not evidence:
+        return None
+    return _make_domain_candidate(
+        source,
+        context,
+        today,
+        candidate_type="SOURCE_UPDATE",
+        operation_kind="SEMANTIC",
+        proposed={
+            "verification_state": "STALE",
+            "content_sha256": source_hash,
+            "reassessment_required": True,
+        },
+        evidence=evidence,
+        identity_parts=["source-semantic-review", source["id"], observation_id],
+        expected_record_digest=hashlib.sha256(canonical(source)).hexdigest(),
+        source_hash=source_hash,
+        state="DISCOVERED",
+    )
+
+
+def select_revalidation(
+    sources: list[dict],
+    evidence: list[dict],
+    observations: list[dict],
+    today_utc: str,
+    limit: int = _REVALIDATION_SLOTS,
+) -> list[dict]:
+    """Select due sources deterministically, even when discovery is empty."""
+    today = _utc_day(today_utc)
+    if type(limit) is not int or not 1 <= limit <= _REVALIDATION_SLOTS:
+        raise ValueError("revalidation_limit")
+    if not isinstance(sources, list) or not isinstance(evidence, list) \
+            or not isinstance(observations, list):
+        raise ValueError("revalidation_input")
+    by_id = {}
+    for source in sources:
+        if not isinstance(source, dict) or not isinstance(source.get("id"), str) \
+                or not source["id"]:
+            raise ValueError("revalidation_source")
+        by_id.setdefault(source["id"], copy.deepcopy(source))
+    observation_kinds = {}
+    for item in observations:
+        if not isinstance(item, dict) or not isinstance(item.get("source_id"), str):
+            raise ValueError("revalidation_observation")
+        kind = item.get("kind")
+        if kind in {"conflict", "withdrawal", "unavailable", "changed"}:
+            observation_kinds.setdefault(item["source_id"], set()).add(kind)
+    evidence_by_source = {}
+    for row in evidence:
+        if isinstance(row, dict) and isinstance(row.get("source"), str):
+            evidence_by_source.setdefault(row["source"], []).append(row)
+
+    urgent, routine = [], []
+    due_limit = today + timedelta(days=_REVALIDATION_WINDOW_DAYS)
+    for source_id, source in by_id.items():
+        last_attempt = source.get("last_attempt_at")
+        if isinstance(last_attempt, str) and last_attempt[:10] == today.isoformat():
+            continue
+        state = source.get("verification_state", "UNVERIFIED")
+        signals = observation_kinds.get(source_id, set())
+        if signals or state in {"UNAVAILABLE", "STALE", "WITHDRAWN"}:
+            reason = sorted(signals)[0] if signals else state.lower()
+            attempt_order = last_attempt if isinstance(last_attempt, str) else ""
+            urgent.append((0, attempt_order, source_id, reason))
+            continue
+        if state not in {"ACTIVE", "UNVERIFIED"}:
+            continue
+        expiry = source.get("expires")
+        if expiry is None:
+            inspected = source.get("inspected")
+            if isinstance(inspected, str):
+                expiry = (_utc_day(inspected) + timedelta(days=90)).isoformat()
+        if expiry is not None:
+            expires = _utc_day(expiry)
+            if expires <= today:
+                urgent.append((1, expires.isoformat(), source_id, "expired"))
+            elif expires <= due_limit:
+                routine.append((expires.isoformat(), source_id, "expires_within_seven_days"))
+            continue
+        if state == "UNVERIFIED" or source.get("content_sha256") is None:
+            routine.append((today.isoformat(), source_id, "unverified_source"))
+        elif evidence_by_source.get(source_id) and not all(
+            row.get("state") == "ACTIVE" for row in evidence_by_source[source_id]
+        ):
+            routine.append((today.isoformat(), source_id, "evidence_not_active"))
+
+    urgent.sort()
+    routine.sort()
+    if urgent and routine:
+        reserved = min(_REVALIDATION_RESERVED_NONURGENT, len(routine), limit)
+        chosen_routine = routine[:reserved]
+        urgent_slots = min(len(urgent), limit - len(chosen_routine))
+        chosen_urgent = urgent[:urgent_slots]
+        remaining = limit - len(chosen_routine) - len(chosen_urgent)
+        chosen_routine.extend(
+            routine[reserved:reserved + remaining],
+        )
+    elif urgent:
+        chosen_urgent, chosen_routine = urgent[:limit], []
+    else:
+        chosen_urgent, chosen_routine = [], routine[:limit]
+    selected = [
+        {"source_id": source_id, "priority": "PROTECTIVE", "reason": reason}
+        for _, _, source_id, reason in chosen_urgent
+    ]
+    selected.extend(
+        {"source_id": source_id, "priority": "DUE", "reason": reason}
+        for _, source_id, reason in chosen_routine
+    )
+    return selected
+
+
+def observe_source(
+    source: dict,
+    fetch_result: dict,
+    context: dict,
+    today_utc: str,
+) -> list[dict]:
+    """Turn one bounded source observation into typed semantic or maintenance work."""
+    today = _utc_day(today_utc)
+    if not isinstance(source, dict) or not isinstance(context, dict) \
+            or not isinstance(fetch_result, dict):
+        raise ValueError("source_observation_input")
+    source_id = source.get("id")
+    target = source.get("target")
+    if not isinstance(source_id, str) or not isinstance(target, str):
+        raise ValueError("source_observation_identity")
+    registry_sha = context.get("registry_sha256")
+    if not _valid_digest(registry_sha):
+        raise ValueError("source_observation_registry")
+    evidence_rows = context.get("evidence", [])
+    if not isinstance(evidence_rows, list):
+        raise ValueError("source_observation_evidence")
+    evidence_rows = [
+        copy.deepcopy(row) for row in evidence_rows
+        if isinstance(row, dict) and row.get("source") == source_id
+    ]
+    evidence_rows.sort(key=lambda row: row.get("id", ""))
+    status = fetch_result.get("status")
+    if not isinstance(status, str) or status not in _MAINTENANCE_STATUS:
+        raise ValueError("source_observation_status")
+    old_hash = source.get("content_sha256")
+    if old_hash is not None and not _valid_digest(old_hash):
+        raise ValueError("source_observation_hash")
+    content = fetch_result.get("normalized_content")
+    final_url = fetch_result.get("final_url")
+    observed_hash = fetch_result.get("sha256")
+    verified_status = status in {
+        "VERIFIED_UNCHANGED", "VERIFIED_CHANGED", "VERIFIED_WITHDRAWN",
+    }
+    if verified_status:
+        if not isinstance(content, str) or fetch_result.get("complete") is not True \
+                or final_url != source.get("url"):
+            status = "INCOMPLETE"
+            content = None
+            observed_hash = None
+        else:
+            actual_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if observed_hash != actual_hash:
+                status = "INCOMPLETE"
+                content = None
+                observed_hash = None
+            else:
+                observed_hash = actual_hash
+                if status != "VERIFIED_WITHDRAWN":
+                    status = "VERIFIED_UNCHANGED" if actual_hash == old_hash \
+                        else "VERIFIED_CHANGED"
+    error = fetch_result.get("error")
+    if not isinstance(error, str) or error not in _ERROR_CODES:
+        error = "unavailable" if status == "UNAVAILABLE" else (
+            "incomplete_document" if status == "INCOMPLETE" else None
+        )
+    conflicts = context.get("conflicts", [])
+    conflict = isinstance(conflicts, list) and any(
+        isinstance(item, dict) and item.get("source_id") == source_id
+        for item in conflicts
+    )
+    if conflict and status == "VERIFIED_UNCHANGED":
+        status = "STALE"
+        error = "conflict"
+
+    active_evidence = [
+        row for row in evidence_rows
+        if row.get("state") not in {"WITHDRAWN", "UNVERIFIED"}
+    ]
+    affected_ids = [row.get("id") for row in active_evidence if isinstance(row.get("id"), str)]
+    prior_digest = hashlib.sha256(canonical(evidence_rows)).hexdigest()
+    reason = error or {
+        "VERIFIED_UNCHANGED": "verified_unchanged",
+        "VERIFIED_CHANGED": "verified_changed",
+        "VERIFIED_WITHDRAWN": "verified_withdrawal",
+        "UNAVAILABLE": "fetch_unavailable",
+        "INCOMPLETE": "fetch_incomplete",
+        "STALE": "source_conflict",
+        "WITHDRAWN": "verified_withdrawal",
+    }[status]
+    maintenance_operation = None
+    maintenance_state = None
+    if status in {"UNAVAILABLE", "INCOMPLETE"}:
+        maintenance_operation, maintenance_state = "SUPPRESS", "UNAVAILABLE"
+    elif status in {"STALE", "VERIFIED_CHANGED"}:
+        maintenance_operation, maintenance_state = "SUPPRESS", "STALE"
+    elif status in {"VERIFIED_WITHDRAWN", "WITHDRAWN"}:
+        maintenance_operation, maintenance_state = "SUPPRESS", "WITHDRAWN"
+    elif status == "VERIFIED_UNCHANGED":
+        if old_hash is None or source.get("verification_state") == "UNVERIFIED":
+            maintenance_operation = None
+        elif source.get("verification_state") in {"UNAVAILABLE", "STALE"}:
+            maintenance_operation = "RESTORE"
+        elif source.get("verification_state") == "ACTIVE":
+            maintenance_operation = "REFRESH"
+        else:
+            maintenance_operation = None
+
+    observation_id = _observation_id(
+        source,
+        today,
+        observed_hash,
+        evidence_rows,
+        maintenance_operation or "SEMANTIC",
+        status,
+        error,
+    )
+    entries = []
+
+    def append_maintenance(
+        candidate_type, proposed, source_hash, evidence_binding, pointer, identity,
+        expected_record, *, operation_override=None, status_override=None,
+        observation_id_override=None, reason_override=None,
+    ):
+        op = operation_override or maintenance_operation
+        if op is None:
+            return False
+        if source_hash is None and op != "SUPPRESS":
+            return False
+        entry_observation_id = observation_id_override or observation_id
+        candidate = _make_domain_candidate(
+            source,
+            context,
+            today,
+            candidate_type=candidate_type,
+            operation_kind=op,
+            proposed=proposed,
+            evidence=evidence_binding,
+            identity_parts=[identity, source_id, entry_observation_id],
+            expected_record_digest=expected_record,
+            source_hash=source_hash,
+        )
+        entry = _maintenance_entry(
+            candidate,
+            observation_id=entry_observation_id,
+            status=status_override or status,
+            pointer=pointer,
+            reason=reason_override or reason,
+        )
+        entries.append(entry)
+        return True
+
+    fallback_evidence = next(
+        (
+            row for row in active_evidence
+            if _prior_pointer(row, context, old_hash) is not None
+        ),
+        active_evidence[0] if active_evidence else None,
+    )
+    source_pointer = _source_pointer(
+        source,
+        context,
+        _prior_pointer(fallback_evidence, context, old_hash)
+        if fallback_evidence is not None else None,
+    )
+    source_evidence = _source_evidence(
+        source,
+        [fallback_evidence] if fallback_evidence is not None else [],
+        context,
+        content if status == "VERIFIED_UNCHANGED" else None,
+        old_hash if status != "VERIFIED_UNCHANGED" else observed_hash,
+    )
+    source_hash_for_maintenance = old_hash
+    if maintenance_operation in {"REFRESH", "RESTORE"}:
+        source_hash_for_maintenance = observed_hash
+
+    unhandled_refresh = False
+    if maintenance_operation in {"REFRESH", "RESTORE"}:
+        for row in active_evidence:
+            row_hash = row.get("source_sha256") or old_hash
+            if row_hash is None or _evidence_binding(
+                row, source, source_hash=row_hash,
+            ) is None:
+                unhandled_refresh = True
+
+    if (
+        source_pointer is not None
+        or source_hash_for_maintenance is None
+        or maintenance_operation == "SUPPRESS" and source_evidence
+    ) \
+            and not unhandled_refresh:
+        source_proposed = {
+            "verification_state": (
+                "ACTIVE" if maintenance_operation in {"REFRESH", "RESTORE"}
+                else maintenance_state
+            ),
+            "last_attempt_at": _utc_stamp(today),
+        }
+        if maintenance_operation in {"REFRESH", "RESTORE"}:
+            source_proposed.update({
+                "checked": today.isoformat(),
+                "inspected": today.isoformat(),
+                "expires": (today + timedelta(days=90)).isoformat(),
+                "content_sha256": observed_hash,
+                "last_error": None,
+            })
+        elif status in {"VERIFIED_CHANGED", "VERIFIED_WITHDRAWN"}:
+            source_proposed["last_error"] = reason
+        else:
+            source_proposed["last_error"] = error
+        append_maintenance(
+            "SOURCE_UPDATE",
+            source_proposed,
+            source_hash_for_maintenance,
+            source_evidence if source_hash_for_maintenance is not None else [],
+            source_pointer,
+            "source-maintenance",
+            hashlib.sha256(canonical(source)).hexdigest(),
+        )
+
+    if maintenance_operation is not None:
+        for row in active_evidence:
+            pointer = _prior_pointer(row, context, old_hash)
+            row_hash = row.get("source_sha256") or old_hash
+            binding = _evidence_binding(row, source, source_hash=row_hash)
+            if maintenance_operation in {"REFRESH", "RESTORE"}:
+                if unhandled_refresh:
+                    continue
+                content = fetch_result.get("normalized_content")
+                locator = binding["locator"] if binding is not None else None
+                excerpt_matches = False
+                if binding is not None and observed_hash == row_hash:
+                    excerpt = content[locator["start"]:locator["end"]]
+                    excerpt_matches = (
+                        hashlib.sha256(excerpt.encode("utf-8")).hexdigest()
+                        == locator["excerpt_sha256"]
+                    )
+                if pointer is None or not excerpt_matches:
+                    if row_hash is None or binding is None:
+                        continue
+                    suppress_reason = "prior_decision_missing" if pointer is None \
+                        else "evidence_revalidation_failed"
+                    suppress_observation_id = _observation_id(
+                        source,
+                        today,
+                        observed_hash,
+                        [row],
+                        "SUPPRESS",
+                        "SUPPRESSED",
+                        suppress_reason,
+                    )
+                    proposed = {
+                        "state": "SUPPRESSED",
+                        "state_reason": suppress_reason,
+                        "last_attempt_at": _utc_stamp(today),
+                        "last_error": suppress_reason,
+                    }
+                    append_maintenance(
+                        "SELECTION_EVIDENCE_UPDATE",
+                        proposed,
+                        row_hash,
+                        [binding],
+                        pointer,
+                        "selection-evidence-maintenance:" + row["id"],
+                        hashlib.sha256(canonical(row)).hexdigest(),
+                        operation_override="SUPPRESS",
+                        status_override="SUPPRESSED",
+                        observation_id_override=suppress_observation_id,
+                        reason_override=suppress_reason,
+                    )
+                    continue
+                proposed = {
+                    "reviewed": today.isoformat(),
+                    "last_attempt_at": _utc_stamp(today),
+                    "last_error": None,
+                }
+                if maintenance_operation == "RESTORE":
+                    proposed.update({"state": "ACTIVE", "state_reason": None})
+            else:
+                proposed = {
+                    "state": maintenance_state,
+                    "state_reason": reason,
+                    "last_attempt_at": _utc_stamp(today),
+                    "last_error": error or reason,
+                }
+                if row_hash is None or binding is None:
+                    row_hash, binding, pointer = None, [], None
+            append_maintenance(
+                "SELECTION_EVIDENCE_UPDATE",
+                proposed,
+                row_hash,
+                [binding] if binding else [],
+                pointer,
+                "selection-evidence-maintenance:" + row["id"],
+                hashlib.sha256(canonical(row)).hexdigest(),
+            )
+
+    source_maintenance = next(
+        (
+            item["candidate"] for item in entries
+            if item["candidate"]["type"] == "SOURCE_UPDATE"
+            and item["candidate"]["operation_kind"] in {
+                "SUPPRESS", "REFRESH", "RESTORE",
+            }
+        ),
+        None,
+    )
+    if source_maintenance is not None:
+        for item in entries:
+            candidate = item["candidate"]
+            if candidate["type"] == "SELECTION_EVIDENCE_UPDATE" \
+                    and candidate["operation_kind"] in {
+                        "SUPPRESS", "REFRESH", "RESTORE",
+                    }:
+                candidate["dependencies"] = [source_maintenance["candidate_id"]]
+                item["candidate"] = validate_candidate(candidate)
+
+    semantic_needed = status == "VERIFIED_CHANGED" or (
+        status == "VERIFIED_UNCHANGED"
+        and (
+            old_hash is None
+            or source.get("verification_state") == "UNVERIFIED"
+            or source_pointer is None
+            or unhandled_refresh
+        )
+    )
+    if semantic_needed:
+        semantic_id = _observation_id(
+            source, today, observed_hash, evidence_rows, "SEMANTIC", status, error,
+        )
+        semantic = _semantic_source_candidate(
+            source, context, today, content, observed_hash, semantic_id,
+        )
+        if semantic is not None:
+            entries.append({
+                "candidate": semantic,
+                "observation": {
+                    "observation_id": semantic_id,
+                    "source_id": source_id,
+                    "operation_kind": "SEMANTIC",
+                    "fetch_status": status,
+                    "source_sha256": observed_hash,
+                    "locator_digest": hashlib.sha256(canonical(semantic["evidence"])).hexdigest(),
+                    "prior_decision_pointer": None,
+                    "reason": "semantic_reassessment_required",
+                },
+            })
+    return entries
+
+
+def maintenance_receipt(
+    candidate: dict,
+    observation: dict,
+    context: dict,
+    authority: dict,
+) -> dict:
+    """Create a canonical MAINTENANCE receipt; never calls a provider or endpoint."""
+    value = validate_candidate(candidate)
+    if not isinstance(observation, dict) or not isinstance(context, dict) \
+            or not isinstance(authority, dict):
+        raise ValueError("maintenance_receipt_input")
+    operation = value["operation_kind"]
+    if operation not in {"SUPPRESS", "REFRESH", "RESTORE"} \
+            or observation.get("operation_kind") != operation:
+        raise ValueError("maintenance_receipt_operation")
+    observation_id = observation.get("observation_id")
+    status = observation.get("fetch_status")
+    if not _valid_digest(observation_id) or status not in _MAINTENANCE_STATUS:
+        raise ValueError("maintenance_receipt_observation")
+    if observation.get("source_sha256") != value["source_sha256"]:
+        raise ValueError("maintenance_receipt_source_binding")
+    evidence_digest = hashlib.sha256(canonical(value["evidence"])).hexdigest()
+    locator_digest = evidence_digest if value["source_sha256"] is not None else None
+    if observation.get("locator_digest") != locator_digest:
+        raise ValueError("maintenance_receipt_locator_binding")
+    pointer = observation.get("prior_decision_pointer")
+    if pointer is not None and not _valid_pointer(pointer):
+        raise ValueError("maintenance_receipt_pointer")
+    if value["source_sha256"] is None \
+            and (operation != "SUPPRESS" or pointer is not None or value["evidence"]):
+        raise ValueError("maintenance_receipt_unverified_suppression")
+    for field in ("context_digest", "policy_identity"):
+        if not _valid_digest(context.get(field)):
+            raise ValueError("maintenance_receipt_context")
+    if not _valid_git_sha(context.get("master_sha")) \
+            or not _valid_git_sha(context.get("workflow_blob_sha")) \
+            or type(context.get("control_epoch")) is not int \
+            or context["control_epoch"] <= 0:
+        raise ValueError("maintenance_receipt_authority")
+    if context["master_sha"] != authority.get("master_sha") \
+            or context["workflow_blob_sha"] != authority.get("workflow_blob_sha") \
+            or context["control_epoch"] != authority.get("control_epoch"):
+        raise ValueError("maintenance_receipt_authority")
+    for field in ("run_id", "run_attempt", "job_id"):
+        if type(authority.get(field)) is not int or authority[field] <= 0:
+            raise ValueError("maintenance_receipt_run_identity")
+    reason = observation.get("reason")
+    if not isinstance(reason, str) or not reason.strip() or len(reason) > 600 \
+            or any(ord(char) < 32 for char in reason):
+        raise ValueError("maintenance_receipt_reason")
+    receipt = {
+        "schema_version": 1,
+        "kind": "MAINTENANCE",
+        "repository": authority["repository"],
+        "candidate_id": value["candidate_id"],
+        "revision_digest": revision_digest(value),
+        "evidence_digest": evidence_digest,
+        "context_digest": context["context_digest"],
+        "policy_identity": context["policy_identity"],
+        "master_sha": context["master_sha"],
+        "workflow_path": authority["workflow_path"],
+        "workflow_blob_sha": context["workflow_blob_sha"],
+        "run_id": authority["run_id"],
+        "run_attempt": authority["run_attempt"],
+        "job_id": authority["job_id"],
+        "control_epoch": context["control_epoch"],
+        "operation_kind": operation,
+        "observation_id": observation_id,
+        "fetch_status": status,
+        "prior_decision_pointer": copy.deepcopy(pointer),
+        "source_sha256": value["source_sha256"],
+        "locator_digest": locator_digest,
+        "reason": reason,
+    }
+    _validate_receipt(receipt, authority)
+    return receipt
 
 
 def _evidence_excerpt(candidate, context):
@@ -154,6 +1223,123 @@ def _evidence_excerpt(candidate, context):
     if len(excerpt) < 8:
         raise ValueError("evidence_quote_bound")
     return excerpt
+
+
+def _registration_group_order(group):
+    values = [validate_candidate(item) for item in group]
+    by_id = {item["candidate_id"]: item for item in values}
+    if len(by_id) != len(values):
+        raise ValueError("duplicate_registration_candidate")
+    if any(item["type"] not in {
+        "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+    } for item in values):
+        raise ValueError("registration_candidate_type")
+    return _ordered_group(values)
+
+
+def plan_registration(candidate: dict, context: dict) -> dict[str, bytes]:
+    """Materialize one authenticated registration component without external effects."""
+    try:
+        selected = validate_candidate(candidate)
+    except (ValueError, TypeError, KeyError):
+        raise ValueError("registration_candidate_invalid") from None
+    if not isinstance(context, dict):
+        raise ValueError("registration_context_invalid")
+    group = context.get("registration_group", [selected])
+    if not isinstance(group, list) or not group:
+        raise ValueError("registration_group_invalid")
+    components = dependency_groups(group, {})
+    component = next(
+        (
+            items for items in components
+            if any(item["candidate_id"] == selected["candidate_id"] for item in items)
+        ),
+        None,
+    )
+    if component is None:
+        raise ValueError("registration_candidate_outside_group")
+    ordered = _registration_group_order(component)
+    receipts = context.get("receipts")
+    if not isinstance(receipts, dict):
+        raise ValueError("registration_receipts_missing")
+    working = {
+        "sources": copy.deepcopy(context.get("sources")),
+        "targets": copy.deepcopy(context.get("targets")),
+        "practices": copy.deepcopy(context.get("practices")),
+    }
+    if not all(isinstance(working[field], dict) for field in working):
+        raise ValueError("registration_registry_missing")
+    today = context.get("today_utc")
+    if not isinstance(today, str):
+        raise ValueError("registration_date_missing")
+
+    materialized = False
+    for item in ordered:
+        item_context = _candidate_context(context, item["candidate_id"])
+        result = assess(
+            item,
+            receipts.get(item["candidate_id"]),
+            item_context,
+        )
+        if result["disposition"] != "READY":
+            raise ValueError("registration_candidate_not_ready:" + result["reason"])
+        indexes = item_context.get("discovery_indexes")
+        index = indexes.get(item["proposed"]["index"]) \
+            if isinstance(indexes, dict) else None
+        snapshots = item_context.get("registration_snapshots")
+        source_url = item["proposed"]["source_url"]
+        source_snapshot = snapshots.get(source_url) \
+            if isinstance(snapshots, dict) else None
+        if source_url == (index or {}).get("url"):
+            source_snapshot = item_context.get("source_snapshots", {}).get(item["source_id"])
+        if not isinstance(index, dict) or not isinstance(source_snapshot, dict):
+            raise ValueError("registration_source_snapshot_missing")
+        content = source_snapshot.get("normalized_content")
+        if not isinstance(content, str):
+            raise ValueError("registration_source_content_missing")
+        quote = _evidence_excerpt(item, item_context)
+        if quote not in content:
+            raise ValueError("registration_evidence_quote_not_current")
+        request = copy.deepcopy(item["proposed"])
+        request["evidence_quote"] = quote
+        try:
+            files, _ = registration.plan(
+                request,
+                index,
+                item_context["observed_candidates"][index["id"]],
+                content,
+                working["sources"],
+                working["targets"],
+                working["practices"],
+                today,
+            )
+        except (ValueError, KeyError, TypeError, IndexError):
+            raise ValueError("registration_plan_rejected") from None
+        working["sources"] = compass.index(
+            json.loads(files["registry/sources.json"]),
+        )
+        working["targets"] = compass.index(
+            json.loads(files["registry/targets.json"]),
+        )
+        materialized = True
+
+    if not materialized:
+        raise ValueError("registration_group_empty")
+    output = {
+        "registry/sources.json": adoption.encode(
+            list(working["sources"].values()),
+        ).encode("utf-8"),
+        "registry/targets.json": adoption.encode(
+            list(working["targets"].values()),
+        ).encode("utf-8"),
+        "docs/BEST_PRACTICES.md": compass.render(
+            working["sources"], working["targets"], working["practices"],
+        ).encode("utf-8"),
+    }
+    if set(output) != registration.PATHS \
+            or any(not isinstance(value, bytes) for value in output.values()):
+        raise ValueError("registration_write_scope")
+    return output
 
 
 def _validate_legacy_proposal(candidate, context, practices):

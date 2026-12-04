@@ -105,7 +105,42 @@
     "state",
     "state_reason"
   ],
+  "source_maintenance_fields": [
+    "checked",
+    "content_sha256",
+    "expires",
+    "inspected",
+    "last_attempt_at",
+    "last_error",
+    "verification_state"
+  ],
   "forbidden_candidate_placements": [
     "instruction"
-  ]
+  ],
+  "registration_source_kinds": [
+    "official-docs",
+    "official-guide",
+    "official-index",
+    "upstream-model-card",
+    "upstream-release",
+    "upstream-docs",
+    "official-blog"
+  ],
+  "registration_formats": [
+    "html",
+    "text"
+  ],
+  "registration_lifecycles": [
+    "unknown",
+    "preview",
+    "generally-available",
+    "deprecated",
+    "retired"
+  ],
+  "minimum_risk_by_registration_type": {
+    "SOURCE_UPDATE": "MODERATE",
+    "SOURCE_REGISTER": "MODERATE",
+    "MODEL_REGISTER": "MODERATE",
+    "MODEL_LIFECYCLE_UPDATE": "MODERATE"
+  }
 }

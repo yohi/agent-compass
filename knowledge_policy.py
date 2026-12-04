@@ -10,6 +10,8 @@ import re
 from urllib.parse import urlsplit
 
 import compass
+import discovery
+import registration
 from knowledge_types import (
     CandidateType,
     DecisionReceipt,
@@ -33,7 +35,10 @@ _POLICY_KEYS = frozenset({
     "schema_version", "risk_order", "categories", "category_placements",
     "minimum_risk_by_category", "high_risk_configuration_kinds",
     "high_risk_terms_en", "high_risk_terms_ja", "maintenance_fields",
-    "forbidden_candidate_placements",
+    "source_maintenance_fields", "forbidden_candidate_placements",
+    "registration_source_kinds",
+    "registration_formats", "registration_lifecycles",
+    "minimum_risk_by_registration_type",
 })
 
 
@@ -73,11 +78,23 @@ def _load_policy() -> dict:
     for field in (
         "high_risk_configuration_kinds", "high_risk_terms_en",
         "high_risk_terms_ja", "maintenance_fields",
-        "forbidden_candidate_placements",
+        "source_maintenance_fields",
+        "forbidden_candidate_placements", "registration_source_kinds",
+        "registration_formats", "registration_lifecycles",
     ):
         if not isinstance(value[field], list) \
                 or not all(isinstance(item, str) and item for item in value[field]):
             raise ValueError("policy_list")
+    if not isinstance(value["minimum_risk_by_registration_type"], dict) \
+            or set(value["minimum_risk_by_registration_type"]) != {
+                "SOURCE_UPDATE", "SOURCE_REGISTER", "MODEL_REGISTER",
+                "MODEL_LIFECYCLE_UPDATE",
+            } \
+            or any(
+                risk not in SemanticRisk._value2member_map_
+                for risk in value["minimum_risk_by_registration_type"].values()
+            ):
+        raise ValueError("policy_registration_risk")
     return value
 
 
@@ -212,8 +229,14 @@ def _verify_evidence(candidate, context):
                 or not _safe_registered_url(source.get("url")):
             return "untrusted_endpoint"
         source_target = source.get("target")
-        if not isinstance(source_target, str) \
-                or source_target not in {"common", candidate["target"]}:
+        allowed_targets = {"common", candidate["target"]}
+        if candidate["type"] == "MODEL_LIFECYCLE_UPDATE":
+            index_id = candidate["proposed"].get("index")
+            indexes = context.get("discovery_indexes")
+            index = indexes.get(index_id) if isinstance(indexes, dict) else None
+            if isinstance(index, dict) and isinstance(index.get("target"), str):
+                allowed_targets.add(index["target"])
+        if not isinstance(source_target, str) or source_target not in allowed_targets:
             return "source_target_mismatch"
         if not isinstance(snapshot, dict):
             return "evidence_snapshot_missing"
@@ -363,14 +386,28 @@ def _practice_shape(candidate, policy):
 
 def _maintenance_assessment(candidate, receipt, context, policy):
     operation = candidate["operation_kind"]
-    if candidate["type"] != "SELECTION_EVIDENCE_UPDATE" \
+    source_update = candidate["type"] == "SOURCE_UPDATE"
+    if candidate["type"] not in {
+        "SELECTION_EVIDENCE_UPDATE", "SOURCE_UPDATE",
+    } \
             or operation not in {"SUPPRESS", "REFRESH", "RESTORE"} \
             or receipt.get("operation_kind") != operation:
         return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_scope_unsupported")
     proposed = candidate["proposed"]
+    allowed_fields = policy["source_maintenance_fields"] if source_update \
+        else policy["maintenance_fields"]
     if not isinstance(proposed, dict) or not set(proposed) \
-            or not set(proposed) <= set(policy["maintenance_fields"]):
+            or not set(proposed) <= set(allowed_fields):
         return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_semantic_change")
+    source_record = None
+    if source_update:
+        sources = context.get("sources")
+        source_record = sources.get(candidate["source_id"]) \
+            if isinstance(sources, dict) else None
+        if not isinstance(source_record, dict) \
+                or source_record.get("id") != candidate["source_id"] \
+                or candidate["expected_record_digest"] != _hash(source_record):
+            return _result(candidate["risk"], "OWNER_REQUIRED", "source_record_changed")
     source_hash = candidate["source_sha256"]
     locator_digest = _hash(candidate["evidence"]) if source_hash is not None else None
     if receipt.get("locator_digest") != locator_digest \
@@ -380,8 +417,12 @@ def _maintenance_assessment(candidate, receipt, context, policy):
     if source_hash is None:
         if operation != "SUPPRESS" or pointer is not None or candidate["evidence"]:
             return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_prior_proof_missing")
-    elif pointer is None or pointer != context.get("verified_prior_decision_pointer"):
+    elif operation != "SUPPRESS" and (
+        pointer is None or pointer != context.get("verified_prior_decision_pointer")
+    ):
         return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_prior_proof_missing")
+    elif pointer is not None and pointer != context.get("verified_prior_decision_pointer"):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_prior_proof_mismatch")
 
     for field in ("checked", "expires", "inspected", "reviewed"):
         if field in proposed:
@@ -404,7 +445,8 @@ def _maintenance_assessment(candidate, receipt, context, policy):
 
     fetch_status = receipt.get("fetch_status")
     if operation == "SUPPRESS":
-        state = proposed.get("state")
+        state_field = "verification_state" if source_update else "state"
+        state = proposed.get(state_field)
         allowed_states = {
             "UNAVAILABLE": {"UNAVAILABLE", "STALE", "SUPPRESSED"},
             "INCOMPLETE": {"UNAVAILABLE", "STALE", "SUPPRESSED"},
@@ -416,19 +458,297 @@ def _maintenance_assessment(candidate, receipt, context, policy):
         }
         if state not in allowed_states.get(fetch_status, set()):
             return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_suppression_unverified")
+        if source_update:
+            if state == "WITHDRAWN" and fetch_status not in {
+                "VERIFIED_WITHDRAWN", "WITHDRAWN",
+            }:
+                return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_suppression_unverified")
+            if state != "WITHDRAWN" and fetch_status in {
+                "VERIFIED_WITHDRAWN", "WITHDRAWN",
+            }:
+                return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_suppression_unverified")
+            if any(field in proposed for field in {
+                "content_sha256", "checked", "inspected", "expires",
+            }) or source_record.get("content_sha256") != source_hash:
+                return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_last_good_changed")
         return _result(candidate["risk"], "READY", "verified_suppression")
 
     if fetch_status != "VERIFIED_UNCHANGED":
         return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_refresh_unverified")
-    if operation == "RESTORE" and proposed.get("state") != "ACTIVE":
-        return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_restore_state")
-    if operation == "REFRESH" and "state" in proposed:
-        return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_refresh_state")
+    if source_update:
+        if proposed.get("verification_state") != "ACTIVE" \
+                or proposed.get("content_sha256") != source_hash \
+                or source_record.get("content_sha256") != source_hash:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_source_refresh_unverified")
+    if source_update:
+        if proposed.get("verification_state") != "ACTIVE":
+            code = "maintenance_restore_state" if operation == "RESTORE" \
+                else "maintenance_refresh_state"
+            return _result(candidate["risk"], "OWNER_REQUIRED", code)
+    else:
+        if operation == "RESTORE" and proposed.get("state") != "ACTIVE":
+            return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_restore_state")
+        if operation == "REFRESH" and "state" in proposed:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_refresh_state")
     evidence_error = _verify_evidence(candidate, context)
     if evidence_error is not None:
         disposition = "RECOVERABLE" if evidence_error.startswith("evidence_") else "OWNER_REQUIRED"
         return _result(candidate["risk"], disposition, evidence_error)
     return _result(candidate["risk"], "READY", "verified_unchanged_refresh")
+
+
+_REGISTRATION_FIELDS = frozenset({
+    "index", "candidate_kind", "candidate_value", "target_id", "target_name",
+    "source_id", "source_url", "source_kind", "source_format", "lifecycle",
+})
+_LIFECYCLE_MARKERS = {
+    "preview": re.compile(r"\bpreview\b", re.I),
+    "generally-available": re.compile(r"\bgenerally available\b|\bGA\b", re.I),
+    "deprecated": re.compile(r"\bdeprecated\b", re.I),
+    "retired": re.compile(r"\bretired\b", re.I),
+}
+
+
+def _lifecycle_supported(candidate, context):
+    status = candidate["proposed"].get("lifecycle")
+    if status == "unknown":
+        return True
+    marker = _LIFECYCLE_MARKERS.get(status)
+    if marker is None:
+        return False
+    item = next(
+        (row for row in candidate["evidence"]
+         if row["source_id"] == candidate["source_id"]),
+        None,
+    )
+    if item is None:
+        return False
+    snapshot = context.get("source_snapshots", {}).get(candidate["source_id"])
+    content = snapshot.get("normalized_content") if isinstance(snapshot, dict) else None
+    if not isinstance(content, str):
+        return False
+    locator = item["locator"]
+    excerpt = content[locator["start"]:locator["end"]]
+    return registration.literal_model(excerpt, candidate["proposed"]["candidate_value"]) \
+        and marker.search(excerpt) is not None
+
+
+def _has_domain_conflict(candidate, context):
+    conflicts = context.get("conflicts", [])
+    if not isinstance(conflicts, list):
+        return True
+    proposed = candidate.get("proposed", {})
+    identities = {
+        candidate.get("candidate_id"),
+        candidate.get("source_id"),
+        candidate.get("target"),
+    }
+    if isinstance(proposed, dict):
+        identities.update(
+            proposed.get(field)
+            for field in (
+                "source_id", "source_url", "target_id", "candidate_value",
+                "practice_id",
+            )
+        )
+    identities.discard(None)
+    for conflict in conflicts:
+        if not isinstance(conflict, dict):
+            return True
+        scope = {
+            conflict.get(field)
+            for field in (
+                "candidate_id", "source_id", "source_url", "url",
+                "target", "target_id", "model_id", "record_id", "practice_id",
+            )
+        }
+        scope.discard(None)
+        if not scope or identities.intersection(scope):
+            return True
+    return False
+
+
+def _registration_assessment(candidate, decision, context, policy):
+    kind = candidate["type"]
+    if kind not in {
+        "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+    } or candidate["operation_kind"] != "SEMANTIC":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_scope_unsupported")
+    proposed = candidate["proposed"]
+    if not isinstance(proposed, dict) or set(proposed) != _REGISTRATION_FIELDS:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_shape")
+    if _has_domain_conflict(candidate, context):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "unresolved_conflict")
+    if candidate["expected_record_digest"] is not None and kind != "MODEL_LIFECYCLE_UPDATE":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_prior_record_unexpected")
+    if kind == "MODEL_LIFECYCLE_UPDATE" and candidate["expected_record_digest"] is None:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_prior_record_missing")
+
+    indexes = context.get("discovery_indexes")
+    index_id = proposed.get("index")
+    targets = context.get("targets")
+    sources = context.get("sources")
+    if not isinstance(indexes, dict) or not isinstance(targets, dict) \
+            or not isinstance(sources, dict):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_context_missing")
+    try:
+        trusted = discovery.load_indexes(targets)
+    except (ValueError, KeyError, TypeError):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_index_invalid")
+    index = indexes.get(index_id)
+    if not isinstance(index, dict) or index_id not in trusted or index != trusted[index_id]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_index_untrusted")
+    expected_target = index["target"] if kind != "MODEL_LIFECYCLE_UPDATE" \
+        else proposed.get("target_id")
+    if candidate["source_id"] != index_id or candidate["target"] != expected_target:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_index_scope")
+    if proposed.get("source_kind") not in policy["registration_source_kinds"] \
+            or proposed.get("source_format") not in policy["registration_formats"] \
+            or proposed.get("lifecycle") not in policy["registration_lifecycles"]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_metadata_invalid")
+    observed = context.get("observed_candidates")
+    if not isinstance(observed, dict) or not isinstance(observed.get(index_id), dict):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_observation_missing")
+    snapshots = context.get("registration_snapshots")
+    snapshot = snapshots.get(proposed.get("source_url")) \
+        if isinstance(snapshots, dict) else None
+    if proposed.get("source_url") == index["url"]:
+        snapshot = context.get("source_snapshots", {}).get(index_id)
+        snapshot_format = snapshot.get("format", index["format"]) \
+            if isinstance(snapshot, dict) else None
+    else:
+        snapshot_format = snapshot.get("format") if isinstance(snapshot, dict) else None
+    if not isinstance(snapshot, dict) \
+            or snapshot.get("final_url") != proposed.get("source_url") \
+            or snapshot.get("complete") is not True \
+            or not isinstance(snapshot.get("normalized_content"), str) \
+            or hashlib.sha256(
+                snapshot["normalized_content"].encode("utf-8")
+            ).hexdigest() != snapshot.get("sha256") \
+            or snapshot_format not in policy["registration_formats"] \
+            or snapshot_format != proposed["source_format"]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_source_snapshot_invalid")
+    if proposed.get("source_url") != index["url"] \
+            and discovery.candidate_url(
+                proposed["source_url"], index["url"], index,
+            ) != proposed["source_url"]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_source_out_of_scope")
+    try:
+        registration.scope_request(
+            proposed, index, targets, observed[index_id],
+        )
+    except (ValueError, KeyError, TypeError):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "registration_scope_invalid")
+
+    if kind == "SOURCE_REGISTER":
+        if proposed["candidate_kind"] != "link" or proposed["lifecycle"] != "unknown" \
+                or proposed["target_id"] != index["target"]:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "source_registration_shape")
+        prior_source = sources.get(proposed["source_id"])
+        if prior_source is not None:
+            expected = {
+                "id": proposed["source_id"],
+                "publisher": index["publisher"],
+                "url": proposed["source_url"],
+                "target": proposed["target_id"],
+                "kind": proposed["source_kind"],
+                "format": proposed["source_format"],
+            }
+            if any(prior_source.get(field) != value for field, value in expected.items()):
+                return _result(candidate["risk"], "OWNER_REQUIRED", "source_identity_conflict")
+        elif any(
+            row.get("url", "").rstrip("/") == proposed["source_url"].rstrip("/")
+            and row.get("target") == proposed["target_id"]
+            for row in sources.values() if isinstance(row, dict)
+        ):
+            return _result(candidate["risk"], "DUPLICATE", "duplicate_scoped_source")
+    elif kind == "MODEL_REGISTER":
+        if proposed["candidate_kind"] != "model-mention" \
+                or proposed["target_id"] != proposed["candidate_value"] \
+                or proposed["target_id"] in targets:
+            return _result(candidate["risk"], "OWNER_REQUIRED", "model_registration_identity")
+    else:
+        target = targets.get(proposed["target_id"])
+        if proposed["candidate_kind"] != "model-mention" \
+                or proposed["target_id"] != candidate["target"] \
+                or not isinstance(target, dict) or target.get("kind") != "model" \
+                or candidate["expected_record_digest"] != _hash(target):
+            return _result(candidate["risk"], "OWNER_REQUIRED", "model_lifecycle_identity")
+
+    if not _lifecycle_supported(candidate, context):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "lifecycle_evidence_missing")
+    if decision["verdict"] == "REJECT":
+        return _result(candidate["risk"], "REJECTED", "curator_rejected")
+    if decision["verdict"] == "OWNER_REQUIRED":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
+    risk_order = policy["risk_order"]
+    minimum = policy["minimum_risk_by_registration_type"][kind]
+    risk = max(
+        (candidate["risk"], decision["semantic_risk"], minimum),
+        key=risk_order.index,
+    )
+    if risk == "INVALID":
+        return _result(risk, "REJECTED", "semantic_invalid")
+    if risk == "HIGH":
+        return _result(risk, "OWNER_REQUIRED", "high_risk")
+    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
+        return _result(risk, "RECOVERABLE", "exact_recuration_required")
+    if decision["verdict"] != "ADOPT":
+        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
+    if candidate["state"] != "CURATED":
+        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
+    return _result(risk, "READY", "authenticated_adopt")
+
+
+def _semantic_source_update_assessment(candidate, decision, context, policy):
+    proposed = candidate["proposed"]
+    if candidate["operation_kind"] != "SEMANTIC" \
+            or set(proposed) != {
+                "content_sha256", "verification_state", "reassessment_required",
+            } \
+            or proposed.get("verification_state") != "STALE" \
+            or proposed.get("reassessment_required") is not True \
+            or proposed.get("content_sha256") != candidate["source_sha256"]:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "source_update_shape")
+    sources = context.get("sources")
+    source = sources.get(candidate["source_id"]) if isinstance(sources, dict) else None
+    if not isinstance(source, dict) or source.get("id") != candidate["source_id"] \
+            or source.get("target") != candidate["target"] \
+            or candidate["expected_record_digest"] != _hash(source):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "source_record_changed")
+    if not isinstance(candidate["source_sha256"], str) \
+            or _SHA256.fullmatch(candidate["source_sha256"]) is None:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "source_snapshot_not_changed")
+    same_hash = source.get("content_sha256") == candidate["source_sha256"]
+    if same_hash and context.get("verified_prior_decision_pointer") is not None:
+        return _result(candidate["risk"], "OWNER_REQUIRED", "source_snapshot_not_changed")
+    if _has_domain_conflict(candidate, context):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "unresolved_conflict")
+    evidence_error = _verify_evidence(candidate, context)
+    if evidence_error is not None:
+        disposition = "RECOVERABLE" if evidence_error.startswith("evidence_") else "OWNER_REQUIRED"
+        return _result(candidate["risk"], disposition, evidence_error)
+    if decision["verdict"] == "REJECT":
+        return _result(candidate["risk"], "REJECTED", "curator_rejected")
+    if decision["verdict"] == "OWNER_REQUIRED":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
+    risk_order = policy["risk_order"]
+    minimum = policy["minimum_risk_by_registration_type"]["SOURCE_UPDATE"]
+    risk = max(
+        (candidate["risk"], decision["semantic_risk"], minimum),
+        key=risk_order.index,
+    )
+    if risk == "INVALID":
+        return _result(risk, "REJECTED", "semantic_invalid")
+    if risk == "HIGH":
+        return _result(risk, "OWNER_REQUIRED", "high_risk")
+    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
+        return _result(risk, "RECOVERABLE", "exact_recuration_required")
+    if decision["verdict"] != "ADOPT":
+        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
+    if candidate["state"] != "CURATED":
+        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
+    return _result(risk, "READY", "authenticated_adopt")
 
 
 def assess(candidate: dict, receipt: dict, context: dict) -> dict:
@@ -476,6 +796,13 @@ def assess(candidate: dict, receipt: dict, context: dict) -> dict:
             or evidence_error in {"primary_evidence_missing"} else "OWNER_REQUIRED"
         return _result(risk, disposition, evidence_error)
 
+    if value["type"] in {
+        CandidateType.SOURCE_REGISTER, CandidateType.MODEL_REGISTER,
+        CandidateType.MODEL_LIFECYCLE_UPDATE,
+    }:
+        return _registration_assessment(value, decision, context, policy)
+    if value["type"] == CandidateType.SOURCE_UPDATE:
+        return _semantic_source_update_assessment(value, decision, context, policy)
     if value["type"] not in {
         CandidateType.PRACTICE_ADD, CandidateType.PRACTICE_UPDATE,
         CandidateType.PRACTICE_RETIRE,
