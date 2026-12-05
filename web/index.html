@@ -13,7 +13,7 @@
 <body>
 <header class="top"><div class="shell top-inner">
   <a class="brand" href="./"><span class="mark" aria-hidden="true">✳</span> Agent Compass</a>
-  <nav aria-label="Sections"><a href="#library" data-ja="ナレッジ" data-en="Library">ナレッジ</a><a href="#compare" data-ja="比較" data-en="Compare">比較</a><a href="#model-selection" data-ja="モデル選択" data-en="Model selection">モデル選択</a><a href="#generator">Generator</a><a href="#auditor">Auditor</a><a href="#sources" data-ja="根拠" data-en="Sources">根拠</a></nav>
+  <nav aria-label="Sections"><a href="#library" data-ja="ナレッジ" data-en="Library">ナレッジ</a><a href="#compare" data-ja="比較" data-en="Compare">比較</a><a href="#model-selection" data-ja="モデル選択" data-en="Model selection">モデル選択</a><a href="#generator">Generator</a><a href="#auditor">Auditor</a><a href="#sources" data-ja="根拠" data-en="Sources">根拠</a><a href="./changelog.html" data-ja="変更履歴" data-en="Changelog">変更履歴</a></nav>
   <button id="language" type="button" aria-label="Switch language">EN</button>
 </div></header>
 <main class="shell">
@@ -24,6 +24,26 @@
     <div class="links"><a href="./llms.txt">llms.txt</a><a href="./llms.ja.txt">llms.txt (JA)</a><a href="./api/v1/manifest.json">Static API</a><a href="./skills/agent-compass/SKILL.md">Agent Skill</a><a href="./skills/agent-compass-agents-md/SKILL.md">AGENTS.md Skill</a><a href="./skills/agent-compass-model-selection/SKILL.md">Model Selection Skill</a></div>
     <div id="stats" class="stats"></div><p id="version" class="muted"></p>
     <p id="status" role="status" aria-live="polite" class="muted">Loading registry…</p>
+  </section>
+  <section class="latest-update" aria-labelledby="latest-update-title">
+    <div>
+      <p class="eyebrow" data-ja="コミット済みスナップショット" data-en="COMMITTED SNAPSHOT">コミット済みスナップショット</p>
+      <h2 id="latest-update-title" data-ja="更新情報" data-en="Latest updates">更新情報</h2>
+      <p id="latest-change-summary" class="latest-summary">—</p>
+      <a href="./changelog.html" data-ja="変更履歴を見る" data-en="Read the changelog">変更履歴を見る</a>
+    </div>
+    <dl class="latest-meta">
+      <div><dt data-ja="ナレッジ更新（UTC）" data-en="Knowledge updated (UTC)">ナレッジ更新（UTC）</dt><dd id="knowledge-updated">—</dd></div>
+      <div><dt data-ja="ソフトウェア" data-en="Software">ソフトウェア</dt><dd id="software-version">—</dd></div>
+    </dl>
+    <details class="snapshot-details">
+      <summary data-ja="スナップショットの識別情報" data-en="Snapshot identities">スナップショットの識別情報</summary>
+      <dl>
+        <div><dt>Registry SHA-256</dt><dd><code id="registry-digest">—</code></dd></div>
+        <div><dt>Model-selection SHA-256</dt><dd><code id="selection-digest">—</code></dd></div>
+        <div><dt data-ja="ビルド元コミット" data-en="Source commit">ビルド元コミット</dt><dd><code id="source-commit">—</code></dd></div>
+      </dl>
+    </details>
   </section>
   <section id="library" class="section">
     <div class="section-head"><div><p class="eyebrow">01 / KNOWLEDGE BASE</p><h2 data-ja="ベストプラクティス" data-en="Best practices">ベストプラクティス</h2></div><span id="result-count" aria-live="polite" class="muted"></span></div>

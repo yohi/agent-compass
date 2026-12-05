@@ -1,0 +1,1380 @@
+"""Durable, bounded state and authenticated receipts for the offline knowledge pipeline.
+
+The Git adapter is deliberately data-only. It never creates or initializes a
+branch; callers must supply an existing ref and an API adapter.
+"""
+from copy import deepcopy
+from datetime import date, datetime, timezone
+import hashlib
+import json
+import re
+from typing import Protocol
+from zoneinfo import ZoneInfo
+
+import advisory
+import maintenance
+from knowledge_types import (
+    DecisionReceipt,
+    KnowledgeState,
+    MaintenanceReceipt,
+    ReceiptPointer,
+    SemanticRisk,
+    canonical,
+    revision_digest,
+    validate_candidate,
+)
+
+
+SCHEMA_VERSION = 1
+STATE_REF = "refs/heads/knowledge-state/v1"
+MAX_STATE_BYTES = 4 * 1024 * 1024
+MAX_RECORD_BYTES = 64 * 1024
+MAX_STATE_ITEMS = 5000
+MAX_RECEIPT_BYTES = 64 * 1024
+MAX_RECEIPT_LOOKUP = 100
+REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+
+RECEIPT_MARKER = "<!-- agent-compass-knowledge-receipt-v1\n"
+DECISION_STEP = "Curate and attest decision"
+MAINTENANCE_STEP = "Maintain and attest evidence"
+DECISION_FIELDS = frozenset({
+    "schema_version", "kind", "repository", "candidate_id", "revision_digest",
+    "evidence_digest", "context_digest", "policy_identity", "verdict",
+    "semantic_risk", "risk_reason", "reason", "revision_or_null",
+    "evidence_requests", "provider", "model", "reservation_id", "master_sha",
+    "workflow_path", "workflow_blob_sha", "run_id", "run_attempt", "job_id",
+    "control_epoch",
+})
+MAINTENANCE_FIELDS = frozenset({
+    "schema_version", "kind", "repository", "candidate_id", "revision_digest",
+    "evidence_digest", "context_digest", "policy_identity", "master_sha",
+    "workflow_path", "workflow_blob_sha", "run_id", "run_attempt", "job_id",
+    "control_epoch", "operation_kind", "observation_id", "fetch_status",
+    "prior_decision_pointer", "source_sha256", "locator_digest", "reason",
+})
+CURATOR_PURPOSES = frozenset({
+    "initial", "technical", "evidence", "revision", "confirmation",
+    "recovery", "legacy_import",
+})
+MAINTENANCE_KINDS = frozenset({"SUPPRESS", "REFRESH", "RESTORE"})
+MAINTENANCE_FETCH_STATUSES = frozenset({
+    "VERIFIED_UNCHANGED", "VERIFIED_CHANGED", "VERIFIED_WITHDRAWN",
+    "UNAVAILABLE", "INCOMPLETE", "SUPPRESSED", "STALE", "WITHDRAWN",
+    "ACTIVE", "UNVERIFIED",
+})
+
+
+def _require(condition, code):
+    if not condition:
+        raise ValueError(code)
+
+
+def _sha256(value, code):
+    _require(isinstance(value, str) and SHA256_RE.fullmatch(value) is not None, code)
+
+
+def _git_sha(value, code):
+    _require(isinstance(value, str) and GIT_SHA_RE.fullmatch(value) is not None, code)
+
+
+def _canonical_bytes(value):
+    return canonical(value)
+
+
+def _record_size(value, code="state_record_size"):
+    size = len(_canonical_bytes(value))
+    _require(size <= MAX_RECORD_BYTES, code)
+    return size
+
+
+def _strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_json_key")
+        result[key] = value
+    return result
+
+
+def _decode_json(body, code="state_json"):
+    _require(isinstance(body, (bytes, bytearray)), code)
+    try:
+        text = bytes(body).decode("utf-8", errors="strict")
+        value = json.loads(text, object_pairs_hook=_strict_object)
+    except (UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise ValueError(code) from None
+    _require(isinstance(value, dict), code)
+    _require(_canonical_bytes(value) == bytes(body), "noncanonical_json")
+    return value
+
+
+def _empty_budgets():
+    return {
+        "curator": {
+            "day_utc": "",
+            "month_utc": "",
+            "daily": 0,
+            "monthly": 0,
+            "last_request": 0,
+            "blocked": [],
+            "reconciliation_required": False,
+        },
+        "extractor": {
+            "day_pacific": "",
+            "usage": {},
+            "last_request": 0,
+            "blocked": [],
+            "reconciliation_required": False,
+        },
+    }
+
+
+def empty_state() -> KnowledgeState:
+    """Return a fresh schema-v1 state with empty budgets and no candidate data."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "candidates": {},
+        "attempts": {},
+        "batches": {},
+        "budgets": _empty_budgets(),
+        "migration": {
+            "identity_map": {},
+            "legacy_dispositions": {},
+            "closed_unadopted": [],
+            "source_cursors": {},
+            "legacy_attempts": [],
+            "report": {
+                "adopted_identities": 0,
+                "closed_unadopted": 0,
+                "imported_advisory_attempts": 0,
+                "curator_reconciliation_required": False,
+                "extractor_reconciliation_required": False,
+            },
+        },
+    }
+
+
+def _valid_day(value, code, *, allow_empty=False):
+    if allow_empty and value == "":
+        return
+    _require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value), code)
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        raise ValueError(code) from None
+
+
+def _validate_budget(state):
+    _require(isinstance(state["budgets"], dict)
+             and set(state["budgets"]) == {"curator", "extractor"}, "state_budgets")
+    curator = state["budgets"]["curator"]
+    curator_fields = {
+        "day_utc", "month_utc", "daily", "monthly", "last_request", "blocked",
+        "reconciliation_required",
+    }
+    _require(isinstance(curator, dict) and set(curator) == curator_fields, "curator_budget_shape")
+    _valid_day(curator["day_utc"], "curator_day", allow_empty=True)
+    _require(curator["month_utc"] == "" or
+             isinstance(curator["month_utc"], str)
+             and re.fullmatch(r"\d{4}-\d{2}", curator["month_utc"]) is not None,
+             "curator_month")
+    _require(curator["day_utc"] == "" or curator["month_utc"] == curator["day_utc"][:7],
+             "curator_day_month")
+    _require(type(curator["daily"]) is int and 0 <= curator["daily"] <= 10
+             and type(curator["monthly"]) is int and 0 <= curator["monthly"] <= 300
+             and curator["daily"] <= curator["monthly"], "curator_counters")
+    _require(type(curator["last_request"]) is int and curator["last_request"] >= 0,
+             "curator_last_request")
+    _validate_blocked(curator["blocked"], "curator_blocked")
+    _require(type(curator["reconciliation_required"]) is bool, "curator_reconciliation_flag")
+    _require(curator["day_utc"] or not curator["daily"] and not curator["monthly"]
+             or curator["reconciliation_required"], "curator_missing_day")
+    _require(curator["month_utc"] or not curator["monthly"]
+             or curator["reconciliation_required"], "curator_missing_month")
+
+    extractor = state["budgets"]["extractor"]
+    extractor_fields = {
+        "day_pacific", "usage", "last_request", "blocked", "reconciliation_required",
+    }
+    _require(isinstance(extractor, dict) and set(extractor) == extractor_fields,
+             "extractor_budget_shape")
+    _valid_day(extractor["day_pacific"], "extractor_day", allow_empty=True)
+    _require(type(extractor["last_request"]) is int and extractor["last_request"] >= 0,
+             "extractor_last_request")
+    usage = extractor["usage"]
+    _require(isinstance(usage, dict) and len(usage) <= len(maintenance.CAPS),
+             "extractor_usage_shape")
+    for model, count in usage.items():
+        _require(maintenance.valid_model(model)
+                 and type(count) is int and 0 <= count <= maintenance.model_cap(model),
+                 "extractor_usage_count")
+    _require(sum(usage.values()) <= sum(maintenance.CAPS.values()), "extractor_daily_total")
+    _validate_blocked(extractor["blocked"], "extractor_blocked", extractor=True)
+    _require(type(extractor["reconciliation_required"]) is bool, "extractor_reconciliation_flag")
+    _require(extractor["day_pacific"] or not extractor["usage"]
+             or extractor["reconciliation_required"], "extractor_missing_day")
+
+
+def _validate_blocked(value, code, *, extractor=False):
+    _require(isinstance(value, list) and len(value) <= 71
+             and all(isinstance(item, str) for item in value)
+             and len(value) == len(set(value)), code)
+    if extractor:
+        _require(all(item == "all" or maintenance.valid_model(item) for item in value), code)
+    else:
+        _require(all(item == "all" or any(advisory.valid_model(provider, item)
+                                          for provider in advisory.ENDPOINTS)
+                     for item in value), code)
+
+
+def _validate_attempts(attempts, candidates):
+    _require(isinstance(attempts, dict) and len(attempts) <= MAX_STATE_ITEMS,
+             "state_attempts")
+    fields = {
+        "reservation_id", "candidate_id", "kind", "provider", "model", "purpose",
+        "role", "reserved_at", "status",
+    }
+    for ident, row in attempts.items():
+        _sha256(ident, "attempt_id")
+        _require(isinstance(row, dict) and set(row) == fields, "attempt_shape")
+        _require(row["reservation_id"] == ident, "attempt_id_mismatch")
+        candidate_id = row["candidate_id"]
+        _require(candidate_id is None or candidate_id in candidates, "attempt_candidate")
+        _require(isinstance(row["kind"], str) and row["kind"] in {"curator", "extractor"},
+                 "attempt_kind")
+        _require(isinstance(row["provider"], str) and 0 < len(row["provider"]) <= 96
+                 and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", row["provider"]),
+                 "attempt_provider")
+        _require(isinstance(row["model"], str) and 0 < len(row["model"]) <= 256
+                 and not any(ord(char) < 32 for char in row["model"]), "attempt_model")
+        _require(isinstance(row["purpose"], str)
+                 and (row["purpose"] in CURATOR_PURPOSES or SAFE_ID_RE.fullmatch(row["purpose"])),
+                 "attempt_purpose")
+        _require(row["role"] is None or isinstance(row["role"], str)
+                 and row["role"] in {"classify", "analyze", "complex", "alternate"},
+                 "attempt_role")
+        _require(isinstance(row["reserved_at"], str)
+                 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z",
+                                  row["reserved_at"]), "attempt_time")
+        _require(row["status"] in {"RESERVED", "LEGACY_IMPORTED"}, "attempt_status")
+        _record_size(row)
+
+
+def validate_state(state: dict) -> KnowledgeState:
+    """Validate the complete canonical state and all bounded per-record maps."""
+    root_fields = {
+        "schema_version", "candidates", "attempts", "batches", "budgets", "migration",
+    }
+    _require(isinstance(state, dict) and set(state) == root_fields, "state_shape")
+    _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
+             "state_schema")
+    try:
+        encoded = _canonical_bytes(state)
+    except (TypeError, ValueError, UnicodeError):
+        raise ValueError("state_json") from None
+    _require(len(encoded) <= MAX_STATE_BYTES, "state_size")
+
+    candidates = state["candidates"]
+    _require(isinstance(candidates, dict) and len(candidates) <= MAX_STATE_ITEMS,
+             "state_candidates")
+    for ident, value in candidates.items():
+        _sha256(ident, "state_candidate_id")
+        candidate = validate_candidate(value)
+        _require(candidate["candidate_id"] == ident, "state_candidate_key")
+        _record_size(candidate, "candidate_record_size")
+
+    _validate_attempts(state["attempts"], candidates)
+    batches = state["batches"]
+    _require(isinstance(batches, dict) and len(batches) <= MAX_STATE_ITEMS, "state_batches")
+    for ident, value in batches.items():
+        _sha256(ident, "batch_id")
+        _require(isinstance(value, dict), "batch_record")
+        _record_size(value, "batch_record_size")
+
+    _validate_budget(state)
+    migration = state["migration"]
+    migration_fields = {
+        "identity_map", "legacy_dispositions", "closed_unadopted",
+        "source_cursors", "legacy_attempts", "report",
+    }
+    _require(isinstance(migration, dict) and set(migration) == migration_fields,
+             "migration_shape")
+    identity_map = migration["identity_map"]
+    _require(isinstance(identity_map, dict) and len(identity_map) <= MAX_STATE_ITEMS,
+             "migration_identity_map")
+    for identity, practice_id in identity_map.items():
+        _require(isinstance(identity, str) and SAFE_ID_RE.fullmatch(identity)
+                 and isinstance(practice_id, str)
+                 and re.fullmatch(r"BP-\d{3}", practice_id), "migration_identity")
+    dispositions = migration["legacy_dispositions"]
+    _require(isinstance(dispositions, dict) and len(dispositions) <= MAX_STATE_ITEMS,
+             "migration_dispositions")
+    disposition_fields = {
+        "candidate_pr", "candidate_state", "curation_pr", "curation_state",
+        "practice_id", "disposition",
+    }
+    for identity, row in dispositions.items():
+        _require(isinstance(identity, str) and SAFE_ID_RE.fullmatch(identity)
+                 and isinstance(row, dict) and set(row) == disposition_fields,
+                 "migration_disposition")
+        for field in ("candidate_pr", "curation_pr"):
+            _require(row[field] is None or type(row[field]) is int and row[field] > 0,
+                     "migration_disposition_pr")
+        for field in ("candidate_state", "curation_state"):
+            _require(row[field] is None or isinstance(row[field], str)
+                     and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", row[field]),
+                     "migration_disposition_state")
+        _require(row["practice_id"] is None or isinstance(row["practice_id"], str)
+                 and re.fullmatch(r"BP-\d{3}", row["practice_id"]),
+                 "migration_disposition_practice")
+        _require(isinstance(row["disposition"], str) and row["disposition"] in {
+            "LEGACY_ADOPTED", "CLOSED_UNADOPTED", "PENDING", "UNKNOWN",
+        }, "migration_disposition_status")
+    closed = migration["closed_unadopted"]
+    _require(isinstance(closed, list) and len(closed) <= MAX_STATE_ITEMS
+             and len(closed) == len(set(closed))
+             and all(isinstance(value, str) and SAFE_ID_RE.fullmatch(value) for value in closed),
+             "migration_closed")
+    cursors = migration["source_cursors"]
+    _require(isinstance(cursors, dict) and len(cursors) <= MAX_STATE_ITEMS,
+             "migration_cursors")
+    for source_id, cursor in cursors.items():
+        _require(isinstance(source_id, str) and SAFE_ID_RE.fullmatch(source_id)
+                 and isinstance(cursor, dict), "migration_cursor")
+        _record_size(cursor, "migration_cursor_size")
+    legacy_attempts = migration["legacy_attempts"]
+    _require(isinstance(legacy_attempts, list) and len(legacy_attempts) <= 300
+             and len(legacy_attempts) == len(set(legacy_attempts)), "migration_attempts")
+    for ident in legacy_attempts:
+        _sha256(ident, "migration_attempt_id")
+    report = migration["report"]
+    report_fields = {
+        "adopted_identities", "closed_unadopted", "imported_advisory_attempts",
+        "curator_reconciliation_required", "extractor_reconciliation_required",
+    }
+    _require(isinstance(report, dict) and set(report) == report_fields, "migration_report")
+    for field in ("adopted_identities", "closed_unadopted", "imported_advisory_attempts"):
+        _require(type(report[field]) is int and 0 <= report[field] <= MAX_STATE_ITEMS,
+                 "migration_report_count")
+    for field in ("curator_reconciliation_required", "extractor_reconciliation_required"):
+        _require(type(report[field]) is bool, "migration_report_flag")
+    return state
+
+
+class Store(Protocol):
+    """Optimistic store contract shared by Git and in-memory implementations."""
+
+    def load(self) -> tuple[str, KnowledgeState]:
+        ...
+
+    def commit(self, expected_head: str, state: KnowledgeState) -> str:
+        ...
+
+
+class InMemoryStore:
+    """Copying test store with the same expected-head semantics as the Git store."""
+
+    def __init__(self, state: KnowledgeState | None = None):
+        self._state = deepcopy(empty_state() if state is None else state)
+        validate_state(self._state)
+        self._head = hashlib.sha1(_canonical_bytes(self._state)).hexdigest()
+        self._sequence = 0
+
+    def load(self) -> tuple[str, KnowledgeState]:
+        return self._head, deepcopy(self._state)
+
+    def commit(self, expected_head: str, state: KnowledgeState) -> str:
+        if expected_head != self._head:
+            raise ValueError("state_head_changed")
+        updated = deepcopy(state)
+        validate_state(updated)
+        self._sequence += 1
+        new_head = hashlib.sha1(
+            expected_head.encode("ascii") + self._sequence.to_bytes(8, "big")
+            + _canonical_bytes(updated)
+        ).hexdigest()
+        self._state = updated
+        self._head = new_head
+        read_head, read_state = self.load()
+        if read_head != new_head or read_state != updated:
+            raise ValueError("state_readback_mismatch")
+        return new_head
+
+
+class GitStateBackend:
+    """Git-backed CAS store over an injected, data-only Git API adapter."""
+
+    def __init__(self, endpoint: object, ref: str = STATE_REF):
+        self.endpoint = endpoint
+        self.ref = ref
+
+    @staticmethod
+    def files_for(state: KnowledgeState) -> dict[str, bytes]:
+        """Serialize a state as canonical, one-record-per-file tree data."""
+        validate_state(state)
+        meta = {
+            "schema_version": state["schema_version"],
+            "budgets": state["budgets"],
+            "migration": state["migration"],
+        }
+        files = {"state/meta.json": _canonical_bytes(meta)}
+        for ident, value in state["candidates"].items():
+            files[f"state/candidates/{ident}.json"] = _canonical_bytes(value)
+        for ident, value in state["attempts"].items():
+            files[f"state/attempts/{ident}.json"] = _canonical_bytes(value)
+        for ident, value in state["batches"].items():
+            files[f"state/batches/{ident}.json"] = _canonical_bytes(value)
+        _require(sum(len(body) for body in files.values()) <= MAX_STATE_BYTES, "state_size")
+        return files
+
+    def load(self) -> tuple[str, KnowledgeState]:
+        head = self.endpoint.get_ref(self.ref)
+        if head is None:
+            raise FileNotFoundError("state_ref_missing")
+        _git_sha(head, "state_head")
+        tree = self.endpoint.get_tree(head)
+        state = self._state_from_tree(tree)
+        return head, state
+
+    @staticmethod
+    def _state_from_tree(tree):
+        _require(isinstance(tree, dict) and "state/meta.json" in tree, "state_tree")
+        _require(len(tree) <= MAX_STATE_ITEMS * 3 + 1, "state_tree_items")
+        total = 0
+        for path, body in tree.items():
+            _require(isinstance(path, str) and path and not path.startswith("/")
+                     and "\\" not in path and "\x00" not in path
+                     and all(part not in {"", ".", ".."} for part in path.split("/")),
+                     "state_tree_path")
+            _require(path == "state/meta.json"
+                     or re.fullmatch(r"state/(?:candidates|attempts|batches)/[0-9a-f]{64}\.json",
+                                     path) is not None,
+                     "state_tree_path")
+            _require(isinstance(body, (bytes, bytearray)), "state_tree_content")
+            total += len(body)
+            _require(total <= MAX_STATE_BYTES, "state_tree_size")
+
+        meta = _decode_json(tree["state/meta.json"])
+        _require(set(meta) == {"schema_version", "budgets", "migration"}, "state_meta_shape")
+        state = {
+            "schema_version": meta["schema_version"],
+            "candidates": {},
+            "attempts": {},
+            "batches": {},
+            "budgets": meta["budgets"],
+            "migration": meta["migration"],
+        }
+        for path, body in tree.items():
+            if path == "state/meta.json":
+                continue
+            match = re.fullmatch(r"state/(candidates|attempts|batches)/([0-9a-f]{64})\.json", path)
+            _require(match is not None, "state_tree_path")
+            collection, ident = match.groups()
+            _require(ident not in state[collection], "state_tree_duplicate")
+            value = _decode_json(body)
+            _record_size(value)
+            state[collection][ident] = value
+        validate_state(state)
+        return state
+
+    def commit(self, expected_head: str, state: KnowledgeState) -> str:
+        _git_sha(expected_head, "expected_state_head")
+        files = self.files_for(state)
+        current = self.endpoint.get_ref(self.ref)
+        if current != expected_head:
+            raise ValueError("state_head_changed")
+        new_head = self.endpoint.create_commit(expected_head, files)
+        _git_sha(new_head, "new_state_head")
+        updated = self.endpoint.update_ref(self.ref, expected_head, new_head, force=False)
+        if updated is not True:
+            raise ValueError("state_ref_update_rejected")
+        read_head, read_state = self.load()
+        if read_head != new_head or read_state != state:
+            raise ValueError("state_readback_mismatch")
+        return new_head
+
+
+def _utc_datetime(now):
+    if isinstance(now, datetime):
+        _require(now.tzinfo is not None and now.utcoffset() is not None, "reservation_time")
+        value = now.astimezone(timezone.utc)
+    else:
+        raise ValueError("reservation_time")
+    return value
+
+
+def _timestamp(value):
+    return value.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _next_reservation_id(candidate_id, route, now, count):
+    value = {
+        "candidate_id": candidate_id,
+        "route": {key: route[key] for key in sorted(route)
+                  if key not in {"reservation_id", "secret", "token"}},
+        "reserved_at": now.isoformat(timespec="microseconds"),
+        "attempt_number": count + 1,
+    }
+    return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _roll_curator_window(budget, now):
+    day = now.date().isoformat()
+    month = day[:7]
+    old_day, old_month = budget["day_utc"], budget["month_utc"]
+    if old_day and day < old_day or old_month and month < old_month:
+        raise ValueError("curator_clock_moved_backwards")
+    if not old_day:
+        budget["day_utc"], budget["month_utc"] = day, month
+        budget["daily"], budget["monthly"] = 0, 0
+    elif month > old_month:
+        budget["day_utc"], budget["month_utc"] = day, month
+        budget["daily"], budget["monthly"] = 0, 0
+    elif day > old_day:
+        budget["day_utc"], budget["daily"] = day, 0
+
+
+def _roll_extractor_window(budget, now):
+    day = now.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+    old_day = budget["day_pacific"]
+    if old_day and day < old_day:
+        raise ValueError("extractor_clock_moved_backwards")
+    if not old_day:
+        budget["day_pacific"] = day
+        budget["usage"] = {}
+        budget["blocked"] = []
+    elif day > old_day:
+        budget["day_pacific"] = day
+        budget["usage"] = {}
+        budget["blocked"] = []
+
+
+def _wait(reason):
+    return {"status": "WAIT_QUOTA", "reason": reason}
+
+
+def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime) -> dict:
+    """Reserve quota in the state before inference; reservations are never refunded."""
+    validate_state(state)
+    _sha256(candidate_id, "reservation_candidate")
+    _require(candidate_id in state["candidates"], "reservation_candidate_missing")
+    _require(isinstance(route, dict), "reservation_route")
+    instant = _utc_datetime(now)
+    kind = route.get("kind")
+    if kind == "curator":
+        provider, model = route.get("provider"), route.get("model")
+        if not isinstance(provider, str) or not isinstance(model, str) \
+                or not advisory.valid_model(provider, model):
+            raise ValueError("curator_route")
+        if route.get("purpose") not in (None, *CURATOR_PURPOSES - {"legacy_import"}):
+            raise ValueError("curator_purpose")
+        budget = state["budgets"]["curator"]
+        if budget["reconciliation_required"]:
+            return _wait("reconciliation_required")
+        _roll_curator_window(budget, instant)
+        if "all" in budget["blocked"] or model in budget["blocked"]:
+            return _wait("curator_provider_blocked")
+        if budget["daily"] >= 10:
+            return _wait("curator_daily_limit")
+        if budget["monthly"] >= 300:
+            return _wait("curator_monthly_limit")
+        attempts = state["candidates"][candidate_id]["attempts"]["curation"]
+        if attempts >= 4:
+            return _wait("candidate_attempt_limit")
+        if budget["last_request"] and instant.timestamp() - budget["last_request"] < 15:
+            return _wait("curator_minimum_interval")
+        role = None
+        purpose = route.get("purpose", "initial")
+    elif kind == "extractor":
+        provider, model, role = route.get("provider"), route.get("model"), route.get("role")
+        if provider != "google-ai-studio-free-tier" or not maintenance.valid_model(model):
+            raise ValueError("extractor_route")
+        if role not in {"classify", "analyze", "complex", "alternate"}:
+            raise ValueError("extractor_role")
+        budget = state["budgets"]["extractor"]
+        if budget["reconciliation_required"]:
+            return _wait("reconciliation_required")
+        _roll_extractor_window(budget, instant)
+        if "all" in budget["blocked"] or model in budget["blocked"]:
+            return _wait("extractor_provider_blocked")
+        model_count = budget["usage"].get(model, 0)
+        if model_count >= maintenance.model_cap(model):
+            return _wait("extractor_model_limit")
+        if sum(budget["usage"].values()) >= sum(maintenance.CAPS.values()):
+            return _wait("extractor_daily_limit")
+        attempts = state["candidates"][candidate_id]["attempts"]["extraction"]
+        if attempts >= 4:
+            return _wait("candidate_attempt_limit")
+        if budget["last_request"] and instant.timestamp() - budget["last_request"] < 15:
+            return _wait("extractor_minimum_interval")
+        purpose = role
+    else:
+        raise ValueError("reservation_kind")
+
+    reservation_id = route.get("reservation_id")
+    if reservation_id is None:
+        reservation_id = _next_reservation_id(
+            candidate_id, route, instant,
+            state["candidates"][candidate_id]["attempts"]["curation" if kind == "curator"
+                                                                 else "extraction"],
+        )
+    _sha256(reservation_id, "reservation_id")
+    if reservation_id in state["attempts"]:
+        raise ValueError("duplicate_reservation_id")
+
+    record = {
+        "reservation_id": reservation_id,
+        "candidate_id": candidate_id,
+        "kind": kind,
+        "provider": provider,
+        "model": model,
+        "purpose": purpose,
+        "role": role,
+        "reserved_at": _timestamp(instant),
+        "status": "RESERVED",
+    }
+    _record_size(record)
+    state["attempts"][reservation_id] = record
+    key = "curation" if kind == "curator" else "extraction"
+    state["candidates"][candidate_id]["attempts"][key] += 1
+    if kind == "curator":
+        budget["daily"] += 1
+        budget["monthly"] += 1
+    else:
+        budget["usage"][model] = budget["usage"].get(model, 0) + 1
+    budget["last_request"] = int(instant.timestamp())
+    validate_state(state)
+    return {"status": "RESERVED", **deepcopy(record)}
+
+
+def _legacy_counter(value, maximum, code):
+    _require(type(value) is int and 0 <= value <= maximum, code)
+    return value
+
+
+def _safe_legacy_ids(rows):
+    result = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        identity = row.get("identity")
+        if isinstance(identity, str) and SAFE_ID_RE.fullmatch(identity):
+            result.append((identity, row))
+    return result
+
+
+def reconcile_legacy(observations: dict, canonical_registry: dict, ledgers: dict) -> KnowledgeState:
+    """Convert legacy snapshots into state without writing or trusting old ADOPT advice."""
+    _require(isinstance(observations, dict) and isinstance(canonical_registry, dict)
+             and isinstance(ledgers, dict), "legacy_input")
+    result = empty_state()
+    budgets = result["budgets"]
+
+    maintenance_ledger = ledgers.get("maintenance")
+    if not isinstance(maintenance_ledger, dict) or not {
+        "day", "usage", "last_request", "sources", "blocked",
+    } <= set(maintenance_ledger):
+        budgets["extractor"]["reconciliation_required"] = True
+    else:
+        day = maintenance_ledger["day"]
+        _valid_day(day, "legacy_extractor_day", allow_empty=True)
+        usage = maintenance_ledger["usage"]
+        _require(isinstance(usage, dict), "legacy_extractor_usage")
+        imported_usage = {}
+        for model, count in usage.items():
+            _require(maintenance.valid_model(model), "legacy_extractor_model")
+            imported_usage[model] = _legacy_counter(count, maintenance.model_cap(model),
+                                                    "legacy_extractor_count")
+        _require(sum(imported_usage.values()) <= sum(maintenance.CAPS.values()),
+                 "legacy_extractor_total")
+        budget = budgets["extractor"]
+        budget["day_pacific"] = day
+        budget["usage"] = imported_usage
+        budget["last_request"] = _legacy_counter(maintenance_ledger["last_request"],
+                                                 2**63 - 1, "legacy_extractor_time")
+        blocked = maintenance_ledger["blocked"]
+        _validate_blocked(blocked, "legacy_extractor_blocked", extractor=True)
+        budget["blocked"] = deepcopy(blocked)
+        if not day and imported_usage:
+            budget["reconciliation_required"] = True
+    extractor_sources = None
+    observation_maintenance = observations.get("maintenance")
+    if isinstance(observation_maintenance, dict):
+        extractor_sources = observation_maintenance.get("sources")
+    if extractor_sources is None and isinstance(maintenance_ledger, dict):
+        extractor_sources = maintenance_ledger.get("sources")
+    if extractor_sources is not None:
+        _require(isinstance(extractor_sources, dict), "legacy_source_cursors")
+        result["migration"]["source_cursors"] = deepcopy(extractor_sources)
+
+    advisory_ledger = ledgers.get("advisory")
+    if not isinstance(advisory_ledger, dict) or not {
+        "day", "month", "daily", "monthly", "attempted", "blocked", "last_request",
+    } <= set(advisory_ledger):
+        budgets["curator"]["reconciliation_required"] = True
+    else:
+        day, month = advisory_ledger["day"], advisory_ledger["month"]
+        _valid_day(day, "legacy_curator_day", allow_empty=True)
+        _require(month == "" or isinstance(month, str)
+                 and re.fullmatch(r"\d{4}-\d{2}", month), "legacy_curator_month")
+        if day:
+            _require(month == day[:7], "legacy_curator_day_month")
+        daily = _legacy_counter(advisory_ledger["daily"], 10, "legacy_curator_daily")
+        monthly = _legacy_counter(advisory_ledger["monthly"], 300, "legacy_curator_monthly")
+        _require(daily <= monthly, "legacy_curator_counters")
+        attempts = advisory_ledger["attempted"]
+        _require(isinstance(attempts, list) and len(attempts) <= 10
+                 and len(attempts) == len(set(attempts)), "legacy_curator_attempts")
+        for item in attempts:
+            _git_sha(item, "legacy_curator_attempt")
+        blocked = advisory_ledger["blocked"]
+        _validate_blocked(blocked, "legacy_curator_blocked")
+        budget = budgets["curator"]
+        budget.update(day_utc=day, month_utc=month, daily=daily, monthly=monthly,
+                      last_request=_legacy_counter(advisory_ledger["last_request"],
+                                                   2**63 - 1, "legacy_curator_time"),
+                      blocked=deepcopy(blocked))
+        if not day and (daily or monthly) or not month and monthly:
+            budget["reconciliation_required"] = True
+        migration = result["migration"]
+        for old_head in attempts:
+            ident = hashlib.sha256(("legacy-curator\0" + old_head).encode("ascii")).hexdigest()
+            migration["legacy_attempts"].append(ident)
+            result["attempts"][ident] = {
+                "reservation_id": ident,
+                "candidate_id": None,
+                "kind": "curator",
+                "provider": "legacy",
+                "model": "unknown",
+                "purpose": "legacy_import",
+                "role": None,
+                "reserved_at": f"{day or '1970-01-01'}T00:00:00Z",
+                "status": "LEGACY_IMPORTED",
+            }
+
+    # Keep stable source identities and dispositions, but never infer adoption
+    # from a closed proposal PR. A merged curation record plus canonical ID is
+    # the only legacy mapping condition.
+    canonical_ids = canonical_registry.get("practice_ids", [])
+    if isinstance(canonical_registry.get("practices"), list):
+        canonical_ids = [
+            row.get("id") for row in canonical_registry["practices"] if isinstance(row, dict)
+        ]
+    _require(isinstance(canonical_ids, list)
+             and all(isinstance(item, str) and re.fullmatch(r"BP-\d{3}", item)
+                     for item in canonical_ids), "legacy_canonical_ids")
+    canonical_set = set(canonical_ids)
+    identity_map, legacy_dispositions, closed_unadopted = {}, {}, []
+    raw_candidates = observations.get("legacy_candidates", [])
+    _require(isinstance(raw_candidates, list) and len(raw_candidates) <= MAX_STATE_ITEMS,
+             "legacy_candidates")
+    for identity, row in _safe_legacy_ids(raw_candidates):
+        practice_id = row.get("practice_id")
+        adopted = (
+            row.get("curation_state") == "merged"
+            and type(row.get("curation_pr")) is int and row["curation_pr"] > 0
+            and isinstance(practice_id, str) and practice_id in canonical_set
+        )
+        if adopted:
+            disposition = "LEGACY_ADOPTED"
+        elif row.get("candidate_state") == "closed":
+            disposition = "CLOSED_UNADOPTED"
+        elif isinstance(row.get("candidate_state"), str) \
+                and row["candidate_state"] in {"open", "pending"}:
+            disposition = "PENDING"
+        else:
+            disposition = "UNKNOWN"
+        record = {
+            "candidate_pr": row.get("candidate_pr")
+            if type(row.get("candidate_pr")) is int and row["candidate_pr"] > 0 else None,
+            "candidate_state": row.get("candidate_state")
+            if isinstance(row.get("candidate_state"), str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", row["candidate_state"]) else None,
+            "curation_pr": row.get("curation_pr")
+            if type(row.get("curation_pr")) is int and row["curation_pr"] > 0 else None,
+            "curation_state": row.get("curation_state")
+            if isinstance(row.get("curation_state"), str)
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,31}", row["curation_state"]) else None,
+            "practice_id": practice_id if isinstance(practice_id, str)
+            and re.fullmatch(r"BP-\d{3}", practice_id) else None,
+            "disposition": disposition,
+        }
+        prior = legacy_dispositions.get(identity)
+        _require(prior is None or prior == record, "legacy_disposition_conflict")
+        legacy_dispositions[identity] = record
+        if adopted:
+            existing = identity_map.get(identity)
+            _require(existing is None or existing == practice_id, "legacy_identity_conflict")
+            identity_map[identity] = practice_id
+        elif row.get("candidate_state") == "closed":
+            closed_unadopted.append(identity)
+    result["migration"]["identity_map"] = identity_map
+    result["migration"]["legacy_dispositions"] = legacy_dispositions
+    result["migration"]["closed_unadopted"] = sorted(set(closed_unadopted))
+    result["migration"]["report"].update(
+        adopted_identities=len(identity_map),
+        closed_unadopted=len(result["migration"]["closed_unadopted"]),
+        imported_advisory_attempts=len(result["migration"]["legacy_attempts"]),
+        curator_reconciliation_required=budgets["curator"]["reconciliation_required"],
+        extractor_reconciliation_required=budgets["extractor"]["reconciliation_required"],
+    )
+    validate_state(result)
+    return result
+
+
+def _bounded_text(value, code, maximum=600):
+    _require(isinstance(value, str) and value == value.strip()
+             and 0 < len(value) <= maximum, code)
+    _require(not any(ord(char) < 32 for char in value), code)
+
+
+def _positive_int(value, code):
+    _require(type(value) is int and value > 0, code)
+
+
+def _validate_pointer(value):
+    _require(isinstance(value, dict)
+             and set(value) == {"issue_number", "comment_id", "receipt_sha256"},
+             "receipt_pointer_shape")
+    _positive_int(value["issue_number"], "receipt_pointer_issue")
+    _positive_int(value["comment_id"], "receipt_pointer_comment")
+    _sha256(value["receipt_sha256"], "receipt_pointer_digest")
+    return value
+
+
+def _validate_common_receipt(receipt, authority):
+    _validate_authority(authority)
+    _require(type(receipt["schema_version"]) is int and receipt["schema_version"] == 1,
+             "receipt_schema")
+    _require(isinstance(receipt["repository"], str)
+             and REPOSITORY_RE.fullmatch(receipt["repository"]) is not None
+             and receipt["repository"] == authority["repository"], "receipt_repository")
+    _sha256(receipt["candidate_id"], "receipt_candidate")
+    for field in ("revision_digest", "evidence_digest", "context_digest", "policy_identity"):
+        _sha256(receipt[field], "receipt_" + field)
+    _git_sha(receipt["master_sha"], "receipt_master")
+    _require(receipt["master_sha"] == authority["master_sha"], "receipt_master_binding")
+    _require(receipt["workflow_path"] == authority["workflow_path"], "receipt_workflow_path")
+    _git_sha(receipt["workflow_blob_sha"], "receipt_workflow_blob")
+    _require(receipt["workflow_blob_sha"] == authority["workflow_blob_sha"],
+             "receipt_workflow_blob_binding")
+    _positive_int(receipt["run_id"], "receipt_run_id")
+    _positive_int(receipt["run_attempt"], "receipt_run_attempt")
+    _positive_int(receipt["job_id"], "receipt_job_id")
+    _require(type(receipt["control_epoch"]) is int and receipt["control_epoch"] > 0
+             and receipt["control_epoch"] == authority["control_epoch"],
+             "receipt_control_epoch")
+
+
+def _validate_authority(authority):
+    required = {
+        "repository", "issue_number", "workflow_id", "workflow_path",
+        "workflow_blob_sha", "job_name", "owner_login", "bot_login", "bot_id",
+        "github_app_id", "github_app_slug", "control_epoch", "master_sha",
+    }
+    _require(isinstance(authority, dict)
+             and required - {"job_name"} <= set(authority), "receipt_authority")
+    _require(isinstance(authority["repository"], str)
+             and REPOSITORY_RE.fullmatch(authority["repository"]) is not None,
+             "receipt_authority_repository")
+    _positive_int(authority["issue_number"], "receipt_authority_issue")
+    _positive_int(authority["workflow_id"], "receipt_authority_workflow_id")
+    _git_sha(authority["master_sha"], "receipt_authority_master")
+    _git_sha(authority["workflow_blob_sha"], "receipt_authority_workflow_blob")
+    path = authority["workflow_path"]
+    _require(isinstance(path, str) and path.startswith(".github/workflows/")
+             and path.endswith((".yml", ".yaml"))
+             and all(part not in {"", ".", ".."} for part in path.split("/")),
+             "receipt_authority_workflow_path")
+    _positive_int(authority["control_epoch"], "receipt_authority_epoch")
+    for field in ("owner_login", "bot_login", "github_app_slug"):
+        _require(isinstance(authority[field], str) and 0 < len(authority[field]) <= 100
+                 and not any(ord(char) < 32 for char in authority[field]),
+                 "receipt_authority_identity")
+    for field in ("bot_id", "github_app_id"):
+        _positive_int(authority[field], "receipt_authority_identity_id")
+    if "job_name" in authority:
+        _require(isinstance(authority["job_name"], str) and 0 < len(authority["job_name"]) <= 100,
+                 "receipt_authority_job")
+
+
+def validate_receipt_authority(authority: dict) -> dict:
+    """Validate and copy the trusted receipt authority configuration."""
+    _validate_authority(authority)
+    return deepcopy(authority)
+
+
+def _validate_decision_receipt(receipt, authority):
+    _require(set(receipt) == DECISION_FIELDS, "decision_receipt_fields")
+    _require(isinstance(receipt["kind"], str) and receipt["kind"] == "CURATOR",
+             "decision_receipt_kind")
+    _validate_common_receipt(receipt, authority)
+    _require(isinstance(receipt["verdict"], str)
+             and receipt["verdict"] in {"ADOPT", "REJECT", "OWNER_REQUIRED", "REVISE",
+                                        "NEED_EVIDENCE"}, "decision_receipt_verdict")
+    _require(isinstance(receipt["semantic_risk"], str)
+             and receipt["semantic_risk"] in SemanticRisk._value2member_map_,
+             "decision_receipt_risk")
+    _bounded_text(receipt["risk_reason"], "decision_receipt_risk_reason")
+    _bounded_text(receipt["reason"], "decision_receipt_reason")
+    requests = receipt["evidence_requests"]
+    _require(isinstance(requests, list) and len(requests) <= 4
+             and all(isinstance(item, str) for item in requests)
+             and len(requests) == len(set(requests)), "decision_receipt_requests")
+    for item in requests:
+        _bounded_text(item, "decision_receipt_request", 400)
+    revision = receipt["revision_or_null"]
+    if receipt["verdict"] in {"ADOPT", "REJECT", "OWNER_REQUIRED"}:
+        _require(revision is None and not requests, "decision_receipt_terminal_payload")
+    elif receipt["verdict"] == "REVISE":
+        _require(not requests, "decision_receipt_revision_requests")
+        revised = validate_candidate(revision)
+        _require(revised["candidate_id"] == receipt["candidate_id"],
+                 "decision_receipt_revision_candidate")
+    else:
+        _require(revision is None and bool(requests), "decision_receipt_evidence_payload")
+    provider, model = receipt["provider"], receipt["model"]
+    _require(isinstance(provider, str) and isinstance(model, str)
+             and advisory.valid_model(provider, model), "decision_receipt_route")
+    _sha256(receipt["reservation_id"], "decision_receipt_reservation")
+    return receipt
+
+
+def _validate_maintenance_receipt(receipt, authority):
+    _require(set(receipt) == MAINTENANCE_FIELDS, "maintenance_receipt_fields")
+    _require(isinstance(receipt["kind"], str) and receipt["kind"] == "MAINTENANCE",
+             "maintenance_receipt_kind")
+    _validate_common_receipt(receipt, authority)
+    _require(isinstance(receipt["operation_kind"], str)
+             and receipt["operation_kind"] in MAINTENANCE_KINDS,
+             "maintenance_receipt_operation")
+    _sha256(receipt["observation_id"], "maintenance_receipt_observation")
+    _require(isinstance(receipt["fetch_status"], str)
+             and receipt["fetch_status"] in MAINTENANCE_FETCH_STATUSES,
+             "maintenance_receipt_fetch_status")
+    prior = receipt["prior_decision_pointer"]
+    if prior is not None:
+        _validate_pointer(prior)
+        _require(prior["issue_number"] == authority["issue_number"],
+                 "maintenance_receipt_prior_issue")
+    source_hash = receipt["source_sha256"]
+    locator_digest = receipt["locator_digest"]
+    _require(source_hash is None or isinstance(source_hash, str)
+             and SHA256_RE.fullmatch(source_hash) is not None,
+             "maintenance_receipt_source_hash")
+    _require(locator_digest is None or isinstance(locator_digest, str)
+             and SHA256_RE.fullmatch(locator_digest) is not None,
+             "maintenance_receipt_locator_digest")
+    if source_hash is None:
+        _require(receipt["operation_kind"] == "SUPPRESS"
+                 and prior is None and locator_digest is None,
+                 "maintenance_receipt_unverified_suppression")
+    else:
+        _sha256(source_hash, "maintenance_receipt_source_hash")
+        _sha256(locator_digest, "maintenance_receipt_locator_digest")
+        if receipt["operation_kind"] != "SUPPRESS":
+            _require(prior is not None, "maintenance_receipt_prior_required")
+    _bounded_text(receipt["reason"], "maintenance_receipt_reason")
+    return receipt
+
+
+def _validate_receipt(receipt, authority):
+    _require(isinstance(receipt, dict), "receipt_object")
+    _require(isinstance(receipt.get("kind"), str)
+             and receipt["kind"] in {"CURATOR", "MAINTENANCE"}, "receipt_kind")
+    _validate_authority(authority)
+    if receipt["kind"] == "CURATOR":
+        _validate_decision_receipt(receipt, authority)
+    else:
+        _validate_maintenance_receipt(receipt, authority)
+    _require(len(_canonical_bytes(receipt)) <= MAX_RECEIPT_BYTES, "receipt_size")
+    return receipt
+
+
+def _authority_issue_url(authority, issue_number):
+    return f"https://api.github.com/repos/{authority['repository']}/issues/{issue_number}"
+
+
+def _comment_matches_authority(comment, issue_number, authority):
+    _require(isinstance(comment, dict), "receipt_comment")
+    _require(comment.get("issue_url") == _authority_issue_url(authority, issue_number),
+             "receipt_comment_issue")
+    user = comment.get("user")
+    app = comment.get("performed_via_github_app")
+    _require(isinstance(user, dict)
+             and type(user.get("id")) is int and user["id"] == authority["bot_id"]
+             and user.get("login") == authority["bot_login"]
+             and user.get("type") == "Bot", "receipt_comment_author")
+    _require(isinstance(app, dict) and type(app.get("id")) is int
+             and app["id"] == authority["github_app_id"]
+             and app.get("slug") == authority["github_app_slug"], "receipt_comment_app")
+    created, updated = comment.get("created_at"), comment.get("updated_at")
+    _require(isinstance(created, str) and created and updated == created,
+             "receipt_comment_edited")
+
+
+def _parse_comment_body(body):
+    _require(isinstance(body, str), "receipt_comment_size")
+    try:
+        body_size = len(body.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("receipt_comment_size") from None
+    _require(body_size <= MAX_RECEIPT_BYTES, "receipt_comment_size")
+    _require(body.count(RECEIPT_MARKER) == 1 and body.startswith(RECEIPT_MARKER)
+             and body.endswith("\n-->"), "receipt_comment_marker")
+    payload = body[len(RECEIPT_MARKER):-4]
+    try:
+        receipt = json.loads(payload, object_pairs_hook=_strict_object)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        raise ValueError("receipt_comment_json") from None
+    _require(isinstance(receipt, dict), "receipt_comment_object")
+    _require(_canonical_bytes(receipt).decode("utf-8") == payload, "receipt_comment_noncanonical")
+    return receipt
+
+
+def _comment_body(receipt):
+    body = RECEIPT_MARKER + _canonical_bytes(receipt).decode("utf-8") + "\n-->"
+    _require(len(body.encode("utf-8")) <= MAX_RECEIPT_BYTES, "receipt_comment_size")
+    return body
+
+
+def publish_receipt(receipt: dict, endpoint: object, authority: dict) -> ReceiptPointer:
+    """Post a bounded canonical receipt, then verify the exact API readback."""
+    _validate_receipt(receipt, authority)
+    issue_number = authority["issue_number"]
+    body = _comment_body(receipt)
+    try:
+        created = endpoint.create_comment(issue_number, body)
+        comment_id = created.get("id") if isinstance(created, dict) else None
+        _positive_int(comment_id, "receipt_comment_id")
+        readback = endpoint.get_comment(issue_number, comment_id)
+        issue = endpoint.get_issue(issue_number)
+    except Exception:
+        raise ValueError("receipt_publish_unavailable") from None
+    _comment_matches_authority(readback, issue_number, authority)
+    _require(readback.get("id") == comment_id and readback.get("body") == body,
+             "receipt_publish_readback")
+    _require(isinstance(issue, dict) and issue.get("number") == issue_number
+             and issue.get("repository") == authority["repository"]
+             and issue.get("url") == _authority_issue_url(authority, issue_number),
+             "receipt_publish_issue")
+    parsed = _parse_comment_body(readback["body"])
+    _require(parsed == receipt, "receipt_publish_receipt")
+    pointer = {
+        "issue_number": issue_number,
+        "comment_id": comment_id,
+        "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
+    }
+    _validate_pointer(pointer)
+    return pointer
+
+
+def _evidence_digest(candidate):
+    return hashlib.sha256(_canonical_bytes(candidate["evidence"])).hexdigest()
+
+
+def _validate_bindings(receipt, candidate, context, authority):
+    value = validate_candidate(candidate)
+    _require(receipt["candidate_id"] == value["candidate_id"], "receipt_candidate_binding")
+    _require(receipt["revision_digest"] == revision_digest(value), "receipt_revision_binding")
+    verified_evidence = context.get("verified_evidence", value["evidence"])
+    _require(isinstance(verified_evidence, list), "receipt_verified_evidence")
+    evidence_digest = hashlib.sha256(_canonical_bytes(verified_evidence)).hexdigest()
+    _require(context.get("evidence_digest") == evidence_digest
+             and receipt["evidence_digest"] == evidence_digest, "receipt_evidence_binding")
+    for key in ("context_digest", "policy_identity"):
+        _sha256(context.get(key), "receipt_context_" + key)
+        _require(receipt[key] == context[key], "receipt_" + key + "_binding")
+    _require(receipt["master_sha"] == context.get("master_sha") == authority["master_sha"],
+             "receipt_master_context")
+    _require(receipt["workflow_blob_sha"] == context.get("workflow_blob_sha")
+             == authority["workflow_blob_sha"], "receipt_workflow_context")
+    _require(receipt["control_epoch"] == context.get("control_epoch")
+             == authority["control_epoch"], "receipt_epoch_context")
+    if receipt["kind"] == "CURATOR":
+        _sha256(context.get("reservation_id"), "receipt_context_reservation")
+        _require(receipt["reservation_id"] == context["reservation_id"],
+                 "receipt_reservation_binding")
+        if receipt["verdict"] == "REVISE":
+            revised = validate_candidate(receipt["revision_or_null"])
+            _require(revised["candidate_id"] == value["candidate_id"]
+                     and revised["revision"] == value["revision"] + 1
+                     and revised["type"] == value["type"]
+                     and revised["operation_kind"] == value["operation_kind"]
+                     and revised["target"] == value["target"]
+                     and revised["source_id"] == value["source_id"]
+                     and revised["source_sha256"] == value["source_sha256"]
+                     and revised["provenance"]["parent_revision_digest"] == revision_digest(value),
+                     "receipt_revision_content_binding")
+    else:
+        _sha256(context.get("observation_id"), "receipt_context_observation")
+        _require(receipt["observation_id"] == context["observation_id"],
+                 "receipt_observation_binding")
+        _require(receipt["operation_kind"] == context.get("operation_kind"),
+                 "receipt_operation_binding")
+        _require(receipt["source_sha256"] == context.get("source_sha256"),
+                 "receipt_source_binding")
+        _require(receipt["source_sha256"] is None
+                 or receipt["source_sha256"] == value["source_sha256"],
+                 "receipt_candidate_source_binding")
+        _require(receipt["locator_digest"] == context.get("locator_digest"),
+                 "receipt_locator_binding")
+
+
+def _expected_attestation(receipt, comment_id):
+    digest = hashlib.sha256(_canonical_bytes(receipt)).hexdigest()
+    if receipt["kind"] == "CURATOR":
+        return (
+            "KNOWLEDGE_DECISION_ATTESTED "
+            f"{receipt['candidate_id']} {receipt['revision_digest']} "
+            f"{receipt['reservation_id']} {comment_id} {digest} "
+            f"{receipt['run_id']} {receipt['run_attempt']} {receipt['job_id']}"
+        )
+    return (
+        "KNOWLEDGE_MAINTENANCE_ATTESTED "
+        f"{receipt['candidate_id']} {receipt['revision_digest']} "
+        f"{receipt['observation_id']} {comment_id} {digest} "
+        f"{receipt['run_id']} {receipt['run_attempt']} {receipt['job_id']}"
+    )
+
+
+def _authenticate_run(receipt, comment_id, endpoint, authority):
+    try:
+        run = endpoint.get_run(receipt["run_id"])
+        jobs_page = endpoint.get_attempt_jobs(receipt["run_id"], receipt["run_attempt"])
+        jobs = jobs_page.get("jobs") if isinstance(jobs_page, dict) else None
+    except Exception:
+        raise ValueError("receipt_run_unavailable") from None
+    _require(isinstance(run, dict), "receipt_run")
+    _require(run.get("id") == receipt["run_id"]
+             and isinstance(run.get("repository"), dict)
+             and run["repository"].get("full_name") == authority["repository"]
+             and isinstance(run.get("head_repository"), dict)
+             and run["head_repository"].get("full_name") == authority["repository"],
+             "receipt_run_repository")
+    _require(run.get("head_branch") == "master"
+             and run.get("head_sha") == receipt["master_sha"] == authority["master_sha"],
+             "receipt_run_head")
+    _require(run.get("path") == authority["workflow_path"]
+             and run.get("workflow_id") == authority["workflow_id"], "receipt_run_workflow")
+    _require(isinstance(run.get("event"), str)
+             and run["event"] in {"schedule", "workflow_dispatch"}, "receipt_run_event")
+    owner = authority["owner_login"]
+    _require(isinstance(run.get("actor"), dict) and run["actor"].get("login") == owner
+             and isinstance(run.get("triggering_actor"), dict)
+             and run["triggering_actor"].get("login") == owner, "receipt_run_actor")
+    _require(run.get("run_attempt") == receipt["run_attempt"]
+             and type(run.get("run_attempt")) is int
+             and run.get("status") == "completed", "receipt_run_attempt")
+    _require(isinstance(jobs_page, dict) and isinstance(jobs, list)
+             and type(jobs_page.get("total_count")) is int
+             and jobs_page["total_count"] == len(jobs),
+             "receipt_jobs_page")
+    expected_job = authority.get("job_name", "curate")
+    selected = [job for job in jobs if isinstance(job, dict) and job.get("name") == expected_job]
+    _require(len(selected) == 1, "receipt_job_unique")
+    job = selected[0]
+    _require(job.get("id") == receipt["job_id"]
+             and type(job.get("id")) is int, "receipt_job_id")
+    expected_step = DECISION_STEP if receipt["kind"] == "CURATOR" else MAINTENANCE_STEP
+    steps = job.get("steps")
+    _require(isinstance(steps, list), "receipt_job_steps")
+    matching_steps = [step for step in steps
+                      if isinstance(step, dict) and step.get("name") == expected_step]
+    _require(len(matching_steps) == 1
+             and matching_steps[0].get("conclusion") == "success", "receipt_step")
+    try:
+        log = endpoint.get_step_log(
+            receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
+        )
+    except Exception:
+        raise ValueError("receipt_log_unavailable") from None
+    _require(isinstance(log, str), "receipt_log")
+    try:
+        log_size = len(log.encode("utf-8"))
+    except UnicodeError:
+        raise ValueError("receipt_log") from None
+    _require(log_size <= 1024 * 1024, "receipt_log")
+    expected = _expected_attestation(receipt, comment_id)
+    lines = log.splitlines()
+    marker = "KNOWLEDGE_DECISION_ATTESTED " if receipt["kind"] == "CURATOR" \
+        else "KNOWLEDGE_MAINTENANCE_ATTESTED "
+    _require(sum(line.startswith(marker) for line in lines) == 1
+             and sum(line == expected for line in lines) == 1, "receipt_attestation")
+
+
+def authenticate_receipt(
+    pointer: ReceiptPointer,
+    candidate: dict,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> DecisionReceipt | MaintenanceReceipt:
+    """Return a receipt only after API identity, run, step, log, and bindings pass."""
+    _validate_authority(authority)
+    _validate_pointer(pointer)
+    _require(isinstance(context, dict), "receipt_context")
+    issue_number = authority.get("issue_number") if isinstance(authority, dict) else None
+    _require(pointer["issue_number"] == issue_number, "receipt_pointer_issue_binding")
+    try:
+        comment = endpoint.get_comment(pointer["issue_number"], pointer["comment_id"])
+        issue = endpoint.get_issue(pointer["issue_number"])
+    except Exception:
+        raise ValueError("receipt_comment_unavailable") from None
+    _comment_matches_authority(comment, pointer["issue_number"], authority)
+    _require(isinstance(comment.get("id"), int)
+             and comment["id"] == pointer["comment_id"], "receipt_pointer_comment_binding")
+    _require(isinstance(issue, dict) and issue.get("number") == pointer["issue_number"]
+             and issue.get("repository") == authority["repository"]
+             and issue.get("url") == _authority_issue_url(authority, pointer["issue_number"]),
+             "receipt_issue_binding")
+    receipt = _parse_comment_body(comment.get("body"))
+    _validate_receipt(receipt, authority)
+    digest = hashlib.sha256(_canonical_bytes(receipt)).hexdigest()
+    _require(digest == pointer["receipt_sha256"], "receipt_pointer_digest_binding")
+    _validate_bindings(receipt, candidate, context, authority)
+    _authenticate_run(receipt, pointer["comment_id"], endpoint, authority)
+    return deepcopy(receipt)
+
+
+def _receipt_from_comment(comment):
+    if not isinstance(comment, dict) or not isinstance(comment.get("body"), str):
+        return None
+    try:
+        return _parse_comment_body(comment["body"])
+    except ValueError:
+        return None
+
+
+def recover_receipt(
+    candidate: dict,
+    reservation_or_observation_id: str,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> DecisionReceipt | MaintenanceReceipt | None:
+    """Find and authenticate at most 100 matching receipts; conflicting proof fails closed."""
+    try:
+        _sha256(reservation_or_observation_id, "receipt_recovery_id")
+        issue_number = authority["issue_number"]
+        comments = endpoint.find_comments(issue_number, RECEIPT_MARKER, MAX_RECEIPT_LOOKUP)
+    except Exception:
+        return None
+    if not isinstance(comments, list) or len(comments) >= MAX_RECEIPT_LOOKUP:
+        return None
+    usable = []
+    for comment in comments:
+        receipt = _receipt_from_comment(comment)
+        if not isinstance(receipt, dict):
+            continue
+        key = "reservation_id" if receipt.get("kind") == "CURATOR" else "observation_id"
+        if receipt.get(key) != reservation_or_observation_id:
+            continue
+        comment_id = comment.get("id")
+        if type(comment_id) is not int or comment_id <= 0:
+            continue
+        pointer = {
+            "issue_number": issue_number,
+            "comment_id": comment_id,
+            "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
+        }
+        try:
+            trusted = authenticate_receipt(pointer, candidate, context, endpoint, authority)
+        except (ValueError, TypeError, KeyError):
+            continue
+        usable.append(trusted)
+    if not usable:
+        return None
+    if len(usable) > 1:
+        raise ValueError("duplicate_authenticated_receipts")
+    digests = {hashlib.sha256(_canonical_bytes(value)).hexdigest() for value in usable}
+    if len(digests) != 1:
+        raise ValueError("conflicting_authenticated_receipts")
+    return deepcopy(usable[0])
+
+
+def recover_receipt_with_pointer(
+    candidate: dict,
+    reservation_id: str,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> dict:
+    """Recover authenticated proof and distinguish API outages from unusable proof."""
+    try:
+        comments = endpoint.find_comments(
+            authority["issue_number"], RECEIPT_MARKER, MAX_RECEIPT_LOOKUP
+        )
+    except Exception:
+        return {"status": "UNAVAILABLE"}
+    if not isinstance(comments, list) or len(comments) >= MAX_RECEIPT_LOOKUP:
+        return {"status": "UNAVAILABLE"}
+    matching = []
+    for comment in comments:
+        receipt = _receipt_from_comment(comment)
+        if isinstance(receipt, dict) and receipt.get("kind") == "CURATOR" \
+                and receipt.get("reservation_id") == reservation_id:
+            matching.append((comment, receipt))
+    if not matching:
+        return {"status": "MISSING"}
+
+    try:
+        receipt = recover_receipt(candidate, reservation_id, context, endpoint, authority)
+    except (ValueError, TypeError, KeyError):
+        raise
+    if receipt is None:
+        recovered = []
+        for comment, published in matching:
+            comment_id = comment.get("id") if isinstance(comment, dict) else None
+            if type(comment_id) is not int or comment_id <= 0:
+                continue
+            pointer = {
+                "issue_number": authority["issue_number"],
+                "comment_id": comment_id,
+                "receipt_sha256": hashlib.sha256(_canonical_bytes(published)).hexdigest(),
+            }
+            try:
+                trusted = authenticate_receipt(pointer, candidate, context, endpoint, authority)
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                continue
+            if trusted == published:
+                recovered.append((trusted, pointer))
+        if len(recovered) > 1:
+            raise ValueError("duplicate_authenticated_receipt_pointers")
+        if recovered:
+            return {
+                "status": "AUTHENTICATED",
+                "receipt": deepcopy(recovered[0][0]),
+                "pointer": recovered[0][1],
+            }
+        return {"status": "UNAUTHENTICATED"}
+
+    matches = []
+    for comment, published in matching:
+        if not isinstance(comment, dict):
+            continue
+        comment_id = comment.get("id")
+        if published != receipt or type(comment_id) is not int or comment_id <= 0:
+            continue
+        pointer = {
+            "issue_number": authority["issue_number"],
+            "comment_id": comment_id,
+            "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
+        }
+        try:
+            if authenticate_receipt(pointer, candidate, context, endpoint, authority) == receipt:
+                matches.append(pointer)
+        except (ValueError, TypeError, KeyError) as exc:
+            if str(exc).endswith("_unavailable"):
+                return {"status": "UNAVAILABLE"}
+            continue
+    if len(matches) != 1:
+        if len(matches) > 1:
+            raise ValueError("duplicate_authenticated_receipt_pointers")
+        return {"status": "UNAUTHENTICATED"}
+    return {"status": "AUTHENTICATED", "receipt": deepcopy(receipt), "pointer": matches[0]}

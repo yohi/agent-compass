@@ -18,4 +18,6 @@ jobs:
           python-version: "3.12"
       - run: python compass.py validate
       - run: python compass.py render --check
+      - run: python -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v
+      - run: python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v
       - run: python -m unittest discover -s tests -v

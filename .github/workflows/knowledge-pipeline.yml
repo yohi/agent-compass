@@ -1,0 +1,89 @@
+name: Knowledge pipeline
+
+on:
+  schedule:
+    - cron: "47 3 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Must match the separately configured pipeline mode"
+        required: true
+        type: choice
+        options:
+          - offline
+          - assisted
+          - autonomous
+        default: offline
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.mode == 'offline'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate trusted registries
+        run: python compass.py validate
+      - name: Run offline pipeline tests
+        run: python -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v
+      - name: Run offline cutover tests
+        run: python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v
+
+  curate:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      (
+        (github.event_name == 'schedule' &&
+          (vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' ||
+           vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous')) ||
+        (github.event_name == 'workflow_dispatch' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          inputs.mode == vars.KNOWLEDGE_PIPELINE_MODE &&
+          (inputs.mode == 'assisted' || inputs.mode == 'autonomous'))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: agent-compass-knowledge-writer
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Validate trusted registries
+        run: python compass.py validate
+      - name: Maintain and attest evidence
+        if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' || vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' }}
+        run: |
+          echo "Live maintenance adapter is intentionally unavailable until Task 10 authorization."
+      - name: Curate and attest decision
+        if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' || vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' }}
+        run: |
+          echo "Live inference and receipt adapters are intentionally unavailable until Task 10 authorization."

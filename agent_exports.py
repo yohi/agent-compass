@@ -60,7 +60,7 @@ def render_target(target, practices, sources, placements, digest, language):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def export(output, metadata):
+def export(output, metadata, *, changelog=None):
     output = Path(output)
     files = {}
     def emit(path, content):
@@ -116,6 +116,10 @@ def export(output, metadata):
         emit("llms-full.txt" if lang == "en" else "llms-full.ja.txt",
              intro + f"Registry SHA-256: {digest}\n\n" + "\n---\n\n".join(full[lang]))
     emit_json("api/v1/model-selection.json", metadata["model_selection"])
+    if changelog is not None:
+        emit("changelog.html", (ROOT / "web/changelog.html").read_text(encoding="utf-8"))
+        emit("changelog.js", (ROOT / "web/changelog.js").read_text(encoding="utf-8"))
+        emit_json("api/v1/changelog.json", changelog)
     for skill, names in SKILL_PACKAGES.items():
         for name in names:
             path = f"skills/{skill}/{name}"
@@ -136,6 +140,7 @@ def export(output, metadata):
                  f"- [Model selection evidence]({BASE_URL}api/v1/model-selection.json): conditional candidates, no ranking.",
                  f"- [Model selection Skill]({BASE_URL}skills/agent-compass-model-selection/SKILL.md): evidence-first model choice.",
                  f"- [Generator profiles]({BASE_URL}api/v1/generator.json): prebuilt Python CLI-equivalent drafts.",
+                 f"- [Committed changelog]({BASE_URL}changelog.html): separate knowledge and software timelines.",
                  f"- [Other language index]({BASE_URL}llms{'.ja' if lang == 'en' else ''}.txt)", "",
                  "## Shared, harness, model, family and framework guidance", ""]
         for t in index:

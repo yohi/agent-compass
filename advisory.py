@@ -304,8 +304,19 @@ def http_json(url, key, payload=None, limit=MAX_RESPONSE):
         headers["Content-Type"] = "application/json"
         data = json.dumps(payload, ensure_ascii=False).encode()
     request = Request(url, data=data, headers=headers)
-    with stage("http_open"):
-        response = build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+
+    def send_request():
+        with stage("http_open"):
+            return build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+
+    operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
+    if payload is not None:
+        if operation != "legacy_advisory":
+            raise ValueError("legacy_control_denied")
+        import knowledge_pipeline
+        response = knowledge_pipeline.guard_legacy_effect(operation, send_request)
+    else:
+        response = send_request()
     with response:
         with stage("http_read"):
             raw = response.read(limit + 1)
@@ -347,6 +358,13 @@ def payload_for(row, prompt):
     return p
 
 
+def parse_provider_content(content, limit=MAX_RESPONSE):
+    """Pure parser for a provider's JSON content, reusable without a provider call."""
+    require(isinstance(content, str), "response_content")
+    require(len(content.encode("utf-8")) <= limit, "response_size")
+    return adoption.parse_json(content, limit)
+
+
 def call_model(row, key, prompt):
     with stage("model_http_response", row=row):
         data = http_json(ENDPOINTS[row["provider"]] + "/chat/completions", key, payload_for(row, prompt))
@@ -365,7 +383,7 @@ def call_model(row, key, prompt):
         if not isinstance(content, str):
             raise InvalidAnswer("response_content")
         try:
-            return adoption.parse_json(content, 24000)
+            return parse_provider_content(content, 24000)
         except (ValueError, UnicodeError):
             raise InvalidAnswer("response_json") from None
     except (KeyError, TypeError, ValueError, IndexError):

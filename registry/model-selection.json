@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "policy": {
     "max_age_days": 90,
     "ranking": "disabled",
@@ -174,7 +174,12 @@
       "kind": "official_recommendation",
       "inspected": "2026-11-29",
       "expires": "2027-02-27",
-      "content_sha256": null
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "openai-selection",
+      "observed_link": null
     },
     {
       "id": "anthropic-selection",
@@ -189,7 +194,12 @@
       "kind": "official_recommendation",
       "inspected": "2026-11-29",
       "expires": "2027-02-27",
-      "content_sha256": null
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "anthropic-selection",
+      "observed_link": null
     },
     {
       "id": "kimi-k27-card",
@@ -201,7 +211,12 @@
       "kind": "official_recommendation",
       "inspected": "2026-11-29",
       "expires": "2027-02-27",
-      "content_sha256": null
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "kimi-k27-card",
+      "observed_link": null
     },
     {
       "id": "kimi-k3-card",
@@ -213,7 +228,12 @@
       "kind": "official_recommendation",
       "inspected": "2026-11-29",
       "expires": "2027-02-27",
-      "content_sha256": null
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "kimi-k3-card",
+      "observed_link": null
     },
     {
       "id": "glm5-card",
@@ -225,7 +245,12 @@
       "kind": "official_recommendation",
       "inspected": "2026-11-29",
       "expires": "2027-02-27",
-      "content_sha256": null
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "glm5-card",
+      "observed_link": null
     }
   ],
   "evidence": [
@@ -243,7 +268,11 @@
       "en": "Start with low effort for clear bounded edits and extraction.",
       "effort": "low",
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-002",
@@ -259,7 +288,11 @@
       "en": "Try medium effort for GUI operations or focused verifiable fixes.",
       "effort": "medium",
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-003",
@@ -276,7 +309,11 @@
       "en": "Use medium as a starting point for code changes and document drafts.",
       "effort": "medium",
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-004",
@@ -291,7 +328,11 @@
       "en": "Try medium for planning and executing complex projects.",
       "effort": "medium",
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-005",
@@ -306,7 +347,11 @@
       "en": "Try extra high for open-ended trade-off and assumption testing.",
       "effort": "extra-high",
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-006",
@@ -322,7 +367,11 @@
       "en": "Starting candidate for high-volume straightforward or latency-sensitive work.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-007",
@@ -338,7 +387,11 @@
       "en": "Starting candidate for everyday code and content generation.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-008",
@@ -355,7 +408,11 @@
       "en": "Starting candidate for complex agentic coding, major refactoring and systems engineering.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-009",
@@ -371,7 +428,11 @@
       "en": "Candidate for demanding reasoning and multistep research.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-010",
@@ -387,7 +448,11 @@
       "en": "Designed for extended software engineering workflows; provider favors Kimi Code CLI.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-011",
@@ -403,7 +468,11 @@
       "en": "Model designed for extended coding and reasoning work.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     },
     {
       "id": "MS-012",
@@ -418,7 +487,11 @@
       "en": "Provider describes this model as designed for long-horizon coding.",
       "effort": null,
       "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
-      "reviewed": "2026-11-29"
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
     }
   ],
   "benchmarks": [

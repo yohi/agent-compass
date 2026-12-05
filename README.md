@@ -193,10 +193,16 @@ Example for an Owner who has approved the conservative policy:
 gh variable set KNOWLEDGE_ADOPTION_MODE --repo yohi/agent-compass --body conservative
 ~~~
 
-Set manual to stop new automated adoption jobs; cancel an already running job
-if immediate stop is required. Do not enable billing or disable branch
-protections to make automation succeed. See the
-[operator runbook](docs/AUTO_ADOPTION.md) for setup, recovery and limitations.
+The mode Variable is an additional policy gate, not the control-plane stop or
+activation. The live `registry/knowledge-control.json` fence is also required;
+the checked-in default is `stopped/manual`, and a mode Variable alone does not
+activate or restore any writer. For a separately authorized stop, commit a
+higher-epoch `stopped/manual` control and follow the active/queued run drain and
+reconciliation sequence. Do not change repository settings or Variables as part
+of the offline pipeline implementation.
+See the [knowledge pipeline operator guide](docs/KNOWLEDGE_PIPELINE.md) for
+the separate stop/drain/reconcile sequence and the
+[legacy adoption runbook](docs/AUTO_ADOPTION.md) for existing policy limits.
 
 ### Workflow schedule (JST)
 
@@ -207,6 +213,7 @@ protections to make automation succeed. See the
 | [Verify public portal](.github/workflows/portal-health.yml) | 13:23 daily; deployment-triggered/manual checks |
 | [Independent adoption advisory](.github/workflows/advisory.yml) | 14:17 daily |
 | [Controlled auto adoption](.github/workflows/auto-adopt.yml) | 14:57 daily; successful advisory completion; Owner dispatch |
+| [Knowledge pipeline](.github/workflows/knowledge-pipeline.yml) | 12:47 daily gate; Owner-dispatched offline tests; live steps are not authorized |
 | [Validate prepared adoption](.github/workflows/validate-adoption.yml) | Explicit trusted dispatch |
 | [Publish knowledge portal](.github/workflows/pages.yml) | master push or explicit dispatch after auto merge |
 
@@ -250,6 +257,7 @@ additional development phase is necessary solely to obtain more reviews.
 | Model choice | [Model selection policy and CLI](docs/MODEL_SELECTION.md), [selection registry](registry/model-selection.json), [selection Skill](skills/agent-compass-model-selection/SKILL.md) |
 | Distribution | [Portal](docs/PORTAL.md), [agent interface](docs/AGENT_INTERFACE.md), [APM](docs/APM.md) |
 | Repository operation | [Maintenance](docs/MAINTENANCE.md), [advisory](docs/ADVISORY.md), [manual adoption](docs/ADOPTION.md), [controlled adoption](docs/AUTO_ADOPTION.md) |
+| Pipeline cutover | [Knowledge pipeline operator guide](docs/KNOWLEDGE_PIPELINE.md); current control is stopped/manual and live acceptance is separate |
 | Durable state and evidence | [Issues](https://github.com/yohi/agent-compass/issues), [Actions](https://github.com/yohi/agent-compass/actions), [Changelog](CHANGELOG.md) |
 
 日本語: 公式資料の取得・候補生成・採択・公開・ローカル実測は異なる状態として扱う。

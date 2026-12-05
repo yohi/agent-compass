@@ -1,0 +1,810 @@
+import hashlib
+import base64
+import json
+import os
+from pathlib import Path
+import re
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import compass
+import knowledge_pipeline
+
+
+ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = "yohi/agent-compass"
+MASTER = "refs/heads/master"
+WRITER_GROUP = "agent-compass-knowledge-writer"
+
+
+def control(authority, mode, epoch=7):
+    return {
+        "schema_version": 1,
+        "epoch": epoch,
+        "writer_authority": authority,
+        "pipeline_mode": mode,
+    }
+
+
+def runtime(mode, *, legacy_enabled=True, owner=True, reviewed=True):
+    return {
+        "repository": REPOSITORY,
+        "ref": MASTER,
+        "master_sha": "a" * 40,
+        "event": "workflow_dispatch" if owner else "schedule",
+        "actor": "yohi" if owner else "github-actions[bot]",
+        "triggering_actor": "yohi" if owner else "yohi",
+        "legacy_enabled": legacy_enabled,
+        "evidence_reviewed": reviewed,
+        "mode": mode,
+        "pipeline_mode": mode,
+    }
+
+
+class ControlEndpoint:
+    def __init__(self, value):
+        self.value = value
+        self.commit_sha = "a" * 40
+        self.read_count = 0
+
+    def read_master_control(self):
+        self.read_count += 1
+        body = (json.dumps(value := self.value, sort_keys=True, separators=(",", ":"))
+                + "\n").encode("utf-8")
+        blob_header = f"blob {len(body)}\0".encode("ascii")
+        return {
+            "ref": MASTER,
+            "commit_sha": self.commit_sha,
+            "path": "registry/knowledge-control.json",
+            "blob_sha": hashlib.sha1(blob_header + body).hexdigest(),
+            "content": body,
+        }
+
+
+class KnowledgeCutoverTests(unittest.TestCase):
+    def test_control_matrix_all_6_states_7_operations(self):
+        cases = (
+            ("legacy", control("legacy", "manual"), "legacy",
+             (True, True, True, True, False, True, True)),
+            ("offline", control("legacy", "manual"), "offline",
+             (True, True, True, True, True, True, True)),
+            ("assisted", control("pipeline", "assisted"), "assisted",
+             (False, False, False, False, True, True, True)),
+            ("autonomous", control("pipeline", "autonomous"), "autonomous",
+             (False, False, False, False, True, True, True)),
+            ("stopped", control("stopped", "manual"), "manual",
+             (False, False, False, False, False, True, True)),
+            ("rollback", control("stopped", "manual"), "rollback",
+             (False, False, False, False, False, True, True)),
+        )
+        operations = (
+            "legacy_maintenance",
+            "legacy_advisory",
+            "legacy_auto_adoption",
+            "legacy_registration_adoption",
+            "pipeline",
+            "monitor",
+            "pages_publish",
+        )
+
+        for name, current, mode, expected in cases:
+            with self.subTest(state=name):
+                permissions = tuple(
+                    knowledge_pipeline.authorize_mutation(
+                        current, current["epoch"], operation, runtime(mode),
+                    )
+                    for operation in operations
+                )
+                self.assertEqual(permissions, expected)
+
+    def test_invalid_or_missing_control_denies_mutation(self):
+        valid = control("pipeline", "assisted")
+        valid_body = (json.dumps(valid, sort_keys=True, separators=(",", ":"))
+                      + "\n").encode("utf-8")
+        valid_blob = hashlib.sha1(
+            f"blob {len(valid_body)}\0".encode("ascii") + valid_body,
+        ).hexdigest()
+        snapshots = (
+            None,
+            {},
+            {
+                "ref": "refs/heads/feature",
+                "commit_sha": "a" * 40,
+                "path": "registry/knowledge-control.json",
+                "blob_sha": valid_blob,
+                "content": valid_body,
+            },
+            {
+                "ref": MASTER,
+                "commit_sha": "a" * 40,
+                "path": "registry/knowledge-control.json",
+                "blob_sha": "0" * 40,
+                "content": valid_body,
+            },
+        )
+        for snapshot in snapshots:
+            with self.subTest(snapshot=snapshot):
+                class Endpoint:
+                    def read_master_control(self):
+                        return snapshot
+
+                with self.assertRaises(ValueError):
+                    knowledge_pipeline.load_live_control(Endpoint())
+
+        malformed = [
+            {"schema_version": 1, "epoch": True,
+             "writer_authority": "pipeline", "pipeline_mode": "assisted"},
+            {"schema_version": 1, "epoch": 7,
+             "writer_authority": "legacy", "pipeline_mode": "autonomous"},
+            {"schema_version": 1, "epoch": 7, "writer_authority": "pipeline",
+             "pipeline_mode": "assisted", "unexpected": "field"},
+        ]
+        for document in malformed:
+            with self.subTest(document=document):
+                with self.assertRaises(ValueError):
+                    knowledge_pipeline.validate_control(document)
+
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            malformed[0], 7, "pipeline", runtime("assisted"),
+        ))
+
+    def test_fenced_effect_denies_malformed_runtime_without_running_effect(self):
+        endpoint = ControlEndpoint(control("pipeline", "assisted"))
+        actions = []
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="state_write",
+            runtime=None,
+            effect=lambda: actions.append("write"),
+        )
+
+        self.assertEqual(result["status"], "DENIED")
+        self.assertEqual(actions, [])
+
+    def test_manual_does_not_enable_legacy(self):
+        current = control("legacy", "manual")
+        disabled_runtime = runtime("legacy", legacy_enabled=False)
+        for operation in (
+            "legacy_maintenance", "legacy_advisory", "legacy_auto_adoption",
+            "legacy_registration_adoption",
+        ):
+            with self.subTest(operation=operation):
+                self.assertFalse(knowledge_pipeline.authorize_mutation(
+                    current, current["epoch"], operation, disabled_runtime,
+                ))
+
+        stopped = control("stopped", "manual")
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "legacy_maintenance",
+            runtime("legacy", legacy_enabled=True),
+        ))
+
+    def test_workflow_run_auto_adoption_requires_verified_upstream_attempt(self):
+        current = control("legacy", "manual")
+        upstream = runtime("legacy", owner=False)
+        upstream.update({
+            "event": "workflow_run",
+            "upstream_workflow": "Independent adoption advisory",
+            "upstream_conclusion": "success",
+            "upstream_head_branch": "master",
+            "upstream_repository": REPOSITORY,
+        })
+
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+        verified = dict(upstream, upstream_verified=True)
+        self.assertTrue(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", verified,
+        ))
+
+    def test_epoch_changed_before_reserve_inference_write_or_merge_denies_effect(self):
+        current = control("pipeline", "assisted")
+        endpoint = ControlEndpoint(current)
+        actions = []
+        for operation in (
+            "reservation", "inference", "state_write", "receipt_write", "merge",
+        ):
+            with self.subTest(operation=operation):
+                endpoint.value = control("pipeline", "assisted", epoch=8)
+                result = knowledge_pipeline.execute_fenced_effect(
+                    endpoint,
+                    expected_epoch=7,
+                    operation=operation,
+                    runtime=runtime("assisted"),
+                    effect=lambda op=operation: actions.append(op),
+                )
+                self.assertEqual(result["status"], "DENIED")
+                self.assertEqual(actions, [])
+
+    def test_master_advance_before_effect_denies_stale_pipeline_context(self):
+        endpoint = ControlEndpoint(control("pipeline", "autonomous"))
+        stale_runtime = runtime("autonomous")
+        stale_runtime["master_sha"] = "b" * 40
+        actions = []
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="state_write",
+            runtime=stale_runtime,
+            effect=lambda: actions.append("write"),
+        )
+
+        self.assertEqual(result["status"], "DENIED")
+        self.assertEqual(actions, [])
+
+    def test_epoch_changed_after_effect_reconciles_once_without_repeating(self):
+        class MovingEndpoint(ControlEndpoint):
+            def __init__(self):
+                super().__init__(control("pipeline", "autonomous"))
+                self.reconciled = []
+
+            def reconcile_effect(self, operation):
+                self.reconciled.append(operation)
+                return {"status": "RECONCILED"}
+
+        endpoint = MovingEndpoint()
+        actions = []
+
+        def effect():
+            actions.append("merge")
+            endpoint.value = control("stopped", "manual", epoch=8)
+            return "merged"
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="merge",
+            runtime=runtime("autonomous"),
+            effect=effect,
+        )
+
+        self.assertEqual(result["status"], "RECONCILED")
+        self.assertEqual(result["value"], "merged")
+        self.assertEqual(actions, ["merge"])
+        self.assertEqual(endpoint.reconciled, ["merge"])
+
+    def test_master_advance_after_fenced_effect_requires_reconciliation(self):
+        endpoint = ControlEndpoint(control("pipeline", "autonomous"))
+        actions = []
+
+        def effect():
+            actions.append("write")
+            endpoint.commit_sha = "b" * 40
+            return "written"
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="state_write",
+            runtime=runtime("autonomous"),
+            effect=effect,
+        )
+
+        self.assertEqual(result["status"], "RECONCILE_REQUIRED")
+        self.assertEqual(actions, ["write"])
+
+    def test_legacy_effect_requires_live_legacy_control_before_and_after(self):
+        endpoint = ControlEndpoint(control("legacy", "manual"))
+        actions = []
+        guard = getattr(knowledge_pipeline, "guard_legacy_effect", None)
+        self.assertTrue(callable(guard), "legacy write guard is not implemented")
+        with patch.dict(
+            os.environ,
+            {
+                "KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance",
+                "KNOWLEDGE_CONTROL_ENABLED": "true",
+            },
+            clear=False,
+        ), patch.object(
+            knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+        ):
+            result = guard(
+                "legacy_maintenance",
+                lambda: actions.append("write") or "ok",
+                endpoint=endpoint,
+                runtime=runtime("legacy"),
+            )
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(actions, ["write"])
+        self.assertGreaterEqual(endpoint.read_count, 3)
+
+    def test_legacy_effect_is_denied_when_control_is_stopped(self):
+        endpoint = ControlEndpoint(control("stopped", "manual"))
+        actions = []
+        guard = getattr(knowledge_pipeline, "guard_legacy_effect", None)
+        self.assertTrue(callable(guard), "legacy write guard is not implemented")
+        with patch.dict(
+            os.environ,
+            {
+                "KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance",
+                "KNOWLEDGE_CONTROL_ENABLED": "true",
+            },
+            clear=False,
+        ), patch.object(
+            knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+                guard(
+                    "legacy_maintenance",
+                    lambda: actions.append("write"),
+                    endpoint=endpoint,
+                    runtime=runtime("legacy"),
+                )
+
+        self.assertEqual(actions, [])
+
+    def test_legacy_effect_stops_if_control_epoch_changes_during_write(self):
+        endpoint = ControlEndpoint(control("legacy", "manual"))
+        actions = []
+        guard = getattr(knowledge_pipeline, "guard_legacy_effect", None)
+        self.assertTrue(callable(guard), "legacy write guard is not implemented")
+
+        def effect():
+            actions.append("write")
+            endpoint.value = control("stopped", "manual", epoch=8)
+            return "written"
+
+        with patch.dict(
+            os.environ,
+            {
+                "KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance",
+                "KNOWLEDGE_CONTROL_ENABLED": "true",
+            },
+            clear=False,
+        ), patch.object(
+            knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "legacy_control_reconcile_required"):
+                guard(
+                    "legacy_maintenance", effect, endpoint=endpoint,
+                    runtime=runtime("legacy"),
+                )
+
+        self.assertEqual(actions, ["write"])
+
+    def test_legacy_effect_is_denied_if_master_advances_before_effect(self):
+        class AdvancingEndpoint(ControlEndpoint):
+            def read_master_control(self):
+                self.read_count += 1
+                self.commit_sha = "a" * 40 if self.read_count == 1 else "b" * 40
+                body = (json.dumps(
+                    self.value, sort_keys=True, separators=(",", ":"),
+                ) + "\n").encode("utf-8")
+                return {
+                    "ref": MASTER,
+                    "commit_sha": self.commit_sha,
+                    "path": "registry/knowledge-control.json",
+                    "blob_sha": hashlib.sha1(
+                        f"blob {len(body)}\0".encode("ascii") + body,
+                    ).hexdigest(),
+                    "content": body,
+                }
+
+        endpoint = AdvancingEndpoint(control("legacy", "manual"))
+        actions = []
+        with patch.dict(
+            os.environ,
+            {
+                "KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance",
+                "KNOWLEDGE_CONTROL_ENABLED": "true",
+            },
+            clear=False,
+        ), patch.object(
+            knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+        ):
+            with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+                knowledge_pipeline.guard_legacy_effect(
+                    "legacy_maintenance",
+                    lambda: actions.append("write"),
+                    endpoint=endpoint,
+                    runtime=runtime("legacy"),
+                )
+
+        self.assertEqual(actions, [])
+
+    def test_live_github_control_endpoint_pins_contents_to_master_commit(self):
+        body = (json.dumps(control("stopped", "manual"), sort_keys=True,
+                           separators=(",", ":")) + "\n").encode("utf-8")
+        calls = []
+        responses = [
+            {"ref": "refs/heads/master", "object": {
+                "type": "commit", "sha": "c" * 40,
+            }},
+            {
+                "type": "file",
+                "path": "registry/knowledge-control.json",
+                "sha": hashlib.sha1(
+                    f"blob {len(body)}\0".encode("ascii") + body,
+                ).hexdigest(),
+                "encoding": "base64",
+                "content": base64.b64encode(body).decode("ascii"),
+            },
+        ]
+
+        def gh(*args):
+            calls.append(args)
+            return responses.pop(0)
+
+        endpoint_type = getattr(knowledge_pipeline, "GitHubControlEndpoint", None)
+        self.assertIsNotNone(endpoint_type, "live GitHub control reader is not implemented")
+        endpoint = endpoint_type(gh=gh)
+        snapshot = endpoint.read_master_control()
+
+        self.assertEqual(snapshot["ref"], MASTER)
+        self.assertEqual(snapshot["commit_sha"], "c" * 40)
+        self.assertEqual(snapshot["path"], "registry/knowledge-control.json")
+        self.assertEqual(snapshot["content"], body)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("git/ref/heads/master", calls[0][0])
+        self.assertIn("ref=" + "c" * 40, calls[1][0])
+
+    def test_legacy_auto_adoption_accepts_only_trusted_advisory_completion(self):
+        upstream = runtime("legacy", owner=False)
+        upstream.update({
+            "event": "workflow_run",
+            "upstream_workflow": "Independent adoption advisory",
+            "upstream_conclusion": "success",
+            "upstream_head_branch": "master",
+            "upstream_repository": REPOSITORY,
+        })
+        current = control("legacy", "manual")
+
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+        upstream["upstream_verified"] = True
+        self.assertTrue(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+        upstream["upstream_conclusion"] = "failure"
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", upstream,
+        ))
+
+    def test_compass_github_writes_use_live_guard_but_reads_do_not(self):
+        guarded = []
+
+        def run_guard(operation, effect, **_):
+            guarded.append(operation)
+            return effect()
+
+        with patch.dict(
+            os.environ,
+            {"KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance"},
+            clear=False,
+        ), patch(
+            "knowledge_pipeline.guard_legacy_effect", side_effect=run_guard,
+            create=True,
+        ), patch(
+            "compass.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"ok": true}'),
+        ) as run:
+            compass.gh("repos/yohi/agent-compass/issues")
+            self.assertEqual(guarded, [])
+            compass.gh(
+                "--method", "POST", "repos/yohi/agent-compass/issues",
+                payload={"title": "synthetic"},
+            )
+
+        self.assertEqual(guarded, ["legacy_maintenance"])
+        self.assertEqual(run.call_count, 2)
+
+    def test_compass_github_write_is_denied_when_operation_is_unset(self):
+        with patch.dict(os.environ, {}, clear=True), patch(
+            "compass.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"ok": true}'),
+        ) as run:
+            with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+                compass.gh(
+                    "--method", "POST", "repos/yohi/agent-compass/issues",
+                    payload={"title": "synthetic"},
+                )
+
+        run.assert_not_called()
+
+    def test_compass_monitor_issue_write_uses_monitor_guard(self):
+        guarded = []
+
+        def run_guard(effect, **_):
+            guarded.append("monitor")
+            return effect()
+
+        with patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "monitor"}, clear=False,
+        ), patch(
+            "knowledge_pipeline.guard_monitor_effect",
+            side_effect=run_guard,
+            create=True,
+        ), patch(
+            "compass.subprocess.run",
+            return_value=SimpleNamespace(stdout='{"ok": true}'),
+        ) as run:
+            compass.gh(
+                "--method", "POST", "repos/yohi/agent-compass/issues",
+                payload={"title": "Agent Compass — source monitor state", "body": "synthetic"},
+            )
+
+        self.assertEqual(guarded, ["monitor"])
+        run.assert_called_once()
+
+    def test_monitor_effect_remains_available_when_writers_are_stopped(self):
+        endpoint = ControlEndpoint(control("stopped", "manual"))
+        effects = []
+        with patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "monitor"}, clear=False,
+        ):
+            result = knowledge_pipeline.guard_monitor_effect(
+                lambda: effects.append("issue_metadata") or "ok",
+                endpoint=endpoint,
+                runtime=runtime("manual"),
+            )
+
+        self.assertEqual(result, "ok")
+        self.assertEqual(effects, ["issue_metadata"])
+        self.assertGreaterEqual(endpoint.read_count, 3)
+
+    def test_monitor_operation_cannot_write_registry_api_paths(self):
+        with patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "monitor"}, clear=False,
+        ), patch("compass.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "monitor_write_scope"):
+                compass.gh(
+                    "--method", "PATCH",
+                    "repos/yohi/agent-compass/contents/registry/practices.json",
+                    payload={"message": "synthetic"},
+                )
+
+        run.assert_not_called()
+
+    def test_active_and_queued_runs_are_drained_before_rollback(self):
+        class Runs:
+            def __init__(self):
+                self.rows = [
+                    {"id": 11, "status": "in_progress"},
+                    {"id": 12, "status": "queued"},
+                    {"id": 13, "status": "completed"},
+                ]
+                self.cancelled = []
+                self.reconciled = []
+
+            def list_writer_runs(self, group):
+                self.assert_group = group
+                return list(self.rows)
+
+            def cancel_run(self, run_id):
+                self.cancelled.append(run_id)
+                for row in self.rows:
+                    if row["id"] == run_id:
+                        row["status"] = "completed"
+                        row["conclusion"] = "cancelled"
+
+            def reconcile_run_effects(self, run_id):
+                self.reconciled.append(run_id)
+                return {"status": "RECONCILED", "run_id": run_id}
+
+        endpoint = Runs()
+        result = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+        )
+        self.assertEqual(endpoint.assert_group, WRITER_GROUP)
+        self.assertEqual(endpoint.cancelled, [11, 12])
+        self.assertEqual(endpoint.reconciled, [11, 12])
+        self.assertEqual(result["status"], "DRAINED")
+        self.assertEqual(result["runs"], [11, 12])
+
+    def test_drain_reconciles_runs_from_legacy_and_shared_writer_groups(self):
+        legacy_groups = {
+            "agent-compass-knowledge-maintenance": [
+                {"id": 21, "status": "queued"},
+            ],
+            "agent-compass-advisory": [
+                {"id": 22, "status": "in_progress"},
+            ],
+            "agent-compass-adoption": [
+                {"id": 23, "status": "waiting"},
+            ],
+            WRITER_GROUP: [
+                {"id": 24, "status": "pending"},
+            ],
+        }
+
+        class Runs:
+            def __init__(self):
+                self.groups = []
+                self.cancelled = []
+                self.reconciled = []
+
+            def list_writer_runs(self, group):
+                self.groups.append(group)
+                return legacy_groups[group]
+
+            def cancel_run(self, run_id):
+                self.cancelled.append(run_id)
+                for rows in legacy_groups.values():
+                    for row in rows:
+                        if row["id"] == run_id:
+                            row["status"] = "completed"
+                            row["conclusion"] = "cancelled"
+
+            def reconcile_run_effects(self, run_id):
+                self.reconciled.append(run_id)
+                return {"status": "RECONCILED", "run_id": run_id}
+
+        endpoint = Runs()
+        result = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+        )
+
+        expected_groups = {
+            "agent-compass-knowledge-maintenance",
+            "agent-compass-advisory",
+            "agent-compass-adoption",
+            WRITER_GROUP,
+        }
+        self.assertEqual(set(endpoint.groups), expected_groups)
+        self.assertEqual(endpoint.cancelled, [21, 22, 23, 24])
+        self.assertEqual(endpoint.reconciled, [21, 22, 23, 24])
+        self.assertEqual(result["status"], "DRAINED")
+        self.assertEqual(result["runs"], [21, 22, 23, 24])
+
+    def test_rollback_requires_owner_and_reconciled_reservations(self):
+        stopped = control("stopped", "manual")
+        rollback = runtime("rollback")
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "rollback", rollback,
+        ))
+        authorized = dict(rollback, rollback_owner_approved=True,
+                          reservations_reconciled=True,
+                          writer_runs_drained=True)
+        self.assertTrue(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "rollback", authorized,
+        ))
+        unauthorized = dict(authorized, actor="automation",
+                            triggering_actor="automation")
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "rollback", unauthorized,
+        ))
+
+    def test_writer_groups_shared_but_validator_monitor_and_pages_are_independent(self):
+        writers = (
+            "maintenance.yml", "advisory.yml", "auto-adopt.yml",
+            "register.yml", "adopt.yml", "knowledge-pipeline.yml",
+        )
+        for filename in writers:
+            with self.subTest(workflow=filename):
+                text = (ROOT / ".github/workflows" / filename).read_text(
+                    encoding="utf-8",
+                )
+                if filename == "knowledge-pipeline.yml":
+                    match = re.search(
+                        r"(?m)^    concurrency:\n      group: ([^\n]+)\n"
+                        r"      cancel-in-progress: false$",
+                        text,
+                    )
+                else:
+                    match = re.search(
+                        r"(?m)^concurrency:\n  group: ([^\n]+)\n"
+                        r"  cancel-in-progress: false$",
+                        text,
+                    )
+                self.assertIsNotNone(match, filename)
+                self.assertEqual(match.group(1), WRITER_GROUP)
+
+        independent = (
+            "validate.yml", "validate-knowledge-batch.yml",
+            "validate-adoption.yml", "monitor.yml", "pages.yml",
+            "portal-health.yml",
+        )
+        for filename in independent:
+            with self.subTest(workflow=filename):
+                text = (ROOT / ".github/workflows" / filename).read_text(
+                    encoding="utf-8",
+                )
+                self.assertNotIn(WRITER_GROUP, text)
+
+    def test_legacy_writer_effects_are_bound_to_live_control_operations(self):
+        operations = {
+            "maintenance.yml": "legacy_maintenance",
+            "advisory.yml": "legacy_advisory",
+            "auto-adopt.yml": "legacy_auto_adoption",
+            "register.yml": "legacy_registration_adoption",
+            "adopt.yml": "legacy_registration_adoption",
+        }
+        for filename, operation in operations.items():
+            with self.subTest(workflow=filename):
+                text = (ROOT / ".github/workflows" / filename).read_text(
+                    encoding="utf-8",
+                )
+                self.assertIn("KNOWLEDGE_CONTROL_OPERATION", text)
+                self.assertIn(operation, text)
+                self.assertIn("KNOWLEDGE_CONTROL_ENABLED", text)
+                self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+
+    def test_auto_adopt_workflow_passes_upstream_run_identity_for_api_verification(self):
+        text = (ROOT / ".github/workflows/auto-adopt.yml").read_text(
+            encoding="utf-8",
+        )
+        for field in (
+            "workflow_run.id",
+            "workflow_run.run_attempt",
+            "workflow_run.workflow_id",
+            "workflow_run.event",
+            "workflow_run.head_sha",
+            "workflow_run.repository.full_name",
+        ):
+            with self.subTest(field=field):
+                self.assertIn("${{ github.event." + field + " }}", text)
+
+    def test_monitor_and_committed_pages_continue_while_stopped(self):
+        stopped = control("stopped", "manual")
+        for operation in ("monitor", "pages_publish"):
+            with self.subTest(operation=operation):
+                self.assertTrue(knowledge_pipeline.authorize_mutation(
+                    stopped, stopped["epoch"], operation, runtime("manual"),
+                ))
+
+    def test_monitor_workflow_sets_independent_operation_context(self):
+        text = (ROOT / ".github/workflows/monitor.yml").read_text(encoding="utf-8")
+        self.assertIn("KNOWLEDGE_CONTROL_OPERATION: monitor", text)
+
+    def test_checked_in_control_defaults_to_stopped_manual(self):
+        document = json.loads(
+            (ROOT / "registry/knowledge-control.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            document,
+            {
+                "schema_version": 1,
+                "epoch": 1,
+                "writer_authority": "stopped",
+                "pipeline_mode": "manual",
+            },
+        )
+
+    def test_pipeline_workflow_is_owner_gated_and_has_the_shared_writer_lock(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn('cron: "47 3 * * *"', text)
+        self.assertIn("workflow_dispatch:", text)
+        self.assertIn(WRITER_GROUP, text)
+        self.assertIn("cancel-in-progress: false", text)
+        self.assertIn("vars.KNOWLEDGE_PIPELINE_MODE", text)
+        self.assertIn("github.repository_owner", text)
+        self.assertIn("github.triggering_actor", text)
+        self.assertIn("inputs.mode", text)
+        self.assertIn("name: Maintain and attest evidence", text)
+        self.assertIn("name: Curate and attest decision", text)
+        self.assertIn("actions: read", text)
+        self.assertIn("issues: write", text)
+
+    def test_owner_can_dispatch_offline_pipeline_tests_without_live_mode_opt_in(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn("  offline:", text)
+        self.assertIn("inputs.mode == 'offline'", text)
+        self.assertIn("name: Run offline pipeline tests", text)
+
+    def test_registry_ci_runs_pipeline_and_cutover_contract_suites(self):
+        text = (ROOT / ".github/workflows/validate.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "python -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v",
+            text,
+        )
+        self.assertIn(
+            "python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v",
+            text,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

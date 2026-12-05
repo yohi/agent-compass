@@ -6,11 +6,13 @@ import json
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
 import agent_exports
 import auditor
 import compass
 import generator
+import knowledge_changelog
 import model_selection
 
 ROOT = Path(__file__).resolve().parent
@@ -30,11 +32,20 @@ def bundle_name(harness, model, framework, language):
     return "__".join(parts) + ".json"
 
 
-def build(output):
+def build(output, *, today_utc=None, strict_history=True):
     sources, targets, practices = compass.load_registry()
     data = generator.load_generation(targets, practices)
     rules = auditor.load_rules(practices)
-    selection = model_selection.snapshot(model_selection.load())
+    selection = model_selection.snapshot(model_selection.load(), today_utc)
+    source_commit = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    changelog = knowledge_changelog.history(
+        ROOT, source_commit, strict=strict_history,
+    )
     output = Path(output)
     # Exclusive directory creation. No cleanup or overwrite of arbitrary paths.
     output.mkdir(exist_ok=False)
@@ -52,18 +63,35 @@ def build(output):
         write_json(path, docs)
         profiles["|".join((h, m or "", f or "", lang))] = {
             "path": "bundles/" + name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-    metadata = {"schema_version": 1,
-                "version": re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(),
-                                     re.M).group(1),
-                "registry_sha256": generator.registry_digest(sources, targets, practices, data),
-                "sources": list(sources.values()), "targets": list(targets.values()),
-                "practices": list(practices.values()), "generation": data,
-                "audit": {"advisory_line_count": rules["advisory_line_count"],
-                          "rules": rules["rules"], "max_bytes": auditor.MAX_INPUT_BYTES,
-                          "max_findings": auditor.MAX_FINDINGS},
-                "profiles": profiles, "model_selection": selection}
+    metadata = {
+        "schema_version": 1,
+        "version": re.search(
+            r'^version = "([^"]+)"',
+            (ROOT / "pyproject.toml").read_text(),
+            re.M,
+        ).group(1),
+        "registry_sha256": generator.registry_digest(sources, targets, practices, data),
+        "sources": list(sources.values()),
+        "targets": list(targets.values()),
+        "practices": list(practices.values()),
+        "generation": data,
+        "audit": {
+            "advisory_line_count": rules["advisory_line_count"],
+            "rules": rules["rules"],
+            "max_bytes": auditor.MAX_INPUT_BYTES,
+            "max_findings": auditor.MAX_FINDINGS,
+        },
+        "profiles": profiles,
+        "model_selection": selection,
+    }
+    metadata.update(knowledge_changelog.snapshot_metadata(
+        changelog,
+        metadata["registry_sha256"],
+        selection["selection_sha256"],
+        source_commit,
+    ))
     write_json(output / "data.json", metadata)
-    agent_exports.export(output, metadata)
+    agent_exports.export(output, metadata, changelog=changelog)
     (output / ".nojekyll").touch()
     print(f"Built {len(practices)} practices, {len(sources)} sources, "
           f"{len(targets)} targets and {len(profiles)} generator bundles")
@@ -73,4 +101,10 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("_site"))
-    build(parser.parse_args().output)
+    parser.add_argument(
+        "--allow-incomplete-history",
+        action="store_true",
+        help="allow a bounded preview when local Git ancestry is shallow or incomplete",
+    )
+    args = parser.parse_args()
+    build(args.output, strict_history=not args.allow_incomplete_history)

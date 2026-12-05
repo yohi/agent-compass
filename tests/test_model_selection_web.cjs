@@ -6,20 +6,24 @@ const {webcrypto, createHash} = require("node:crypto");
 // harness. Tests are sequential; restore all globals and module cache after
 // each scenario. No dynamic code evaluation, network or browser dependency.
 const task = "implementation", model = "gpt-6.2-sol";
-const evidence = {id:"MS-003", ja:"候補", en:"Candidate", inspected:"2026-11-29",
-  expires:"2027-02-27", effort:"medium", locator:"section", publisher:"OpenAI",
+const asOf = "2026-12-04";
+const evidence = {id:"MS-003", ja:"候補", en:"Candidate", inspected:asOf,
+  expires:"2027-03-04", effort:"medium", locator:"section", publisher:"OpenAI",
   url:"https://developers.openai.com/api/docs/guides/model-selection"};
 const selection = {schema_version:1, policy:{ranking:"disabled"}, evaluations:[],
   tasks:[{id:task, ja:"実装", en:"Implementation"}],
   models:[{id:model, family:"OpenAI GPT", name:"GPT-6.2 Sol"},
     {id:"gpt-6.2-astra", family:"OpenAI GPT", name:"GPT-6.2 Astra"}],
   matrix:{[task]:[{model:{id:model}, evidence:[evidence]}]}};
-const bytes = Buffer.from(JSON.stringify(selection));
 const path = "api/v1/model-selection.json";
-const manifest = {schema_version:1, base_url:"https://yohi.github.io/agent-compass/",
-  files:{[path]:{bytes:bytes.length, sha256:createHash("sha256").update(bytes).digest("hex")}}};
 const normal = {schema_version:1, version:"test", registry_sha256:"a".repeat(64),
   practices:[], sources:[], targets:[], generation:{harnesses:{}, frameworks:[]}};
+function fixtureFor(value){
+  const bytes=Buffer.from(JSON.stringify(value));
+  const manifest={schema_version:1, base_url:"https://yohi.github.io/agent-compass/",
+    files:{[path]:{bytes:bytes.length, sha256:createHash("sha256").update(bytes).digest("hex")}}};
+  return {bytes,manifest};
+}
 function deferred(){
   let resolve, reject;
   const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
@@ -45,7 +49,8 @@ async function until(predicate){
   }
   assert.fail("expected asynchronous state not reached");
 }
-function harness(){
+function harness(selectionPayload=selection){
+  const fixture=fixtureFor(selectionPayload);
   const pending = Object.fromEntries(["./data.json","./api/v1/manifest.json","./"+path]
     .map(p=>[p,deferred()]));
   const nodes=new Map();
@@ -56,7 +61,7 @@ function harness(){
     return nodes.get(id);
   };
   class FixedDate extends Date {
-    constructor(...args){super(...(args.length?args:["2026-11-29T12:00:00Z"]));}
+    constructor(...args){super(...(args.length?args:[asOf+"T12:00:00Z"]));}
   }
   const globals={document:{getElementById:get,createElement:()=>new Element(),
     querySelectorAll:()=>[],documentElement:{}}, fetch:url=>pending[url].promise,
@@ -84,7 +89,7 @@ function harness(){
     }
     delete require.cache[appPath];
     require("../web/app.js");
-    return {get,pending,cleanup};
+    return {get,pending,cleanup,fixture};
   }catch(error){
     cleanup();
     throw error;
@@ -100,8 +105,8 @@ async function ordinaryReady(h){
   await until(()=>h.get("generate").disabled===false);
 }
 async function selectionReady(h){
-  h.pending["./api/v1/manifest.json"].resolve(response(manifest));
-  h.pending["./"+path].resolve(binary(bytes));
+  h.pending["./api/v1/manifest.json"].resolve(response(h.fixture.manifest));
+  h.pending["./"+path].resolve(binary(h.fixture.bytes));
   await until(()=>!h.get("ms-run").disabled);
 }
 test("successful selection in both registry completion orders, explicit attestation required",async()=>{
@@ -132,6 +137,23 @@ test("successful selection in both registry completion orders, explicit attestat
     }
   }
 });
+test("unknown evidence state never becomes a conditional recommendation",async()=>{
+  const unknown=JSON.parse(JSON.stringify(selection));
+  unknown.matrix[task][0].evidence[0].state="FUTURE_STATE";
+  const h=harness(unknown);
+  try{
+    await ordinaryReady(h);
+    await selectionReady(h);
+    h.get("ms-task").value=task;
+    h.get("ms-models").children[0].selected=true;
+    h.get("ms-confirm").checked=true;
+    h.get("ms-run").fire("click");
+    assert.match(h.get("ms-output").textContent,/INSUFFICIENT_EVIDENCE/);
+    assert.doesNotMatch(h.get("ms-output").textContent,/CONDITIONAL/);
+  }finally{
+    h.cleanup();
+  }
+});
 for(const mode of ["manifest-http","manifest-network","evidence-http","evidence-network","digest"]){
   test(mode+" remains fail-closed in both completion orders and languages",async()=>{
     for(const failureFirst of [true,false]){
@@ -141,14 +163,14 @@ for(const mode of ["manifest-http","manifest-network","evidence-http","evidence-
         if(mode==="manifest-http")h.pending["./api/v1/manifest.json"].resolve({ok:false});
         else if(mode==="manifest-network")h.pending["./api/v1/manifest.json"].reject(new Error("offline"));
         else{
-          h.pending["./api/v1/manifest.json"].resolve(response(manifest));
+          h.pending["./api/v1/manifest.json"].resolve(response(h.fixture.manifest));
           if(mode==="evidence-http")h.pending["./"+path].resolve({ok:false});
           else if(mode==="evidence-network"){
             // Let the application attach its rejection handler first.
             await new Promise(resolve=>setImmediate(resolve));
             h.pending["./"+path].reject(new Error("offline"));
           }else{
-            const corrupt=Buffer.from(bytes);corrupt[0]^=1;
+            const corrupt=Buffer.from(h.fixture.bytes);corrupt[0]^=1;
             h.pending["./"+path].resolve(binary(corrupt));
           }
         }

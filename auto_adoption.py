@@ -51,6 +51,103 @@ def mode_value(env):
     return mode
 
 
+def _upstream_number(env, name):
+    value = env.get(name)
+    require(
+        isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value),
+        "upstream_run_identity",
+    )
+    return int(value)
+
+
+def verify_upstream_advisory(endpoint, env):
+    """Verify the exact advisory workflow attempt and its successful evaluator job."""
+    run_id = _upstream_number(env, "UPSTREAM_RUN_ID")
+    attempt = _upstream_number(env, "UPSTREAM_RUN_ATTEMPT")
+    workflow_id = _upstream_number(env, "UPSTREAM_WORKFLOW_ID")
+    head_sha = env.get("UPSTREAM_HEAD_SHA")
+    require(isinstance(head_sha, str) and adoption.commit_sha(head_sha),
+            "upstream_run_identity")
+    try:
+        run = gh(f"{endpoint}/actions/runs/{run_id}")
+    except Exception:
+        raise ValueError("upstream_run_unavailable") from None
+    owner = REPO.split("/", 1)[0]
+    expected = {
+        "id": run_id,
+        "workflow_id": workflow_id,
+        "name": "Independent adoption advisory",
+        "path": ".github/workflows/advisory.yml",
+        "run_attempt": attempt,
+        "event": env.get("UPSTREAM_EVENT"),
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "master",
+        "head_sha": head_sha,
+    }
+    require(isinstance(run, dict)
+            and all(run.get(field) == value for field, value in expected.items())
+            and run.get("event") in {"schedule", "workflow_dispatch"}
+            and env.get("UPSTREAM_BRANCH") == "master"
+            and env.get("UPSTREAM_CONCLUSION") == "success"
+            and isinstance(run.get("repository"), dict)
+            and run["repository"].get("full_name") == env.get("UPSTREAM_REPOSITORY") == REPO
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == env.get("UPSTREAM_REPO") == REPO
+            and isinstance(run.get("actor"), dict)
+            and run["actor"].get("login") == owner
+            and isinstance(run.get("triggering_actor"), dict)
+            and run["triggering_actor"].get("login") == owner,
+            "upstream_run_identity")
+    try:
+        jobs_page = gh(
+            f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        )
+    except Exception:
+        raise ValueError("upstream_job_unavailable") from None
+    jobs = jobs_page.get("jobs") if isinstance(jobs_page, dict) else None
+    require(
+        isinstance(jobs_page, dict)
+        and type(jobs_page.get("total_count")) is int
+        and isinstance(jobs, list)
+        and jobs_page["total_count"] == len(jobs),
+        "upstream_jobs_shape",
+    )
+    evaluator_jobs = [
+        job for job in jobs
+        if isinstance(job, dict) and job.get("name") == "advisory"
+    ]
+    require(len(evaluator_jobs) == 1, "upstream_evaluator_job")
+    job = evaluator_jobs[0]
+    steps = job.get("steps")
+    require(
+        job.get("run_id") == run_id
+        and job.get("run_attempt") == attempt
+        and job.get("head_sha") == head_sha
+        and job.get("status") == "completed"
+        and job.get("conclusion") == "success"
+        and isinstance(steps, list),
+        "upstream_evaluator_job",
+    )
+    evaluator_steps = [
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("name") == "Evaluate public candidate PRs"
+    ]
+    require(
+        len(evaluator_steps) == 1
+        and evaluator_steps[0].get("status") == "completed"
+        and evaluator_steps[0].get("conclusion") == "success",
+        "upstream_evaluator_step",
+    )
+    return {
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "workflow_id": workflow_id,
+        "head_sha": head_sha,
+    }
+
+
 def policy():
     p = compass.read_json(ROOT / POLICY_PATH)
     # Registry policy can narrow defaults, not expand authority without code change.
@@ -592,6 +689,9 @@ def run(repo, master, env, event):
     if event == "workflow_run":
         require(env.get("UPSTREAM_BRANCH") == "master" and env.get("UPSTREAM_REPO") == REPO
                 and env.get("UPSTREAM_CONCLUSION") == "success", "upstream_scope")
+        env["KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED"] = "false"
+        verify_upstream_advisory(endpoint=f"repos/{repo}", env=env)
+        env["KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED"] = "true"
     p = policy()
     endpoint = f"repos/{repo}"
     require(adoption.current_ref(endpoint, "master") == master, "master_changed")

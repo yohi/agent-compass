@@ -24,7 +24,10 @@ python -m http.server 8000 --directory _site
 
 Open http://localhost:8000/. Build output directory must be new; choose a
 different directory or explicitly remove your old generated preview first.
-Use HTTPS or localhost for browser cryptographic digest verification.
+Use HTTPS or localhost for browser cryptographic digest verification. Portal
+builds require complete first-parent Git history; a shallow local checkout can
+be previewed explicitly with `python build_site.py --allow-incomplete-history --output _site`,
+which labels the bounded history incomplete.
 
 ## Agent-ready exports
 
@@ -55,6 +58,22 @@ three portable Agent Skills (general guidance, instruction-file specialization a
 - Source dates and local evaluation states are registry metadata, not live
   availability. Monitor/discovery issues, Actions and changelog are linked;
   the site does not embed live operational state or fetch it from GitHub.
+- The bilingual changelog keeps software releases from `CHANGELOG.md` separate
+  from typed knowledge changes derived from committed first-parent registry
+  diffs. Knowledge dates mean committed/reflected in Git, not portal publication;
+  `Unreleased` remains undated. Each knowledge event includes a full commit
+  identity and available verified merge/PR and source links. Prepared candidate
+  state is not part of the public history.
+- `data.json` carries the source commit, full registry and model-selection
+  digests, latest committed knowledge update and a history-completeness flag.
+  The JSON changelog and HTML page are included in the existing file-digest
+  manifest and portal health check. No deployment time is inferred from build
+  time, and an exact HTTP check remains separate from a successful build.
+- The knowledge-writer control governs inference and registry/PR writes; it
+  does not disable read-only monitoring, health checks, or publication of
+  already committed master content. The offline Task 9 pipeline does not
+  authorize a live merge or Pages dispatch. See
+  [the pipeline cutover runbook](KNOWLEDGE_PIPELINE.md).
 
 Only allowlisted web assets, validated registry data and generated public
 bundles are published. Deployment uses separate build and deploy jobs,
@@ -92,10 +111,11 @@ The first live controlled adoption dispatched [successful build/deploy
 for master fd9c0a4. An exact post-deployment HTTP check for that particular
 snapshot has not been established by the cited run evidence.
 
-v0.12.0 adds model-selection JSON and its standalone Skill to the existing
-manifest-based health checks (13 agent endpoints, plus the manifest and index).
-Feature CI success alone is not proof of master publication or browser behavior;
-use the exact-manifest verification above for the intended deployment.
+v0.12.0 adds model-selection JSON and its standalone Skill. The additive
+changelog adds two more checked endpoints (`changelog.html` and
+`api/v1/changelog.json`) to the existing manifest-based health checks. Feature
+CI success alone is not proof of master publication or browser behavior; use
+the exact-manifest verification above for the intended deployment.
 
 日本語: 初回のみSettings → PagesでGitHub Actionsを選択する必要がある。
 ブラウザ版Auditorは軽量版で、CLIと同等の検出範囲を保証しない。

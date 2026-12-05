@@ -24,6 +24,8 @@ class AgentExportsTests(unittest.TestCase):
 
     def test_manifest_and_file_identities(self):
         m = self.manifest
+        self.assertIn("api/v1/changelog.json", m["files"])
+        self.assertIn("changelog.html", m["files"])
         self.assertEqual(m["registry_sha256"], self.metadata["registry_sha256"])
         self.assertEqual(m["counts"]["targets"], len(self.metadata["targets"]))
         for path, record in m["files"].items():

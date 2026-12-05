@@ -146,7 +146,9 @@ function showSelection(){
   const rows=new Map((selectionData.matrix[task]||[]).map(x=>[x.model.id,x]));
   let candidates=0;
   for(const id of ids){
-    const row=rows.get(id),ev=(row?.evidence||[]).filter(e=>e.inspected<=today&&today<=e.expires);
+   const row=rows.get(id),ev=(row?.evidence||[]).filter(e=>
+     (!Object.prototype.hasOwnProperty.call(e,"state")||e.state==="ACTIVE")&&
+     e.inspected<=today&&today<=e.expires);
     const n=el("article",undefined,"practice");
     n.append(el("h3",id+" — "+(ev.length?"CONDITIONAL":"INSUFFICIENT_EVIDENCE")));
     if(ev.length){
@@ -177,6 +179,16 @@ function render(){
   if(!data)return;
   const stats=$("stats");stats.replaceChildren(...[[data.practices.length,tr("推奨事項","Practices")],[data.sources.length,tr("公式情報源","Sources")],[data.targets.length,tr("対象","Targets")]].map(([v,t])=>{const n=el("div",undefined,"stat");n.append(el("strong",String(v)),el("span",t));return n;}));
   $("version").textContent="v"+data.version+" · Registry "+data.registry_sha256.slice(0,12);
+  $("knowledge-updated").textContent=data.last_knowledge_update
+    ? data.last_knowledge_update.replace("T"," ").replace(/Z$/," UTC")
+    : tr("記録された更新なし","No committed knowledge update");
+  $("software-version").textContent="v"+data.version;
+  $("latest-change-summary").textContent=data.latest_change_summary?.[lang]
+    || data.latest_change_summary?.en
+    || tr("記録された変更なし","No committed knowledge change");
+  $("registry-digest").textContent=data.registry_sha256;
+  $("selection-digest").textContent=data.model_selection_sha256;
+  $("source-commit").textContent=data.source_commit;
   filters();list();
   const rows=data.targets.map(t=>[t.id,t.name]);options("compare-a",rows,"gpt-6.2-astra");options("compare-b",rows,"claude-sonnet-5.5");comparison();
   profileOptions("gen");profileOptions("audit");

@@ -1,5 +1,15 @@
 # Independent adoption advisory / 独立採択判断
 
+## Knowledge writer control
+
+Advisory comments and model calls are legacy writer effects. They require both
+the existing advisory/free-tier gates and `legacy/manual` in the exact live
+master control. The checked-in control is `stopped/manual` (epoch 1), so a
+variable change alone cannot enable this workflow. Each GitHub write and
+inference is rechecked against live control before and after the effect. Do not
+change repository Variables or activate live operations under the offline
+Task 9 scope; see [the cutover runbook](KNOWLEDGE_PIPELINE.md).
+
 Optional independent advisory introduced in v0.9.0. Public candidate-only PRs produced by Gemini maintenance
 are checked against the current official source and canonical registry,
 then evaluated by one non-Gemini model. Advice is a PR comment, not

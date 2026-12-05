@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -22,8 +23,9 @@ class SiteTests(unittest.TestCase):
             self.assertEqual(len(metadata["profiles"]), count)
             self.assertEqual(set(x.name for x in dest.iterdir()),
                              {"index.html", "style.css", "app.js", "audit.js",
-                              "bundles", "data.json", ".nojekyll", "knowledge", "api", "skills",
-                              "llms.txt", "llms.ja.txt", "llms-full.txt", "llms-full.ja.txt"})
+                               "bundles", "data.json", ".nojekyll", "knowledge", "api", "skills",
+                               "llms.txt", "llms.ja.txt", "llms-full.txt", "llms-full.ja.txt",
+                               "changelog.html", "changelog.js"})
             for item in metadata["profiles"].values():
                 raw = (dest / item["path"]).read_bytes()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), item["sha256"])
@@ -36,6 +38,48 @@ class SiteTests(unittest.TestCase):
                                                             "kimi-k3", "superpowers", lang))
             with self.assertRaises(FileExistsError):
                 build_site.build(dest)
+
+    def test_changelog_metadata_manifest_and_full_pages_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "site"
+            metadata = build_site.build(dest)
+            manifest = json.loads((dest / "api/v1/manifest.json").read_text())
+            self.assertTrue((dest / "api/v1/changelog.json").is_file())
+            changelog = json.loads((dest / "api/v1/changelog.json").read_text())
+            changelog_html = (dest / "changelog.html").read_text()
+            index = (dest / "index.html").read_text()
+            expected_head = subprocess.run(
+                ["git", "-C", str(build_site.ROOT), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        self.assertEqual(metadata["source_commit"], expected_head)
+        self.assertEqual(metadata["model_selection_sha256"],
+                         metadata["model_selection"]["selection_sha256"])
+        self.assertIn("last_knowledge_update", metadata)
+        self.assertIn("latest_change_summary", metadata)
+        self.assertNotIn("portal_published_at", metadata)
+        self.assertEqual(changelog["schema_version"], 1)
+        self.assertIn("history_complete", changelog)
+        self.assertIn("latest_knowledge_update", changelog)
+        self.assertIn("api/v1/changelog.json", manifest["files"])
+        self.assertIn("changelog.html", manifest["files"])
+        self.assertIn('id="changelog-list"', changelog_html)
+        for element_id in (
+            "knowledge-updated", "latest-change-summary", "software-version",
+            "registry-digest", "selection-digest", "source-commit",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertTrue(any(
+            entry.get("timeline") == "software"
+            and entry.get("release_label") == "Unreleased"
+            for entry in changelog["entries"]
+        ))
+        workflow = (build_site.ROOT / ".github/workflows/pages.yml").read_text()
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("ref: ${{ github.sha }}", workflow)
 
     def test_invalid_profile_path(self):
         with self.assertRaises(ValueError):

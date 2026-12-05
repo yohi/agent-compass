@@ -1,0 +1,1465 @@
+"""Fenced orchestration for offline, assisted, and autonomous knowledge work.
+
+Network clients and provider implementations are injected. The command-line
+entrypoint is intentionally offline-only; enabling a live adapter is a separate
+Owner-authorized operation.
+"""
+import base64
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+
+import knowledge_batch
+import knowledge_domains
+import knowledge_state
+from knowledge_types import canonical, revision_digest, validate_candidate
+
+
+REPOSITORY = "yohi/agent-compass"
+MASTER_REF = "refs/heads/master"
+CONTROL_PATH = "registry/knowledge-control.json"
+WRITER_GROUP = "agent-compass-knowledge-writer"
+WRITER_GROUPS = (
+    "agent-compass-knowledge-maintenance",
+    "agent-compass-advisory",
+    "agent-compass-adoption",
+    WRITER_GROUP,
+)
+MAX_CONTROL_BYTES = 4096
+GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
+SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+CONTROL_FIELDS = {
+    "schema_version", "epoch", "writer_authority", "pipeline_mode",
+}
+CONTROL_PAIRS = {
+    ("legacy", "manual"),
+    ("pipeline", "assisted"),
+    ("pipeline", "autonomous"),
+    ("stopped", "manual"),
+}
+WRITER_OPERATIONS = {
+    "legacy_maintenance",
+    "legacy_advisory",
+    "legacy_auto_adoption",
+    "legacy_registration_adoption",
+    "pipeline",
+    "reservation",
+    "inference",
+    "state_write",
+    "receipt_write",
+    "comment_write",
+    "batch_prepare",
+    "merge",
+    "pages_dispatch",
+    "rollback",
+}
+LEGACY_OPERATIONS = {
+    "legacy_maintenance",
+    "legacy_advisory",
+    "legacy_auto_adoption",
+    "legacy_registration_adoption",
+}
+_LEGACY_CONTROL_EPOCHS = {}
+ENDPOINT_WRITE_OPERATIONS = {
+    "create_comment": "receipt_write",
+    "create_batch": "batch_prepare",
+    "merge_batch": "merge",
+    "dispatch_pages": "pages_dispatch",
+    "create_commit": "state_write",
+    "update_ref": "state_write",
+    "create_pull_request": "batch_prepare",
+    "update_pull_request": "batch_prepare",
+    "dispatch_validation": "batch_prepare",
+}
+
+
+def _strict_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("control_duplicate_key")
+        result[key] = value
+    return result
+
+
+def validate_control(value):
+    """Validate the exact live control schema and its permitted mode pairs."""
+    if not isinstance(value, dict) or set(value) != CONTROL_FIELDS:
+        raise ValueError("control_shape")
+    if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+        raise ValueError("control_schema")
+    if type(value["epoch"]) is not int or value["epoch"] < 1:
+        raise ValueError("control_epoch")
+    if (value["writer_authority"], value["pipeline_mode"]) not in CONTROL_PAIRS:
+        raise ValueError("control_mode")
+    return deepcopy(value)
+
+
+def _control_values(value):
+    if not isinstance(value, dict):
+        raise ValueError("control_shape")
+    return validate_control({
+        key: value[key] for key in CONTROL_FIELDS if key in value
+    })
+
+
+def load_live_control(endpoint):
+    """Read and authenticate the exact control blob from the live master ref.
+
+    The injected API adapter returns the ref, commit SHA, path, blob SHA, and
+    raw blob bytes. The function never falls back to the local checkout.
+    """
+    reader = getattr(endpoint, "read_master_control", None)
+    if not callable(reader):
+        raise ValueError("control_endpoint")
+    try:
+        snapshot = reader()
+    except Exception:
+        raise ValueError("control_unavailable") from None
+    required = {"ref", "commit_sha", "path", "blob_sha", "content"}
+    if not isinstance(snapshot, dict) or set(snapshot) != required:
+        raise ValueError("control_snapshot_shape")
+    if snapshot["ref"] != MASTER_REF or snapshot["path"] != CONTROL_PATH:
+        raise ValueError("control_not_from_master")
+    if not isinstance(snapshot["commit_sha"], str) \
+            or not GIT_SHA.fullmatch(snapshot["commit_sha"]):
+        raise ValueError("control_commit_sha")
+    if not isinstance(snapshot["blob_sha"], str) \
+            or not GIT_SHA.fullmatch(snapshot["blob_sha"]):
+        raise ValueError("control_blob_sha")
+    body = snapshot["content"]
+    if not isinstance(body, (bytes, bytearray)) or not 0 < len(body) <= MAX_CONTROL_BYTES:
+        raise ValueError("control_blob_size")
+    raw = bytes(body)
+    git_blob = hashlib.sha1(
+        f"blob {len(raw)}\0".encode("ascii") + raw,
+    ).hexdigest()
+    if git_blob != snapshot["blob_sha"]:
+        raise ValueError("control_blob_mismatch")
+    try:
+        value = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_strict_object,
+        )
+    except (UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise ValueError("control_json") from None
+    checked = validate_control(value)
+    return {
+        **checked,
+        "master_sha": snapshot["commit_sha"],
+        "control_blob_sha": snapshot["blob_sha"],
+        "ref": snapshot["ref"],
+    }
+
+
+class GitHubControlEndpoint:
+    """Read the live master ref and its exact control blob through ``gh api``."""
+
+    def __init__(self, gh=None):
+        self._gh = gh
+
+    def _request(self):
+        if self._gh is not None:
+            return self._gh
+        import compass
+        return compass.gh
+
+    def read_master_control(self):
+        gh = self._request()
+        reference = gh(f"repos/{REPOSITORY}/git/ref/heads/master")
+        if not isinstance(reference, dict) \
+                or reference.get("ref") != MASTER_REF \
+                or not isinstance(reference.get("object"), dict) \
+                or reference["object"].get("type") != "commit":
+            raise ValueError("control_ref")
+        commit_sha = reference["object"].get("sha")
+        if not isinstance(commit_sha, str) or not GIT_SHA.fullmatch(commit_sha):
+            raise ValueError("control_ref_sha")
+        entry = gh(
+            f"repos/{REPOSITORY}/contents/{CONTROL_PATH}?ref={commit_sha}",
+        )
+        if not isinstance(entry, dict) or entry.get("type") != "file" \
+                or entry.get("path") != CONTROL_PATH \
+                or entry.get("encoding") != "base64" \
+                or not isinstance(entry.get("sha"), str) \
+                or not GIT_SHA.fullmatch(entry["sha"]):
+            raise ValueError("control_contents")
+        encoded = entry.get("content")
+        if not isinstance(encoded, str) or len(encoded) > 5500:
+            raise ValueError("control_contents_size")
+        compact = encoded.replace("\r", "").replace("\n", "")
+        if re.fullmatch(r"[A-Za-z0-9+/]*={0,2}", compact, flags=re.ASCII) is None:
+            raise ValueError("control_contents_encoding")
+        try:
+            content = base64.b64decode(compact, validate=True)
+        except (ValueError, base64.binascii.Error):
+            raise ValueError("control_contents_encoding") from None
+        if not 0 < len(content) <= MAX_CONTROL_BYTES:
+            raise ValueError("control_blob_size")
+        return {
+            "ref": MASTER_REF,
+            "commit_sha": commit_sha,
+            "path": CONTROL_PATH,
+            "blob_sha": entry["sha"],
+            "content": content,
+        }
+
+
+def _legacy_runtime_from_environment():
+    return {
+        "repository": os.environ.get("GITHUB_REPOSITORY"),
+        "ref": os.environ.get("GITHUB_REF"),
+        "master_sha": os.environ.get("GITHUB_SHA"),
+        "event": os.environ.get("GITHUB_EVENT_NAME"),
+        "actor": os.environ.get("GITHUB_ACTOR"),
+        "triggering_actor": os.environ.get("KNOWLEDGE_CONTROL_TRIGGERING_ACTOR"),
+        "mode": os.environ.get("KNOWLEDGE_CONTROL_MODE"),
+        "legacy_enabled": os.environ.get("KNOWLEDGE_CONTROL_ENABLED") == "true",
+        "evidence_reviewed": (
+            os.environ.get("KNOWLEDGE_CONTROL_EVIDENCE_REVIEWED") == "true"
+        ),
+        "upstream_workflow": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW"),
+        "upstream_conclusion": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_CONCLUSION"),
+        "upstream_head_branch": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_BRANCH"),
+        "upstream_repository": os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY"),
+        "upstream_verified": (
+            os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED") == "true"
+        ),
+    }
+
+
+def guard_legacy_effect(operation, effect, endpoint=None, runtime=None):
+    """Fence one legacy GitHub write or inference with live pre/post control reads."""
+    if operation not in LEGACY_OPERATIONS or not callable(effect):
+        raise ValueError("legacy_control_denied")
+    if os.environ.get("KNOWLEDGE_CONTROL_OPERATION") != operation:
+        raise ValueError("legacy_control_denied")
+    endpoint = endpoint or GitHubControlEndpoint()
+    runtime = _legacy_runtime_from_environment() if runtime is None else runtime
+    if not isinstance(runtime, dict):
+        raise ValueError("legacy_control_denied")
+    try:
+        snapshot = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        raise ValueError("legacy_control_unavailable") from None
+    expected_epoch = _LEGACY_CONTROL_EPOCHS.setdefault(
+        operation, snapshot["epoch"],
+    )
+    if snapshot["master_sha"] != runtime.get("master_sha") \
+            or not authorize_mutation(
+                snapshot, expected_epoch, operation, runtime,
+            ):
+        raise ValueError("legacy_control_denied")
+
+    effect_errors = []
+
+    def run_effect():
+        try:
+            return effect()
+        except Exception as exc:
+            effect_errors.append(exc)
+            return None
+
+    result = execute_fenced_effect(
+        endpoint,
+        expected_epoch=expected_epoch,
+        operation=operation,
+        runtime=runtime,
+        effect=run_effect,
+    )
+    if result["status"] == "DENIED":
+        raise ValueError("legacy_control_denied")
+    if result["status"] != "COMPLETED":
+        raise ValueError("legacy_control_reconcile_required")
+    if effect_errors:
+        raise effect_errors[0]
+    return result.get("value")
+
+
+def guard_monitor_effect(effect, endpoint=None, runtime=None):
+    """Fence independent monitor issue metadata without gating committed reads."""
+    if os.environ.get("KNOWLEDGE_CONTROL_OPERATION") != "monitor" \
+            or not callable(effect):
+        raise ValueError("monitor_control_denied")
+    endpoint = endpoint or GitHubControlEndpoint()
+    runtime = _legacy_runtime_from_environment() if runtime is None else runtime
+    if not isinstance(runtime, dict):
+        raise ValueError("monitor_control_denied")
+    try:
+        snapshot = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        raise ValueError("monitor_control_unavailable") from None
+    if snapshot["master_sha"] != runtime.get("master_sha") \
+            or not authorize_mutation(
+                snapshot, snapshot["epoch"], "monitor", runtime,
+            ):
+        raise ValueError("monitor_control_denied")
+
+    effect_errors = []
+
+    def run_effect():
+        try:
+            return effect()
+        except Exception as exc:
+            effect_errors.append(exc)
+            return None
+
+    result = execute_fenced_effect(
+        endpoint,
+        expected_epoch=snapshot["epoch"],
+        operation="monitor",
+        runtime=runtime,
+        effect=run_effect,
+    )
+    if result["status"] == "DENIED":
+        raise ValueError("monitor_control_denied")
+    if result["status"] != "COMPLETED":
+        raise ValueError("monitor_control_reconcile_required")
+    if effect_errors:
+        raise effect_errors[0]
+    return result.get("value")
+
+
+def _owner_runtime(runtime):
+    return (
+        runtime.get("actor") == "yohi"
+        and runtime.get("triggering_actor") == "yohi"
+    )
+
+
+def _trusted_runtime(runtime):
+    return (
+        isinstance(runtime, dict)
+        and runtime.get("repository") == REPOSITORY
+        and runtime.get("ref") == MASTER_REF
+    )
+
+
+def _pipeline_mode_allowed(control, runtime):
+    mode = runtime.get("mode")
+    if mode == "offline":
+        return True
+    return (
+        mode in {"assisted", "autonomous"}
+        and runtime.get("pipeline_mode") == mode
+        and (control["writer_authority"], control["pipeline_mode"])
+        == ("pipeline", mode)
+        and (
+            runtime.get("event") == "schedule"
+            or runtime.get("event") == "workflow_dispatch" and _owner_runtime(runtime)
+        )
+    )
+
+
+def authorize_mutation(control, expected_epoch, operation, runtime):
+    """Return whether an operation is allowed by the live control and runtime."""
+    try:
+        current = _control_values(control)
+    except (TypeError, ValueError, KeyError):
+        return False
+    if type(expected_epoch) is not int or current["epoch"] != expected_epoch:
+        return False
+    if not _trusted_runtime(runtime):
+        return False
+    if operation in {"monitor", "pages_publish"}:
+        return True
+    if operation == "rollback":
+        return (
+            (current["writer_authority"], current["pipeline_mode"])
+            == ("stopped", "manual")
+            and runtime.get("mode") == "rollback"
+            and _owner_runtime(runtime)
+            and runtime.get("rollback_owner_approved") is True
+            and runtime.get("reservations_reconciled") is True
+            and runtime.get("writer_runs_drained") is True
+        )
+    if operation in {
+        "legacy_maintenance", "legacy_advisory", "legacy_auto_adoption",
+    }:
+        trigger_allowed = (
+            runtime.get("event") == "schedule"
+            or runtime.get("event") == "workflow_dispatch" and _owner_runtime(runtime)
+            or operation == "legacy_auto_adoption"
+            and runtime.get("event") == "workflow_run"
+            and runtime.get("upstream_workflow") == "Independent adoption advisory"
+            and runtime.get("upstream_conclusion") == "success"
+            and runtime.get("upstream_head_branch") == "master"
+            and runtime.get("upstream_repository") == REPOSITORY
+            and runtime.get("upstream_verified") is True
+        )
+        return (
+            (current["writer_authority"], current["pipeline_mode"])
+            == ("legacy", "manual")
+            and runtime.get("legacy_enabled") is True
+            and runtime.get("mode") in {"legacy", "offline"}
+            and trigger_allowed
+        )
+    if operation == "legacy_registration_adoption":
+        return (
+            (current["writer_authority"], current["pipeline_mode"])
+            == ("legacy", "manual")
+            and runtime.get("legacy_enabled") is True
+            and runtime.get("mode") in {"legacy", "offline"}
+            and runtime.get("event") == "workflow_dispatch"
+            and _owner_runtime(runtime)
+            and runtime.get("evidence_reviewed") is True
+        )
+    if operation == "pipeline":
+        return _pipeline_mode_allowed(current, runtime)
+    if operation in {
+        "reservation", "inference", "state_write", "receipt_write",
+        "comment_write", "batch_prepare",
+    }:
+        return _pipeline_mode_allowed(current, runtime) \
+            and runtime.get("mode") in {"assisted", "autonomous"}
+    if operation in {"merge", "pages_dispatch"}:
+        return _pipeline_mode_allowed(current, runtime) \
+            and runtime.get("mode") == "autonomous"
+    return False
+
+
+def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effect):
+    """Gate one external effect with fresh pre- and post-effect control reads."""
+    try:
+        before = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        return {"status": "DENIED"}
+    if not isinstance(runtime, dict) \
+            or before["master_sha"] != runtime.get("master_sha"):
+        return {"status": "DENIED"}
+    if not authorize_mutation(before, expected_epoch, operation, runtime):
+        return {"status": "DENIED"}
+    try:
+        value = effect()
+    except Exception:
+        reconciler = getattr(endpoint, "reconcile_effect", None)
+        if callable(reconciler):
+            try:
+                reconciler(operation)
+            except Exception:
+                pass
+        return {"status": "RECONCILE_REQUIRED"}
+    try:
+        after = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        after = None
+    if after is None or any(
+        after.get(field) != before.get(field)
+        for field in (
+            "epoch", "writer_authority", "pipeline_mode", "control_blob_sha",
+            "master_sha",
+        )
+    ):
+        reconciler = getattr(endpoint, "reconcile_effect", None)
+        if callable(reconciler):
+            try:
+                reconciled = reconciler(operation)
+            except Exception:
+                reconciled = None
+            if isinstance(reconciled, dict) and reconciled.get("status") == "RECONCILED":
+                return {"status": "RECONCILED", "value": value}
+        return {"status": "RECONCILE_REQUIRED"}
+    if not authorize_mutation(after, expected_epoch, operation, runtime):
+        return {"status": "RECONCILE_REQUIRED"}
+    return {"status": "COMPLETED", "value": value}
+
+
+class _FencedStore:
+    def __init__(self, store, endpoint, expected_epoch, runtime, operation="state_write"):
+        self._store = store
+        self._endpoint = endpoint
+        self._expected_epoch = expected_epoch
+        self._runtime = runtime
+        self._operation = operation
+
+    def load(self):
+        return self._store.load()
+
+    def commit(self, expected_head, state):
+        try:
+            previous = self._store.load()[1]
+        except Exception:
+            previous = {}
+        old_attempts = previous.get("attempts", {}) if isinstance(previous, dict) else {}
+        new_attempts = state.get("attempts", {}) if isinstance(state, dict) else {}
+        operation = (
+            "reservation"
+            if isinstance(old_attempts, dict) and isinstance(new_attempts, dict)
+            and set(new_attempts) - set(old_attempts)
+            else self._operation
+        )
+        if isinstance(self._store, knowledge_state.GitStateBackend):
+            endpoint = _FencedEndpoint(
+                self._store.endpoint,
+                self._expected_epoch,
+                self._runtime,
+                control_endpoint=self._endpoint,
+                state_write_operation=operation,
+            )
+            backend = knowledge_state.GitStateBackend(
+                endpoint,
+                ref=self._store.ref,
+            )
+            return backend.commit(expected_head, state)
+        result = execute_fenced_effect(
+            self._endpoint,
+            expected_epoch=self._expected_epoch,
+            operation=operation,
+            runtime=self._runtime,
+            effect=lambda: self._store.commit(expected_head, state),
+        )
+        if result["status"] not in {"COMPLETED", "RECONCILED"}:
+            raise ValueError("live_control_changed_before_state_write")
+        return result.get("value")
+
+
+class _FencedProvider:
+    def __init__(self, provider, endpoint, expected_epoch, runtime):
+        self._provider = provider
+        self._endpoint = endpoint
+        self._expected_epoch = expected_epoch
+        self._runtime = runtime
+        self._fenced_endpoint = _FencedEndpoint(endpoint, expected_epoch, runtime)
+
+    @property
+    def endpoint(self):
+        source = getattr(self._provider, "endpoint", self._provider)
+        if source is self._endpoint:
+            return self._fenced_endpoint
+        return _FencedEndpoint(source, self._expected_epoch, self._runtime)
+
+    def __getattr__(self, name):
+        value = getattr(self._provider, name)
+        if name != "answer_items" or not callable(value):
+            return value
+
+        def guarded(*args, **kwargs):
+            result = execute_fenced_effect(
+                self._endpoint,
+                expected_epoch=self._expected_epoch,
+                operation="inference",
+                runtime=self._runtime,
+                effect=lambda: value(*args, **kwargs),
+            )
+            if result["status"] not in {"COMPLETED", "RECONCILED"}:
+                raise ValueError("live_control_changed_before_inference")
+            return result.get("value")
+
+        return guarded
+
+
+class _FencedEndpoint:
+    def __init__(
+        self,
+        endpoint,
+        expected_epoch,
+        runtime,
+        *,
+        control_endpoint=None,
+        state_write_operation="state_write",
+    ):
+        self._endpoint = endpoint
+        self._control_endpoint = control_endpoint or endpoint
+        self._expected_epoch = expected_epoch
+        self._runtime = runtime
+        self._state_write_operation = state_write_operation
+
+    def __getattr__(self, name):
+        value = getattr(self._endpoint, name)
+        operation = ENDPOINT_WRITE_OPERATIONS.get(name)
+        if name in {"create_commit", "update_ref"}:
+            operation = self._state_write_operation
+        if operation is None or not callable(value):
+            return value
+
+        def guarded(*args, **kwargs):
+            result = execute_fenced_effect(
+                self._control_endpoint,
+                expected_epoch=self._expected_epoch,
+                operation=operation,
+                runtime=self._runtime,
+                effect=lambda: value(*args, **kwargs),
+            )
+            if result["status"] not in {"COMPLETED", "RECONCILED"}:
+                raise ValueError("live_control_changed_before_" + operation)
+            return result.get("value")
+
+        return guarded
+
+
+def attestation_identity_matches(actual, expected):
+    """Require exact run-attempt, job, workflow, commit, and step identity."""
+    fields = {
+        "repository", "master_sha", "workflow_path", "workflow_blob_sha",
+        "run_id", "run_attempt", "job_id", "step_name", "step_conclusion",
+    }
+    if not isinstance(actual, dict) or not isinstance(expected, dict) \
+            or not fields <= set(expected):
+        return False
+    if not fields <= set(actual):
+        return False
+    for field in ("run_id", "run_attempt", "job_id"):
+        if type(actual[field]) is not int or actual[field] <= 0 \
+                or type(expected[field]) is not int or expected[field] <= 0:
+            return False
+    for field in ("master_sha", "workflow_blob_sha"):
+        if not isinstance(actual[field], str) or not GIT_SHA.fullmatch(actual[field]) \
+                or actual[field] != expected[field]:
+            return False
+    return all(actual[field] == expected[field] for field in fields)
+
+
+def drain_writer_runs(endpoint, *, owner, actor, triggering_actor):
+    """Cancel and reconcile active/queued shared and pre-cutover writers."""
+    if owner != "yohi" or actor != owner or triggering_actor != owner:
+        return {"status": "DENIED", "runs": []}
+    active_statuses = {"queued", "pending", "in_progress", "requested", "waiting"}
+    active_ids = set()
+    for group in WRITER_GROUPS:
+        try:
+            rows = endpoint.list_writer_runs(group)
+        except Exception:
+            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+        if not isinstance(rows, list):
+            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+        for row in rows:
+            if isinstance(row, dict) and row.get("status") in active_statuses:
+                if type(row.get("id")) is not int or row["id"] <= 0:
+                    return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+                active_ids.add(row["id"])
+    active = sorted(active_ids)
+    try:
+        for run_id in active:
+            endpoint.cancel_run(run_id)
+    except Exception:
+        return {"status": "DRAIN_REQUIRED", "runs": active}
+    for group in WRITER_GROUPS:
+        try:
+            after = endpoint.list_writer_runs(group)
+        except Exception:
+            return {"status": "DRAIN_REQUIRED", "runs": active}
+        if not isinstance(after, list):
+            return {"status": "DRAIN_REQUIRED", "runs": active}
+        remaining = [
+            row for row in after
+            if isinstance(row, dict) and row.get("status") in active_statuses
+        ]
+        if remaining:
+            remaining_ids = {
+                row["id"] for row in remaining
+                if type(row.get("id")) is int and row["id"] > 0
+            }
+            return {
+                "status": "DRAIN_REQUIRED",
+                "runs": sorted(set(active) | remaining_ids),
+            }
+    reconciled = []
+    for run_id in active:
+        try:
+            result = endpoint.reconcile_run_effects(run_id)
+        except Exception:
+            return {"status": "RECONCILIATION_REQUIRED", "runs": active}
+        if not isinstance(result, dict) or result.get("status") != "RECONCILED":
+            return {"status": "RECONCILIATION_REQUIRED", "runs": active}
+        reconciled.append(run_id)
+    return {"status": "DRAINED", "runs": reconciled}
+
+
+def _now_utc(clock):
+    value = clock() if callable(clock) else clock.now()
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise ValueError("pipeline_clock")
+    return value.astimezone(timezone.utc)
+
+
+def _runtime(endpoint, providers, mode):
+    getter = getattr(endpoint, "runtime_context", None)
+    value = getter() if callable(getter) else providers.get("runtime", {})
+    if not isinstance(value, dict):
+        return {}
+    result = deepcopy(value)
+    result["mode"] = mode
+    return result
+
+
+def _context_matches_control(context, control, runtime):
+    if not isinstance(context, dict) or not isinstance(runtime, dict):
+        return False
+    return (
+        context.get("master_sha") == control.get("master_sha")
+        and runtime.get("master_sha") == control.get("master_sha")
+        and context.get("control_epoch") == control.get("epoch")
+        and runtime.get("control_epoch") == control.get("epoch")
+        and context.get("workflow_blob_sha") == runtime.get("workflow_blob_sha")
+        and runtime.get("workflow_path") == ".github/workflows/knowledge-pipeline.yml"
+        and isinstance(context.get("context_digest"), str)
+        and SHA256.fullmatch(context["context_digest"]) is not None
+        and isinstance(context.get("policy_identity"), str)
+        and SHA256.fullmatch(context["policy_identity"]) is not None
+        and isinstance(context.get("registry_sha256"), str)
+        and SHA256.fullmatch(context["registry_sha256"]) is not None
+        and knowledge_batch.shared_context_complete(context)
+    )
+
+
+def _summary(status, **fields):
+    return {
+        "schema_version": 1,
+        "status": status,
+        "discovered": 0,
+        "due_count": 0,
+        "due_source_ids": [],
+        "due_carry": [],
+        "fetches": 0,
+        "suppressed": 0,
+        "refreshed": 0,
+        "quota_holds": 0,
+        "quota_reconciliation_required": False,
+        "ready_candidate_ids": [],
+        "held_candidate_ids": [],
+        "receipts": [],
+        "publication": "NOT_ATTEMPTED",
+        "exceptions": [],
+        **fields,
+    }
+
+
+def _receipt_summary(candidate_id, result):
+    if not isinstance(result, dict):
+        return None
+    pointer = result.get("pointer")
+    decision = result.get("decision")
+    if not isinstance(pointer, dict) or not isinstance(decision, dict) \
+            or type(pointer.get("issue_number")) is not int \
+            or type(pointer.get("comment_id")) is not int \
+            or not isinstance(pointer.get("receipt_sha256"), str) \
+            or SHA256.fullmatch(pointer["receipt_sha256"]) is None \
+            or decision.get("kind") not in {"CURATOR", "MAINTENANCE"}:
+        return None
+    return {
+        "candidate_id": candidate_id,
+        "kind": decision["kind"],
+        "issue_number": pointer["issue_number"],
+        "comment_id": pointer["comment_id"],
+        "receipt_sha256": pointer["receipt_sha256"],
+    }
+
+
+def _maintenance_candidate_context(
+    context, candidate, observation, source, fetched, today,
+):
+    candidate_contexts = context.get("candidate_contexts", {})
+    bindings = candidate_contexts.get(candidate["candidate_id"]) \
+        if isinstance(candidate_contexts, dict) else None
+    result = deepcopy(bindings) if isinstance(bindings, dict) else {}
+    result.update({
+        "verified_evidence": deepcopy(candidate["evidence"]),
+        "evidence_digest": hashlib.sha256(canonical(candidate["evidence"])).hexdigest(),
+        "context_digest": context.get("context_digest"),
+        "policy_identity": context.get("policy_identity"),
+        "master_sha": context.get("master_sha"),
+        "workflow_blob_sha": context.get("workflow_blob_sha"),
+        "control_epoch": context.get("control_epoch"),
+        "verified_prior_decision_pointer": deepcopy(
+            observation.get("prior_decision_pointer"),
+        ),
+        "observation_id": observation.get("observation_id"),
+        "operation_kind": observation.get("operation_kind"),
+        "source_sha256": observation.get("source_sha256"),
+        "locator_digest": observation.get("locator_digest"),
+        "today_utc": today,
+    })
+    if isinstance(source, dict):
+        sources = result.get("sources")
+        sources = deepcopy(sources) if isinstance(sources, dict) else {}
+        sources[source["id"]] = deepcopy(source)
+        result["sources"] = sources
+    if isinstance(fetched, dict) and isinstance(fetched.get("normalized_content"), str):
+        snapshots = result.get("source_snapshots")
+        snapshots = deepcopy(snapshots) if isinstance(snapshots, dict) else {}
+        snapshots[candidate["source_id"]] = {
+            "final_url": fetched.get("final_url"),
+            "normalized_content": fetched["normalized_content"],
+            "complete": fetched.get("complete") is True,
+            "sha256": fetched.get("sha256"),
+        }
+        result["source_snapshots"] = snapshots
+    for field in ("targets", "selection_registry", "conflicts"):
+        if field not in result and field in context:
+            result[field] = deepcopy(context[field])
+    return result
+
+
+def _candidate_result(candidate, result, context, runtime, endpoint, authority):
+    try:
+        value = validate_candidate(candidate)
+    except (TypeError, ValueError, KeyError):
+        return False
+    if not isinstance(result, dict) or result.get("authenticated") is not True:
+        return False
+    resolved = result.get("candidate")
+    decision = result.get("decision")
+    pointer = result.get("pointer")
+    if not isinstance(resolved, dict) or not isinstance(decision, dict) \
+            or not isinstance(pointer, dict):
+        return False
+    try:
+        resolved = validate_candidate(resolved)
+    except (TypeError, ValueError, KeyError):
+        return False
+    evidence_digest = hashlib.sha256(canonical(value["evidence"])).hexdigest()
+    structurally_valid = (
+        resolved["candidate_id"] == value["candidate_id"]
+        and revision_digest(resolved) == revision_digest(value)
+        and result.get("state") == "CURATED"
+        and resolved["state"] == "CURATED"
+        and decision.get("kind") == "CURATOR"
+        and decision.get("verdict") == "ADOPT"
+        and decision.get("semantic_risk") in {"LOW", "MODERATE"}
+        and decision.get("candidate_id") == value["candidate_id"]
+        and decision.get("revision_digest") == revision_digest(value)
+        and decision.get("evidence_digest") == evidence_digest
+        and decision.get("evidence_digest") == context.get("evidence_digest")
+        and decision.get("context_digest") == context.get("context_digest")
+        and decision.get("policy_identity") == context.get("policy_identity")
+        and decision.get("master_sha") == context.get("master_sha")
+        and decision.get("workflow_path") == ".github/workflows/knowledge-pipeline.yml"
+        and decision.get("workflow_blob_sha") == context.get("workflow_blob_sha")
+        and decision.get("control_epoch") == context.get("control_epoch")
+        and decision.get("repository") == REPOSITORY
+        and decision.get("run_id") == runtime.get("run_id")
+        and decision.get("run_attempt") == runtime.get("run_attempt")
+        and decision.get("job_id") == runtime.get("job_id")
+        and set(pointer) == {"issue_number", "comment_id", "receipt_sha256"}
+        and type(pointer.get("issue_number")) is int and pointer["issue_number"] > 0
+        and type(pointer.get("comment_id")) is int and pointer["comment_id"] > 0
+        and isinstance(pointer.get("receipt_sha256"), str)
+        and SHA256.fullmatch(pointer["receipt_sha256"]) is not None
+        and pointer["receipt_sha256"] == hashlib.sha256(canonical(decision)).hexdigest()
+    )
+    if not structurally_valid or not isinstance(authority, dict):
+        return False
+    try:
+        authenticated = knowledge_state.authenticate_receipt(
+            pointer, value, context, endpoint, authority,
+        )
+    except Exception:
+        return False
+    return authenticated == decision
+
+
+def _maintenance_receipt(candidate, result, observation, context, endpoint, authority):
+    if not isinstance(result, dict):
+        return None
+    try:
+        checked_candidate = validate_candidate(candidate)
+        returned_candidate = validate_candidate(result.get("candidate"))
+        pointer = result.get("pointer")
+        if revision_digest(returned_candidate) != revision_digest(checked_candidate) \
+                or returned_candidate["candidate_id"] != checked_candidate["candidate_id"] \
+                or not isinstance(pointer, dict) \
+                or set(pointer) != {"issue_number", "comment_id", "receipt_sha256"} \
+                or type(pointer.get("issue_number")) is not int or pointer["issue_number"] <= 0 \
+                or type(pointer.get("comment_id")) is not int or pointer["comment_id"] <= 0 \
+                or not isinstance(pointer.get("receipt_sha256"), str) \
+                or not SHA256.fullmatch(pointer["receipt_sha256"]):
+            return None
+        receipt = knowledge_state.authenticate_receipt(
+            pointer, checked_candidate, context, endpoint, authority,
+        )
+    except Exception:
+        return None
+    if not isinstance(receipt, dict) \
+            or receipt.get("kind") != "MAINTENANCE" \
+            or receipt.get("candidate_id") != checked_candidate["candidate_id"] \
+            or receipt.get("revision_digest") != revision_digest(checked_candidate) \
+            or receipt.get("operation_kind") != observation.get("operation_kind") \
+            or receipt.get("observation_id") != observation.get("observation_id") \
+            or receipt.get("source_sha256") != checked_candidate["source_sha256"] \
+            or receipt.get("context_digest") != context.get("context_digest") \
+            or receipt.get("policy_identity") != context.get("policy_identity") \
+            or receipt.get("master_sha") != context.get("master_sha") \
+            or receipt.get("workflow_blob_sha") != context.get("workflow_blob_sha") \
+            or receipt.get("control_epoch") != context.get("control_epoch") \
+            or pointer["receipt_sha256"] != hashlib.sha256(canonical(receipt)).hexdigest():
+        return None
+    return receipt
+
+
+def _receipt_authority(providers, endpoint, control, runtime):
+    getter = getattr(endpoint, "receipt_authority", None)
+    try:
+        configured = getter() if callable(getter) else providers.get("receipt_authority")
+    except Exception:
+        return None
+    if not isinstance(configured, dict):
+        return None
+    authority = deepcopy(configured)
+    authority.update({
+        "repository": REPOSITORY,
+        "master_sha": control["master_sha"],
+        "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+        "workflow_blob_sha": runtime.get("workflow_blob_sha"),
+        "run_id": runtime.get("run_id"),
+        "run_attempt": runtime.get("run_attempt"),
+        "job_id": runtime.get("job_id"),
+        "control_epoch": control["epoch"],
+    })
+    return authority
+
+
+def _batch_context(context, curated_results):
+    result = deepcopy(context)
+    receipts = result.get("receipts", {})
+    candidate_contexts = result.get("candidate_contexts", {})
+    if not isinstance(receipts, dict) or not isinstance(candidate_contexts, dict):
+        return None
+    receipts.update(deepcopy(curated_results))
+    for candidate_id in curated_results:
+        candidate_contexts.setdefault(candidate_id, deepcopy(context))
+    result["receipts"] = receipts
+    result["candidate_contexts"] = candidate_contexts
+    return result
+
+
+def _prepare_and_publish(ready, curated_results, context, store, endpoint,
+                         control, runtime, mode, result):
+    batch_context = _batch_context(context, curated_results)
+    if batch_context is None:
+        return
+    try:
+        plan = knowledge_batch.plan_batch(ready, batch_context)
+    except Exception:
+        result["status"] = "BATCH_HELD"
+        result["exceptions"].append({"reason": "batch_planning_failed"})
+        result["held_candidate_ids"] = sorted(set(
+            result["held_candidate_ids"] + result["ready_candidate_ids"]
+        ))
+        result["ready_candidate_ids"] = []
+        return
+    if plan.get("status") == "NO_ELIGIBLE_COMPONENTS":
+        result["status"] = "NO_ELIGIBLE_COMPONENTS"
+        result["held_candidate_ids"] = sorted(set(
+            result["held_candidate_ids"] + result["ready_candidate_ids"]
+        ))
+        result["ready_candidate_ids"] = []
+        return
+    result["batch_id"] = plan["batch_id"]
+    result["batch_status"] = "PLANNED"
+    fenced_store = _FencedStore(store, endpoint, control["epoch"], runtime)
+    fenced_endpoint = _FencedEndpoint(endpoint, control["epoch"], runtime)
+    try:
+        prepared = knowledge_batch.prepare_batch(plan, fenced_endpoint, fenced_store)
+    except Exception:
+        result["status"] = "BATCH_PREPARATION_HELD"
+        result["batch_status"] = "RECONCILE_REQUIRED"
+        result["exceptions"].append({"reason": "batch_preparation_unavailable"})
+        return
+    result["batch_status"] = prepared.get("status", "PREPARED")
+    if mode == "assisted":
+        result["status"] = "BATCH_PREPARED"
+        return
+
+    authority_getter = getattr(endpoint, "validation_authority", None)
+    try:
+        authority = authority_getter(plan) if callable(authority_getter) else None
+        if not isinstance(authority, dict):
+            raise ValueError("validation_authority_unavailable")
+        validated = knowledge_batch.validate_batch(
+            plan, plan["base"], prepared["head"], endpoint, authority,
+        )
+    except Exception:
+        result["status"] = "VALIDATION_HELD"
+        result["batch_status"] = "PREPARED"
+        result["exceptions"].append({"reason": "trusted_validation_unavailable"})
+        return
+    if not isinstance(validated, dict) or validated.get("valid") is not True \
+            or validated.get("head") != prepared.get("head") \
+            or validated.get("base") != plan.get("base"):
+        result["status"] = "VALIDATION_HELD"
+        result["batch_status"] = "PREPARED"
+        result["exceptions"].append({"reason": "trusted_validation_rejected"})
+        return
+
+    merge = getattr(fenced_endpoint, "merge_batch", None)
+    if not callable(merge):
+        result["status"] = "MERGE_HELD"
+        result["batch_status"] = "PREPARED"
+        return
+    try:
+        merge(plan["batch_id"], plan["base"], prepared["head"], validated)
+    except Exception:
+        # The merge response can be lost after GitHub applied it. Resume always
+        # proves canonical ancestry before recording or dispatching publication.
+        pass
+    _, state = store.load()
+    persisted = state["batches"].get(plan["batch_id"])
+    if not isinstance(persisted, dict):
+        result["status"] = "MERGE_RECONCILIATION_REQUIRED"
+        result["batch_status"] = "RECONCILE_REQUIRED"
+        return
+    publication = resume(persisted, endpoint, store)
+    result["batch_status"] = publication.get("status", "RECONCILE_REQUIRED")
+    result["publication"] = publication.get("status", "NOT_ATTEMPTED")
+    if publication.get("manifest_sha256") is not None:
+        result["manifest_sha256"] = publication["manifest_sha256"]
+    if publication.get("source_commit") is not None:
+        result["publication_source_commit"] = publication["source_commit"]
+    result["status"] = publication.get("status", "PUBLICATION_PENDING")
+
+
+def _due_carry(sources, evidence, observations, today, selected):
+    selected_ids = {row["source_id"] for row in selected}
+    remaining = []
+    for row in sources:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
+        if row["id"] in selected_ids:
+            continue
+        if knowledge_domains.select_revalidation(
+            [row], evidence, observations, today, limit=1,
+        ):
+            remaining.append(row["id"])
+    return sorted(remaining)
+
+
+def run(mode, store, providers, endpoint, clock):
+    """Run deterministic revalidation and candidate orchestration.
+
+    Provider callbacks have narrow signatures: ``discover_candidates(snapshot,
+    today)``, ``fetch_source(source, today)``, ``maintain(candidate,
+    observation, context, store, endpoint, clock)``, and ``curate(candidate,
+    context, store, endpoint, clock, authority)``. No callback result is
+    included verbatim in the public summary.
+    """
+    if mode == "manual":
+        return _summary("DISABLED")
+    if mode not in {"offline", "assisted", "autonomous"} \
+            or not isinstance(providers, dict):
+        return _summary("DENIED")
+    try:
+        control = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        return _summary("DENIED")
+    runtime = _runtime(endpoint, providers, mode)
+    if not authorize_mutation(control, control["epoch"], "pipeline", runtime):
+        return _summary("DENIED")
+    if mode in {"assisted", "autonomous"}:
+        try:
+            state_head, state = store.load()
+            knowledge_state.validate_state(state)
+        except Exception:
+            return _summary("STATE_UNAVAILABLE")
+        quota_unknown = (
+            state["budgets"]["curator"]["reconciliation_required"]
+            or state["budgets"]["extractor"]["reconciliation_required"]
+        )
+    else:
+        state_head, state = "", None
+        quota_unknown = False
+
+    try:
+        snapshot = endpoint.pipeline_snapshot()
+        if not isinstance(snapshot, dict):
+            raise ValueError("pipeline_snapshot")
+        sources = snapshot["sources"]
+        evidence = snapshot["evidence"]
+        observations = snapshot["observations"]
+        context = snapshot["context"]
+        if not isinstance(sources, list) or not isinstance(evidence, list) \
+                or not isinstance(observations, list) or not isinstance(context, dict):
+            raise ValueError("pipeline_snapshot")
+        if not _context_matches_control(context, control, runtime):
+            return _summary("CONTEXT_STALE")
+        today = _now_utc(clock).date().isoformat()
+        due = knowledge_domains.select_revalidation(
+            sources, evidence, observations, today,
+        )
+    except Exception:
+        return _summary("SNAPSHOT_UNAVAILABLE")
+    carry = _due_carry(sources, evidence, observations, today, due)
+    result = _summary(
+        "OFFLINE" if mode == "offline" else "RUNNING",
+        due_count=len(due),
+        due_source_ids=[row["source_id"] for row in due],
+        due_carry=carry,
+        control_epoch=control["epoch"],
+        source_commit=control["master_sha"],
+        quota_reconciliation_required=quota_unknown,
+    )
+    if mode == "offline":
+        return result
+
+    work = []
+    curated_results = {}
+    maintenance_observations = {}
+    candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
+    if not isinstance(candidate_contexts, dict):
+        candidate_contexts = {}
+    receipts = []
+    fetcher = providers.get("fetch_source")
+    maintainer = providers.get("maintain")
+    source_index = {row["id"]: row for row in sources if isinstance(row, dict)
+                    and isinstance(row.get("id"), str)}
+    for selected in due:
+        source_row = source_index.get(selected["source_id"])
+        if source_row is None or not callable(fetcher):
+            result["held_candidate_ids"].append(selected["source_id"])
+            continue
+        try:
+            fetched = fetcher(deepcopy(source_row), today)
+            result["fetches"] += 1
+            items = knowledge_domains.observe_source(
+                source_row, fetched, context, today,
+            )
+        except Exception:
+            result["exceptions"].append({
+                "source_id": selected["source_id"],
+                "reason": "source_observation_failed",
+            })
+            result["held_candidate_ids"].append(selected["source_id"])
+            continue
+        for item in items:
+            candidate = item["candidate"]
+            if candidate["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}:
+                if not callable(maintainer):
+                    result["held_candidate_ids"].append(candidate["candidate_id"])
+                    continue
+                authority = _receipt_authority(providers, endpoint, control, runtime)
+                fenced_endpoint = _FencedEndpoint(endpoint, control["epoch"], runtime)
+                maintenance_context = _maintenance_candidate_context(
+                    context,
+                    candidate,
+                    item["observation"],
+                    source_row,
+                    fetched,
+                    today,
+                )
+                try:
+                    maintenance_result = maintainer(
+                        candidate, item["observation"], maintenance_context,
+                        _FencedStore(store, endpoint, control["epoch"], runtime),
+                        fenced_endpoint, clock, authority or {},
+                    )
+                except Exception:
+                    maintenance_result = None
+                verified_maintenance = _maintenance_receipt(
+                    candidate,
+                    maintenance_result,
+                    item["observation"],
+                    maintenance_context,
+                    fenced_endpoint,
+                    authority or {},
+                )
+                if verified_maintenance is not None:
+                    if candidate["operation_kind"] == "SUPPRESS":
+                        result["suppressed"] += 1
+                    else:
+                        result["refreshed"] += 1
+                    maintenance_result = deepcopy(maintenance_result)
+                    maintenance_result.update({
+                        "authenticated": True,
+                        "decision": deepcopy(verified_maintenance),
+                    })
+                    receipt_summary = _receipt_summary(
+                        candidate["candidate_id"], maintenance_result,
+                    )
+                    if receipt_summary is not None:
+                        receipts.append(receipt_summary)
+                    ready_candidate = deepcopy(candidate)
+                    ready_candidate["state"] = "READY"
+                    try:
+                        head, updated = store.load()
+                        existing = updated["candidates"].get(candidate["candidate_id"])
+                        if existing is not None and revision_digest(existing) \
+                                != revision_digest(ready_candidate):
+                            raise ValueError("maintenance_candidate_revision_conflict")
+                        updated["candidates"][candidate["candidate_id"]] = ready_candidate
+                        _FencedStore(
+                            store, endpoint, control["epoch"], runtime,
+                        ).commit(head, updated)
+                    except Exception:
+                        result["held_candidate_ids"].append(candidate["candidate_id"])
+                        continue
+                    maintenance_result["candidate"] = ready_candidate
+                    curated_results[candidate["candidate_id"]] = maintenance_result
+                    maintenance_observations[candidate["candidate_id"]] = deepcopy(
+                        item["observation"],
+                    )
+                    candidate_contexts[candidate["candidate_id"]] = maintenance_context
+                    result["ready_candidate_ids"].append(candidate["candidate_id"])
+                else:
+                    result["held_candidate_ids"].append(candidate["candidate_id"])
+            else:
+                work.append(candidate)
+
+    discover = providers.get("discover_candidates")
+    if not quota_unknown and callable(discover):
+        try:
+            discovered = discover(snapshot, today)
+            if isinstance(discovered, list):
+                result["discovered"] = len(discovered)
+                work.extend(discovered)
+        except Exception:
+            result["exceptions"].append({"reason": "discovery_failed"})
+
+    context["candidate_contexts"] = candidate_contexts
+    context["maintenance_observations"] = maintenance_observations
+    curator = providers.get("curate")
+    seen = set(curated_results)
+    for candidate in work:
+        ident = candidate.get("candidate_id") if isinstance(candidate, dict) else None
+        if not isinstance(ident, str) or ident in seen:
+            continue
+        seen.add(ident)
+        if quota_unknown:
+            result["quota_holds"] += 1
+            result["held_candidate_ids"].append(ident)
+            continue
+        if not callable(curator):
+            result["held_candidate_ids"].append(ident)
+            continue
+        try:
+            validated = validate_candidate(candidate)
+            candidate_contexts = context.get("candidate_contexts", {})
+            candidate_context = (
+                candidate_contexts.get(ident)
+                if isinstance(candidate_contexts, dict)
+                else None
+            )
+            if not isinstance(candidate_context, dict):
+                candidate_context = context
+            curated = curator(
+                validated,
+                candidate_context,
+                _FencedStore(store, endpoint, control["epoch"], runtime),
+                _FencedProvider(
+                    providers.get("curator_provider"),
+                    endpoint,
+                    control["epoch"],
+                    runtime,
+                ),
+                providers.get("fetch_evidence"),
+                clock,
+                _receipt_authority(providers, endpoint, control, runtime) or runtime,
+            )
+        except Exception:
+            result["exceptions"].append({
+                "candidate_id": ident,
+                "reason": "curation_unavailable",
+            })
+            result["held_candidate_ids"].append(ident)
+            continue
+        if isinstance(curated, dict) and curated.get("state") == "WAIT_QUOTA":
+            result["quota_holds"] += 1
+            result["held_candidate_ids"].append(ident)
+            continue
+        receipt_authority = _receipt_authority(
+            providers, endpoint, control, runtime,
+        )
+        if not _candidate_result(
+            candidate, curated, candidate_context, runtime,
+            endpoint, receipt_authority,
+        ):
+            result["held_candidate_ids"].append(ident)
+            continue
+        ready_candidate = validate_candidate(curated["candidate"])
+        curated_results[ident] = deepcopy(curated)
+        receipt_summary = _receipt_summary(ident, curated)
+        if receipt_summary is not None:
+            receipts.append(receipt_summary)
+        result["ready_candidate_ids"].append(ident)
+        head, updated = store.load()
+        updated["candidates"][ident] = ready_candidate
+        try:
+            _FencedStore(
+                store, endpoint, control["epoch"], runtime,
+            ).commit(head, updated)
+        except Exception:
+            result["ready_candidate_ids"].remove(ident)
+            result["held_candidate_ids"].append(ident)
+    result["ready_candidate_ids"] = sorted(set(result["ready_candidate_ids"]))
+    result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
+    result["receipts"] = sorted(receipts, key=lambda item: item["candidate_id"])
+    if result["ready_candidate_ids"] and mode in {"assisted", "autonomous"}:
+        _prepare_and_publish(
+            [validate_candidate(curated_results[ident]["candidate"])
+             for ident in result["ready_candidate_ids"]],
+            curated_results,
+            context,
+            store,
+            endpoint,
+            control,
+            runtime,
+            mode,
+            result,
+        )
+    elif quota_unknown:
+        result["status"] = "QUOTA_RECONCILIATION_REQUIRED"
+    elif result["ready_candidate_ids"]:
+        result["status"] = "READY"
+    elif result["quota_holds"]:
+        result["status"] = "QUOTA_RECONCILIATION_REQUIRED" if quota_unknown else "WAIT_QUOTA"
+    elif result["suppressed"] or result["refreshed"]:
+        result["status"] = "MAINTENANCE_COMPLETE"
+    elif not result["discovered"] and not result["due_count"]:
+        result["status"] = "NO_ELIGIBLE_CANDIDATES"
+    else:
+        result["status"] = "HELD"
+    return result
+
+
+def migration_report(observations, canonical_registry, ledgers):
+    """Return a read-only, bounded report; never writes or infers adoption."""
+    state = knowledge_state.reconcile_legacy(
+        observations, canonical_registry, ledgers,
+    )
+    migration = state["migration"]
+    budget_flags = {
+        "curator": state["budgets"]["curator"]["reconciliation_required"],
+        "extractor": state["budgets"]["extractor"]["reconciliation_required"],
+    }
+    return {
+        "schema_version": 1,
+        "status": "RECONCILIATION_REQUIRED" if any(budget_flags.values()) else "READY",
+        "rollback_ready": not any(budget_flags.values()),
+        "adopted_identities": migration["report"]["adopted_identities"],
+        "closed_unadopted": migration["report"]["closed_unadopted"],
+        "imported_advisory_attempts": migration["report"]["imported_advisory_attempts"],
+        "quota_reconciliation_required": budget_flags,
+        "identity_map": deepcopy(migration["identity_map"]),
+        "closed_unadopted_ids": list(migration["closed_unadopted"]),
+    }
+
+
+def resume(batch, endpoint, store):
+    """Reconcile a possibly merged batch and retry only exact-manifest publication."""
+    if not isinstance(batch, dict):
+        return {"status": "HOLD", "reason": "batch_invalid"}
+    batch_id = batch.get("batch_id")
+    if not isinstance(batch_id, str) or not SHA256.fullmatch(batch_id):
+        return {"status": "HOLD", "reason": "batch_invalid"}
+    try:
+        control = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        return {"status": "HOLD", "reason": "control_unavailable"}
+    runtime = _runtime(endpoint, {}, "autonomous")
+    if not authorize_mutation(control, control["epoch"], "pipeline", runtime):
+        return {"status": "HOLD", "reason": "pipeline_not_authorized"}
+    try:
+        head, state = store.load()
+    except Exception:
+        return {"status": "HOLD", "reason": "state_unavailable"}
+    current = state["batches"].get(batch_id)
+    if not isinstance(current, dict):
+        return {"status": "HOLD", "reason": "batch_missing"}
+    for field in (
+        "base", "items", "record_digests", "file_digests",
+        "expected_tree", "policy_identity", "control_epoch",
+    ):
+        if field in batch and batch.get(field) != current.get(field):
+            return {"status": "HOLD", "reason": "batch_identity_mismatch"}
+    try:
+        canonical_merge = endpoint.canonical_merge(batch_id)
+    except Exception:
+        return {"status": "HOLD", "reason": "merge_reconciliation_failed"}
+    if isinstance(canonical_merge, dict) \
+            and canonical_merge.get("status") == "MERGED":
+        merge_sha = canonical_merge.get("merge_sha")
+        if not isinstance(merge_sha, str) or not GIT_SHA.fullmatch(merge_sha) \
+                or canonical_merge.get("batch_id") != batch_id \
+                or canonical_merge.get("base") != current.get("base") \
+                or canonical_merge.get("ancestor") is not True \
+                or control.get("master_sha") != merge_sha \
+                or runtime.get("master_sha") not in {current.get("base"), merge_sha}:
+            return {"status": "HOLD", "reason": "merge_master_identity_mismatch"}
+        # The ordinary merge is the only permitted master-SHA transition for
+        # this batch. Rebase subsequent fenced publication/state effects to the
+        # exact verified current merge commit, never to an arbitrary new HEAD.
+        runtime["master_sha"] = merge_sha
+    elif runtime.get("master_sha") != control.get("master_sha"):
+        return {"status": "HOLD", "reason": "master_commit_changed"}
+    try:
+        merged = knowledge_batch.reconcile_merge(
+            current,
+            endpoint,
+            _FencedStore(store, endpoint, current.get("control_epoch"), runtime),
+        )
+    except Exception:
+        return {"status": "HOLD", "reason": "merge_reconciliation_failed"}
+    if not isinstance(merged, dict) or merged.get("status") != "MERGED":
+        status = merged.get("status") if isinstance(merged, dict) else "HOLD"
+        if status == "PUBLISHED":
+            # A cached publication marker is not enough; continue to exact HTTP
+            # verification below after canonical merge ancestry was rechecked.
+            pass
+        elif status != "MERGED":
+            return {"status": status, "batch_id": batch_id}
+    if not isinstance(merged, dict) or merged.get("status") not in {"MERGED", "PUBLISHED"}:
+        return {"status": "HOLD", "batch_id": batch_id}
+    expected_getter = getattr(endpoint, "expected_publication_manifest", None)
+    verify = getattr(endpoint, "verify_publication", None)
+    dispatch = getattr(endpoint, "dispatch_pages", None)
+    if not callable(expected_getter) or not callable(verify) or not callable(dispatch):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    try:
+        expected_manifest = expected_getter(batch_id, merged["merge_sha"])
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+
+    try:
+        observed = verify(batch_id)
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if isinstance(observed, dict) \
+            and observed.get("manifest_sha256") == expected_manifest:
+        published = True
+    else:
+        published = False
+        if isinstance(observed, dict) and observed.get("status") == "IN_PROGRESS":
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if isinstance(observed, dict) and observed.get("status") not in {
+            "NOT_FOUND", "FAILED", "OUTDATED",
+        }:
+            return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
+    if not published:
+        dispatched = execute_fenced_effect(
+            endpoint,
+            expected_epoch=current["control_epoch"],
+            operation="pages_dispatch",
+            runtime=runtime,
+            effect=lambda: dispatch(batch_id),
+        )
+        if dispatched.get("status") not in {"COMPLETED", "RECONCILED"}:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        try:
+            observed = verify(batch_id)
+        except Exception:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if not isinstance(observed, dict) \
+                or observed.get("manifest_sha256") != expected_manifest:
+            return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
+
+    new_head, updated = store.load()
+    row = updated["batches"].get(batch_id)
+    if not isinstance(row, dict) or row.get("status") not in {"MERGED", "PUBLISHED"}:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    row["status"] = "PUBLISHED"
+    row["publication_manifest_sha256"] = expected_manifest
+    try:
+        _FencedStore(
+            store, endpoint, current["control_epoch"], runtime,
+        ).commit(new_head, updated)
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    return {
+        "status": "PUBLISHED",
+        "batch_id": batch_id,
+        "manifest_sha256": expected_manifest,
+        "source_commit": merged.get("merge_sha"),
+    }

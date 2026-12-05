@@ -1,5 +1,12 @@
 # Discovery registration / 新モデル・情報源登録
 
+This Owner-dispatched legacy writer also requires `legacy/manual` in the exact
+live control on master. The checked-in control is `stopped/manual` (epoch 1);
+the evidence-reviewed input and workflow actor checks do not override it.
+Writes recheck the control before and after each external effect. Do not
+activate or change repository Variables under the offline Task 9 scope. See
+[the pipeline cutover runbook](KNOWLEDGE_PIPELINE.md).
+
 Use discovery issue #2 and its complete candidate archive. An observed link
 or model token does not prove a release, official recommendation or availability.
 
