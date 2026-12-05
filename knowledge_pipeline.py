@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 
 import knowledge_batch
 import knowledge_domains
@@ -106,6 +107,40 @@ def _control_values(value):
     })
 
 
+def _git_blob_sha(raw):
+    """Return a verified SHA-1 Git blob ID without writing an object."""
+    cwd = os.path.dirname(os.path.abspath(__file__))
+    env = {"PATH": os.environ.get("PATH", os.defpath)}
+    try:
+        object_format = subprocess.run(
+            ["git", "rev-parse", "--show-object-format=storage"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=10,
+            shell=False,
+        )
+        if object_format.stdout != b"sha1\n":
+            raise ValueError("control_blob_verification")
+        result = subprocess.run(
+            ["git", "hash-object", "-t", "blob", "--stdin", "--no-filters"],
+            input=raw,
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            check=True,
+            timeout=10,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError("control_blob_verification") from None
+    if not isinstance(result.stdout, bytes) \
+            or re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout) is None:
+        raise ValueError("control_blob_verification")
+    return result.stdout[:-1].decode("ascii")
+
+
 def load_live_control(endpoint):
     """Read and authenticate the exact control blob from the live master ref.
 
@@ -134,9 +169,7 @@ def load_live_control(endpoint):
     if not isinstance(body, (bytes, bytearray)) or not 0 < len(body) <= MAX_CONTROL_BYTES:
         raise ValueError("control_blob_size")
     raw = bytes(body)
-    git_blob = hashlib.sha1(
-        f"blob {len(raw)}\0".encode("ascii") + raw,
-    ).hexdigest()
+    git_blob = _git_blob_sha(raw)
     if git_blob != snapshot["blob_sha"]:
         raise ValueError("control_blob_mismatch")
     try:

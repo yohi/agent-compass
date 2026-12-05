@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -25,6 +26,21 @@ def control(authority, mode, epoch=7):
         "writer_authority": authority,
         "pipeline_mode": mode,
     }
+
+
+def live_control_endpoint(body, blob_sha):
+    snapshot = {
+        "ref": MASTER,
+        "commit_sha": "a" * 40,
+        "path": "registry/knowledge-control.json",
+        "blob_sha": blob_sha,
+        "content": body,
+    }
+    return SimpleNamespace(read_master_control=lambda: snapshot)
+
+
+def fake_subprocess(run):
+    return SimpleNamespace(run=run, SubprocessError=subprocess.SubprocessError)
 
 
 def runtime(mode, *, legacy_enabled=True, owner=True, reviewed=True):
@@ -148,6 +164,219 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertFalse(knowledge_pipeline.authorize_mutation(
             malformed[0], 7, "pipeline", runtime("assisted"),
         ))
+
+    def test_live_control_uses_fixed_read_only_git_hash_command(self):
+        body = (
+            b'{\r\n  "schema_version": 1,\r\n  "epoch": 7,\r\n'
+            b'  "writer_authority": "stopped",\r\n'
+            b'  "pipeline_mode": "manual"\r\n}\n'
+        )
+        blob_sha = hashlib.sha1(
+            f"blob {len(body)}\0".encode("ascii") + body,
+        ).hexdigest()
+        calls = []
+
+        def git_run(args, **kwargs):
+            calls.append((args, kwargs))
+            if args == ["git", "rev-parse", "--show-object-format=storage"]:
+                return SimpleNamespace(returncode=0, stdout=b"sha1\n", stderr=b"")
+            if args == [
+                "git", "hash-object", "-t", "blob", "--stdin", "--no-filters",
+            ]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout=(blob_sha + "\n").encode("ascii"),
+                    stderr=b"",
+                )
+            self.fail(f"unexpected Git arguments: {args!r}")
+
+        endpoint = live_control_endpoint(body, blob_sha)
+        with patch.dict(os.environ, {
+            "GIT_DIR": "/tmp/untrusted-git-dir",
+            "GIT_OBJECT_DIRECTORY": "/tmp/untrusted-git-objects",
+        }), patch.object(
+            knowledge_pipeline,
+            "subprocess",
+            fake_subprocess(git_run),
+            create=True,
+        ):
+            current = knowledge_pipeline.load_live_control(endpoint)
+
+        self.assertEqual(current["writer_authority"], "stopped")
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            calls[0][0],
+            ["git", "rev-parse", "--show-object-format=storage"],
+        )
+        self.assertEqual(
+            calls[1][0],
+            ["git", "hash-object", "-t", "blob", "--stdin", "--no-filters"],
+        )
+        self.assertEqual(calls[1][1]["input"], body)
+        for _args, kwargs in calls:
+            self.assertEqual(kwargs["cwd"], str(ROOT))
+            self.assertEqual(kwargs["timeout"], 10)
+            self.assertIs(kwargs["shell"], False)
+            self.assertTrue(kwargs["check"])
+            self.assertTrue(kwargs["capture_output"])
+            self.assertEqual(set(kwargs["env"]), {"PATH"})
+
+    def test_live_control_matches_fixed_git_blob_id_without_writing_objects(self):
+        body = (
+            b'{"epoch":7,"pipeline_mode":"manual","schema_version":1,'
+            b'"writer_authority":"stopped"}\n'
+        )
+        endpoint = live_control_endpoint(
+            body, "2a46e931f48cb68f5b905f174b655273437abdd2",
+        )
+        before = subprocess.run(
+            ["git", "count-objects", "-v"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+            shell=False,
+        ).stdout
+
+        current = knowledge_pipeline.load_live_control(endpoint)
+
+        after = subprocess.run(
+            ["git", "count-objects", "-v"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+            shell=False,
+        ).stdout
+        self.assertEqual(current["control_blob_sha"],
+                         "2a46e931f48cb68f5b905f174b655273437abdd2")
+        self.assertEqual(after, before)
+
+    def test_live_control_fails_closed_on_git_execution_errors(self):
+        body = (
+            b'{"epoch":7,"pipeline_mode":"manual","schema_version":1,'
+            b'"writer_authority":"stopped"}\n'
+        )
+        blob_sha = hashlib.sha1(
+            f"blob {len(body)}\0".encode("ascii") + body,
+        ).hexdigest()
+        format_ok = SimpleNamespace(returncode=0, stdout=b"sha1\n", stderr=b"")
+        failures = (
+            ("missing git for object format", (FileNotFoundError("git"),)),
+            ("object format timeout", (
+                subprocess.TimeoutExpired(["git"], 10),
+            )),
+            ("object format nonzero exit", (
+                subprocess.CalledProcessError(128, ["git"]),
+            )),
+            ("missing git for blob hash", (format_ok, FileNotFoundError("git"))),
+            ("blob hash timeout", (
+                format_ok, subprocess.TimeoutExpired(["git"], 10),
+            )),
+            ("blob hash nonzero exit", (
+                format_ok, subprocess.CalledProcessError(128, ["git"]),
+            )),
+        )
+        for name, effects in failures:
+            with self.subTest(failure=name):
+                pending = iter(effects)
+
+                def git_run(*_args, **_kwargs):
+                    result = next(pending)
+                    if isinstance(result, BaseException):
+                        raise result
+                    return result
+
+                with patch.object(
+                    knowledge_pipeline,
+                    "subprocess",
+                    fake_subprocess(git_run),
+                    create=True,
+                ), self.assertRaisesRegex(
+                    ValueError, "^control_blob_verification$",
+                ):
+                    knowledge_pipeline.load_live_control(
+                        live_control_endpoint(body, blob_sha),
+                    )
+
+    def test_live_control_rejects_unexpected_git_format_and_blob_output(self):
+        body = (
+            b'{"epoch":7,"pipeline_mode":"manual","schema_version":1,'
+            b'"writer_authority":"stopped"}\n'
+        )
+        blob_sha = hashlib.sha1(
+            f"blob {len(body)}\0".encode("ascii") + body,
+        ).hexdigest()
+        malformed_formats = (b"", b"sha256\n", b"sha1\nsha256\n")
+        for output in malformed_formats:
+            with self.subTest(object_format=output):
+                calls = []
+
+                def git_run(args, **_kwargs):
+                    calls.append(args)
+                    return SimpleNamespace(
+                        returncode=0, stdout=output, stderr=b"",
+                    )
+
+                with patch.object(
+                    knowledge_pipeline,
+                    "subprocess",
+                    fake_subprocess(git_run),
+                    create=True,
+                ), self.assertRaisesRegex(
+                    ValueError, "^control_blob_verification$",
+                ):
+                    knowledge_pipeline.load_live_control(
+                        live_control_endpoint(body, blob_sha),
+                    )
+                self.assertEqual(
+                    calls,
+                    [["git", "rev-parse", "--show-object-format=storage"]],
+                )
+
+        malformed_hashes = (
+            b"",
+            None,
+            "a" * 40,
+            b"a" * 40,
+            b"a" * 39 + b"\n",
+            b"A" * 40 + b"\n",
+            b"g" * 40 + b"\n",
+            b"a" * 64 + b"\n",
+            b"a" * 40 + b"\nextra\n",
+            b"a" * 40 + b"\n" + b"b" * 40 + b"\n",
+        )
+        for output in malformed_hashes:
+            with self.subTest(blob_output=output):
+                outputs = iter((
+                    SimpleNamespace(returncode=0, stdout=b"sha1\n", stderr=b""),
+                    SimpleNamespace(returncode=0, stdout=output, stderr=b""),
+                ))
+                with patch.object(
+                    knowledge_pipeline,
+                    "subprocess",
+                    fake_subprocess(
+                        lambda *_args, **_kwargs: next(outputs),
+                    ),
+                    create=True,
+                ), self.assertRaisesRegex(
+                    ValueError, "^control_blob_verification$",
+                ):
+                    knowledge_pipeline.load_live_control(
+                        live_control_endpoint(body, blob_sha),
+                    )
+
+    def test_live_control_preserves_blob_mismatch_error(self):
+        body = (
+            b'{"epoch":7,"pipeline_mode":"manual","schema_version":1,'
+            b'"writer_authority":"stopped"}\n'
+        )
+        with self.assertRaisesRegex(ValueError, "^control_blob_mismatch$"):
+            knowledge_pipeline.load_live_control(
+                live_control_endpoint(body, "0" * 40),
+            )
 
     def test_fenced_effect_denies_malformed_runtime_without_running_effect(self):
         endpoint = ControlEndpoint(control("pipeline", "assisted"))
