@@ -132,6 +132,32 @@ class KnowledgeStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_state(oversized)
 
+    def test_state_maps_use_state_item_limit_without_weakening_record_limit(self):
+        state = empty_state()
+        state["migration"]["source_cursors"] = {
+            f"source-{index}": {"cursor": index} for index in range(1025)
+        }
+        validate_state(state)
+        store = InMemoryStore(state)
+        _, stored = store.load()
+        self.assertEqual(len(stored["migration"]["source_cursors"]), 1025)
+        files = GitStateBackend.files_for(state)
+        backend = GitStateBackend(FakeGitEndpoint("a" * 40, files))
+        _, restored = backend.load()
+        self.assertEqual(len(restored["migration"]["source_cursors"]), 1025)
+
+        too_many = empty_state()
+        too_many["migration"]["source_cursors"] = {
+            f"source-{index}": {"cursor": index} for index in range(5001)
+        }
+        with self.assertRaises(ValueError):
+            validate_state(too_many)
+
+        oversized_record = empty_state()
+        oversized_record["batches"]["a" * 64] = {"notes": ["x" * 15000] * 5}
+        with self.assertRaisesRegex(ValueError, "batch_record_size"):
+            validate_state(oversized_record)
+
     def test_git_backend_is_read_only_when_branch_is_absent(self):
         endpoint = FakeGitEndpoint()
         with self.assertRaises(FileNotFoundError):
@@ -285,6 +311,35 @@ class KnowledgeStateTests(unittest.TestCase):
         self.assertEqual((result["status"], result["reason"]),
                          ("WAIT_QUOTA", "curator_provider_blocked"))
 
+    def test_legacy_curator_provider_block_expires_on_utc_day_rollover(self):
+        state = reconcile_legacy(
+            {}, {"practice_ids": []},
+            {
+                "maintenance": {
+                    "day": "2026-12-04", "usage": {}, "last_request": 0,
+                    "sources": {}, "blocked": [],
+                },
+                "advisory": {
+                    "day": "2026-12-04", "month": "2026-12", "daily": 1,
+                    "monthly": 9, "attempted": [], "blocked": ["groq"], "last_request": 0,
+                },
+            },
+        )
+        self.add_candidate(state)
+        route = {
+            "kind": "curator", "provider": "groq", "model": "openai/gpt-oss-120b",
+        }
+        blocked = reserve(state, "a" * 64, route, self.now)
+        self.assertEqual((blocked["status"], blocked["reason"]),
+                         ("WAIT_QUOTA", "curator_provider_blocked"))
+
+        next_day = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        resumed = reserve(state, "a" * 64, route, next_day)
+        self.assertEqual(resumed["status"], "RESERVED")
+        self.assertEqual(state["budgets"]["curator"]["blocked"], [])
+        self.assertEqual(state["budgets"]["curator"]["daily"], 1)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 10)
+
     def test_unknown_legacy_quota_is_not_reset_or_spent(self):
         state = reconcile_legacy(
             {}, {"practice_ids": []},
@@ -345,6 +400,18 @@ class KnowledgeStateTests(unittest.TestCase):
             state["budgets"][budget_name][day_field] = "2026-12-05"
             with self.subTest(budget=budget_name), self.assertRaises(ValueError):
                 reserve(state, "a" * 64, route, self.now)
+
+    def test_utc_rollback_with_consistent_month_reports_clock_regression(self):
+        state = copy.deepcopy(self.state)
+        state["budgets"]["curator"].update(
+            day_utc="2026-12-05", month_utc="2026-12", daily=1, monthly=1,
+        )
+        with self.assertRaisesRegex(ValueError, "^curator_clock_moved_backwards$"):
+            reserve(
+                state, "a" * 64,
+                {"kind": "curator", "provider": "groq", "model": "openai/gpt-oss-120b"},
+                self.now,
+            )
 
     def test_pacific_and_utc_windows_roll_at_their_own_boundaries(self):
         extractor_state = copy.deepcopy(self.state)

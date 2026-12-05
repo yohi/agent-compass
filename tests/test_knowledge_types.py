@@ -82,9 +82,19 @@ class KnowledgeTypesTests(unittest.TestCase):
 
     def test_validate_candidate_accepts_typed_synthetic_candidate_without_mutation(self):
         value = candidate()
+        original = copy.deepcopy(value)
         validated = validate_candidate(value)
-        self.assertEqual(validated, value)
+        expected = {
+            **value,
+            "curation_progress": {
+                "pending_operation": None,
+                "next_purpose": None,
+                "receipt_reservation_id": None,
+            },
+        }
+        self.assertEqual(validated, expected)
         self.assertIsNot(validated, value)
+        self.assertEqual(value, original)
         self.assertEqual(validated["proposed"]["ja"], "検証用の指針。")
 
     def test_candidate_rejects_unknown_fields_and_non_ascii_or_unsafe_identifiers(self):

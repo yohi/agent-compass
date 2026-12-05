@@ -7,6 +7,7 @@ from knowledge_state import (
     authenticate_receipt,
     publish_receipt,
     recover_receipt,
+    recover_receipt_with_pointer,
 )
 from knowledge_types import canonical, revision_digest
 
@@ -189,12 +190,13 @@ class ReceiptEndpoint:
     def get_issue(self, issue_number):
         return copy.deepcopy(self.issues[issue_number])
 
-    def find_comments(self, issue_number, marker, limit):
+    def find_comments(self, issue_number, marker, limit, page=1):
         matches = [
             copy.deepcopy(value) for (number, _), value in self.comments.items()
             if number == issue_number and marker in value.get("body", "")
         ]
-        return matches[:limit]
+        start = (page - 1) * limit
+        return matches[start:start + limit]
 
     def attest(self, receipt, *, step_success=True, marker=True):
         run_id, attempt, job_id = receipt["run_id"], receipt["run_attempt"], receipt["job_id"]
@@ -352,6 +354,31 @@ class KnowledgeReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             authenticate_receipt(pointer, self.candidate, self.context, endpoint, self.authority)
 
+    def test_unrelated_attestation_marker_does_not_hide_expected_receipt(self):
+        endpoint, pointer = publish_and_attest(self.receipt)
+        step = (900, 1, 901, "Curate and attest decision")
+        expected = attestation_line(self.receipt, pointer["comment_id"])
+        endpoint.step_logs[step] = (
+            expected + "\n"
+            + "KNOWLEDGE_DECISION_ATTESTED " + "f" * 64 + " unrelated\n"
+        )
+
+        authenticated = authenticate_receipt(
+            pointer, self.candidate, self.context, endpoint, self.authority,
+        )
+        self.assertEqual(authenticated, self.receipt)
+
+    def test_duplicate_expected_attestation_marker_is_rejected(self):
+        endpoint, pointer = publish_and_attest(self.receipt)
+        step = (900, 1, 901, "Curate and attest decision")
+        expected = attestation_line(self.receipt, pointer["comment_id"])
+        endpoint.step_logs[step] = expected + "\n" + expected + "\n"
+
+        with self.assertRaisesRegex(ValueError, "receipt_attestation"):
+            authenticate_receipt(
+                pointer, self.candidate, self.context, endpoint, self.authority,
+            )
+
     def test_binding_mismatch(self):
         mismatched_contexts = (
             {**self.context, "evidence_digest": "1" * 64},
@@ -384,6 +411,61 @@ class KnowledgeReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             recover_receipt(self.candidate, self.context["reservation_id"], self.context,
                             endpoint, self.authority)
+
+    def test_receipt_lookup_paginates_past_one_hundred_unrelated_markers(self):
+        endpoint = ReceiptEndpoint()
+        for index in range(100):
+            endpoint.create_comment(
+                ISSUE_NUMBER, f"{COMMENT_MARKER}not-json-{index}\n-->"
+            )
+        pointer = publish_receipt(self.receipt, endpoint, self.authority)
+        endpoint.attest(self.receipt)
+
+        recovered = recover_receipt(
+            self.candidate, self.context["reservation_id"], self.context,
+            endpoint, self.authority,
+        )
+        self.assertEqual(recovered, self.receipt)
+        self.assertEqual(pointer["comment_id"], 1100)
+
+    def test_paginated_lookup_rejects_duplicate_authenticated_proofs(self):
+        endpoint = ReceiptEndpoint()
+        for index in range(100):
+            endpoint.create_comment(
+                ISSUE_NUMBER, f"{COMMENT_MARKER}not-json-{index}\n-->"
+            )
+        first = self.receipt
+        second = decision_receipt(
+            self.candidate, run_id=902, job_id=903,
+            reason="A second independently attested proof.",
+        )
+        publish_receipt(first, endpoint, self.authority)
+        endpoint.attest(first)
+        publish_receipt(second, endpoint, self.authority)
+        endpoint.attest(second)
+
+        with self.assertRaisesRegex(ValueError, "duplicate_authenticated_receipts"):
+            recover_receipt(
+                self.candidate, self.context["reservation_id"], self.context,
+                endpoint, self.authority,
+            )
+
+    def test_receipt_lookup_reports_unavailable_when_pagination_is_incomplete(self):
+        endpoint = ReceiptEndpoint()
+        full_page = {
+            "id": 1,
+            "body": f"{COMMENT_MARKER}not-json\n-->",
+        }
+        endpoint.find_comments = lambda issue, marker, limit, page=1: [
+            {**full_page, "id": page * limit + index}
+            for index in range(limit)
+        ]
+
+        result = recover_receipt_with_pointer(
+            self.candidate, self.context["reservation_id"], self.context,
+            endpoint, self.authority,
+        )
+        self.assertEqual(result, {"status": "UNAVAILABLE"})
 
     def test_crash_after_successful_attestation_recovers_even_if_later_job_failed(self):
         endpoint, pointer = publish_and_attest(self.receipt)

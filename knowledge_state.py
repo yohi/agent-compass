@@ -32,6 +32,7 @@ MAX_RECORD_BYTES = 64 * 1024
 MAX_STATE_ITEMS = 5000
 MAX_RECEIPT_BYTES = 64 * 1024
 MAX_RECEIPT_LOOKUP = 100
+MAX_RECEIPT_LOOKUP_PAGES = 100
 REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -80,8 +81,10 @@ def _git_sha(value, code):
     _require(isinstance(value, str) and GIT_SHA_RE.fullmatch(value) is not None, code)
 
 
-def _canonical_bytes(value):
-    return canonical(value)
+def _canonical_bytes(value, *, max_object_items=1024, max_list_items=1024):
+    return canonical(
+        value, max_object_items=max_object_items, max_list_items=max_list_items,
+    )
 
 
 def _record_size(value, code="state_record_size"):
@@ -99,7 +102,7 @@ def _strict_object(pairs):
     return result
 
 
-def _decode_json(body, code="state_json"):
+def _decode_json(body, code="state_json", *, max_object_items=1024, max_list_items=1024):
     _require(isinstance(body, (bytes, bytearray)), code)
     try:
         text = bytes(body).decode("utf-8", errors="strict")
@@ -107,7 +110,12 @@ def _decode_json(body, code="state_json"):
     except (UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         raise ValueError(code) from None
     _require(isinstance(value, dict), code)
-    _require(_canonical_bytes(value) == bytes(body), "noncanonical_json")
+    _require(
+        _canonical_bytes(
+            value, max_object_items=max_object_items, max_list_items=max_list_items,
+        ) == bytes(body),
+        "noncanonical_json",
+    )
     return value
 
 
@@ -225,9 +233,11 @@ def _validate_blocked(value, code, *, extractor=False):
     if extractor:
         _require(all(item == "all" or maintenance.valid_model(item) for item in value), code)
     else:
-        _require(all(item == "all" or any(advisory.valid_model(provider, item)
-                                          for provider in advisory.ENDPOINTS)
-                     for item in value), code)
+        _require(all(
+            item == "all" or item in advisory.ENDPOINTS
+            or any(advisory.valid_model(provider, item) for provider in advisory.ENDPOINTS)
+            for item in value
+        ), code)
 
 
 def _validate_attempts(attempts, candidates):
@@ -259,7 +269,8 @@ def _validate_attempts(attempts, candidates):
         _require(isinstance(row["reserved_at"], str)
                  and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z",
                                   row["reserved_at"]), "attempt_time")
-        _require(row["status"] in {"RESERVED", "LEGACY_IMPORTED"}, "attempt_status")
+        _require(row["status"] in {"RESERVED", "CONSUMED", "LEGACY_IMPORTED"},
+                 "attempt_status")
         _record_size(row)
 
 
@@ -272,7 +283,9 @@ def validate_state(state: dict) -> KnowledgeState:
     _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
              "state_schema")
     try:
-        encoded = _canonical_bytes(state)
+        encoded = _canonical_bytes(
+            state, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
+        )
     except (TypeError, ValueError, UnicodeError):
         raise ValueError("state_json") from None
     _require(len(encoded) <= MAX_STATE_BYTES, "state_size")
@@ -380,7 +393,9 @@ class InMemoryStore:
     def __init__(self, state: KnowledgeState | None = None):
         self._state = deepcopy(empty_state() if state is None else state)
         validate_state(self._state)
-        self._head = hashlib.sha256(_canonical_bytes(self._state)).hexdigest()
+        self._head = hashlib.sha256(_canonical_bytes(
+            self._state, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
+        )).hexdigest()
         self._sequence = 0
 
     def load(self) -> tuple[str, KnowledgeState]:
@@ -394,7 +409,9 @@ class InMemoryStore:
         self._sequence += 1
         new_head = hashlib.sha256(
             expected_head.encode("ascii") + self._sequence.to_bytes(8, "big")
-            + _canonical_bytes(updated)
+            + _canonical_bytes(
+                updated, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
+            )
         ).hexdigest()
         self._state = updated
         self._head = new_head
@@ -420,7 +437,11 @@ class GitStateBackend:
             "budgets": state["budgets"],
             "migration": state["migration"],
         }
-        files = {"state/meta.json": _canonical_bytes(meta)}
+        files = {
+            "state/meta.json": _canonical_bytes(
+                meta, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
+            )
+        }
         for ident, value in state["candidates"].items():
             files[f"state/candidates/{ident}.json"] = _canonical_bytes(value)
         for ident, value in state["attempts"].items():
@@ -457,7 +478,11 @@ class GitStateBackend:
             total += len(body)
             _require(total <= MAX_STATE_BYTES, "state_tree_size")
 
-        meta = _decode_json(tree["state/meta.json"])
+        meta = _decode_json(
+            tree["state/meta.json"],
+            max_object_items=MAX_STATE_ITEMS,
+            max_list_items=MAX_STATE_ITEMS,
+        )
         _require(set(meta) == {"schema_version", "budgets", "migration"}, "state_meta_shape")
         state = {
             "schema_version": meta["schema_version"],
@@ -530,11 +555,14 @@ def _roll_curator_window(budget, now):
     if not old_day:
         budget["day_utc"], budget["month_utc"] = day, month
         budget["daily"], budget["monthly"] = 0, 0
+        budget["blocked"] = []
     elif month > old_month:
         budget["day_utc"], budget["month_utc"] = day, month
         budget["daily"], budget["monthly"] = 0, 0
+        budget["blocked"] = []
     elif day > old_day:
         budget["day_utc"], budget["daily"] = day, 0
+        budget["blocked"] = []
 
 
 def _roll_extractor_window(budget, now):
@@ -575,7 +603,8 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
         if budget["reconciliation_required"]:
             return _wait("reconciliation_required")
         _roll_curator_window(budget, instant)
-        if "all" in budget["blocked"] or model in budget["blocked"]:
+        if "all" in budget["blocked"] or provider in budget["blocked"] \
+                or model in budget["blocked"]:
             return _wait("curator_provider_blocked")
         if budget["daily"] >= 10:
             return _wait("curator_daily_limit")
@@ -1200,10 +1229,7 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(log_size <= 1024 * 1024, "receipt_log")
     expected = _expected_attestation(receipt, comment_id)
     lines = log.splitlines()
-    marker = "KNOWLEDGE_DECISION_ATTESTED " if receipt["kind"] == "CURATOR" \
-        else "KNOWLEDGE_MAINTENANCE_ATTESTED "
-    _require(sum(line.startswith(marker) for line in lines) == 1
-             and sum(line == expected for line in lines) == 1, "receipt_attestation")
+    _require(sum(line == expected for line in lines) == 1, "receipt_attestation")
 
 
 def authenticate_receipt(
@@ -1249,6 +1275,76 @@ def _receipt_from_comment(comment):
         return None
 
 
+def _iter_receipt_comments(endpoint, issue_number):
+    for page in range(1, MAX_RECEIPT_LOOKUP_PAGES + 1):
+        try:
+            comments = endpoint.find_comments(
+                issue_number, RECEIPT_MARKER, MAX_RECEIPT_LOOKUP, page,
+            )
+        except Exception:
+            raise ValueError("receipt_comments_unavailable") from None
+        if not isinstance(comments, list) or len(comments) > MAX_RECEIPT_LOOKUP:
+            raise ValueError("receipt_comments_unavailable")
+        yield from comments
+        if len(comments) < MAX_RECEIPT_LOOKUP:
+            return
+    raise ValueError("receipt_comments_incomplete")
+
+
+def _recover_matching_receipt(candidate, query_id, context, endpoint, authority, *, curator_only):
+    try:
+        _sha256(query_id, "receipt_recovery_id")
+        issue_number = authority["issue_number"]
+    except (ValueError, TypeError, KeyError):
+        return {"status": "UNAVAILABLE"}
+
+    saw_matching = False
+    authenticated = []
+    try:
+        comments = _iter_receipt_comments(endpoint, issue_number)
+        for comment in comments:
+            receipt = _receipt_from_comment(comment)
+            if not isinstance(receipt, dict):
+                continue
+            if curator_only and receipt.get("kind") != "CURATOR":
+                continue
+            key = "reservation_id" if receipt.get("kind") == "CURATOR" else "observation_id"
+            if receipt.get(key) != query_id:
+                continue
+            saw_matching = True
+            comment_id = comment.get("id") if isinstance(comment, dict) else None
+            if type(comment_id) is not int or comment_id <= 0:
+                continue
+            pointer = {
+                "issue_number": issue_number,
+                "comment_id": comment_id,
+                "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
+            }
+            try:
+                trusted = authenticate_receipt(
+                    pointer, candidate, context, endpoint, authority,
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                continue
+            authenticated.append((trusted, pointer))
+            if len(authenticated) > 1:
+                raise ValueError("duplicate_authenticated_receipts")
+    except ValueError as exc:
+        if str(exc) == "duplicate_authenticated_receipts":
+            raise
+        return {"status": "UNAVAILABLE"}
+    if authenticated:
+        receipt, pointer = authenticated[0]
+        return {
+            "status": "AUTHENTICATED",
+            "receipt": deepcopy(receipt),
+            "pointer": pointer,
+        }
+    return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}
+
+
 def recover_receipt(
     candidate: dict,
     reservation_or_observation_id: str,
@@ -1256,44 +1352,14 @@ def recover_receipt(
     endpoint: object,
     authority: dict,
 ) -> DecisionReceipt | MaintenanceReceipt | None:
-    """Find and authenticate at most 100 matching receipts; conflicting proof fails closed."""
-    try:
-        _sha256(reservation_or_observation_id, "receipt_recovery_id")
-        issue_number = authority["issue_number"]
-        comments = endpoint.find_comments(issue_number, RECEIPT_MARKER, MAX_RECEIPT_LOOKUP)
-    except Exception:
+    """Find and authenticate a bounded, complete set of matching receipt pages."""
+    result = _recover_matching_receipt(
+        candidate, reservation_or_observation_id, context, endpoint, authority,
+        curator_only=False,
+    )
+    if result["status"] != "AUTHENTICATED":
         return None
-    if not isinstance(comments, list) or len(comments) >= MAX_RECEIPT_LOOKUP:
-        return None
-    usable = []
-    for comment in comments:
-        receipt = _receipt_from_comment(comment)
-        if not isinstance(receipt, dict):
-            continue
-        key = "reservation_id" if receipt.get("kind") == "CURATOR" else "observation_id"
-        if receipt.get(key) != reservation_or_observation_id:
-            continue
-        comment_id = comment.get("id")
-        if type(comment_id) is not int or comment_id <= 0:
-            continue
-        pointer = {
-            "issue_number": issue_number,
-            "comment_id": comment_id,
-            "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
-        }
-        try:
-            trusted = authenticate_receipt(pointer, candidate, context, endpoint, authority)
-        except (ValueError, TypeError, KeyError):
-            continue
-        usable.append(trusted)
-    if not usable:
-        return None
-    if len(usable) > 1:
-        raise ValueError("duplicate_authenticated_receipts")
-    digests = {hashlib.sha256(_canonical_bytes(value)).hexdigest() for value in usable}
-    if len(digests) != 1:
-        raise ValueError("conflicting_authenticated_receipts")
-    return deepcopy(usable[0])
+    return result["receipt"]
 
 
 def recover_receipt_with_pointer(
@@ -1304,77 +1370,6 @@ def recover_receipt_with_pointer(
     authority: dict,
 ) -> dict:
     """Recover authenticated proof and distinguish API outages from unusable proof."""
-    try:
-        comments = endpoint.find_comments(
-            authority["issue_number"], RECEIPT_MARKER, MAX_RECEIPT_LOOKUP
-        )
-    except Exception:
-        return {"status": "UNAVAILABLE"}
-    if not isinstance(comments, list) or len(comments) >= MAX_RECEIPT_LOOKUP:
-        return {"status": "UNAVAILABLE"}
-    matching = []
-    for comment in comments:
-        receipt = _receipt_from_comment(comment)
-        if isinstance(receipt, dict) and receipt.get("kind") == "CURATOR" \
-                and receipt.get("reservation_id") == reservation_id:
-            matching.append((comment, receipt))
-    if not matching:
-        return {"status": "MISSING"}
-
-    try:
-        receipt = recover_receipt(candidate, reservation_id, context, endpoint, authority)
-    except (ValueError, TypeError, KeyError):
-        raise
-    if receipt is None:
-        recovered = []
-        for comment, published in matching:
-            comment_id = comment.get("id") if isinstance(comment, dict) else None
-            if type(comment_id) is not int or comment_id <= 0:
-                continue
-            pointer = {
-                "issue_number": authority["issue_number"],
-                "comment_id": comment_id,
-                "receipt_sha256": hashlib.sha256(_canonical_bytes(published)).hexdigest(),
-            }
-            try:
-                trusted = authenticate_receipt(pointer, candidate, context, endpoint, authority)
-            except (ValueError, TypeError, KeyError) as exc:
-                if str(exc).endswith("_unavailable"):
-                    return {"status": "UNAVAILABLE"}
-                continue
-            if trusted == published:
-                recovered.append((trusted, pointer))
-        if len(recovered) > 1:
-            raise ValueError("duplicate_authenticated_receipt_pointers")
-        if recovered:
-            return {
-                "status": "AUTHENTICATED",
-                "receipt": deepcopy(recovered[0][0]),
-                "pointer": recovered[0][1],
-            }
-        return {"status": "UNAUTHENTICATED"}
-
-    matches = []
-    for comment, published in matching:
-        if not isinstance(comment, dict):
-            continue
-        comment_id = comment.get("id")
-        if published != receipt or type(comment_id) is not int or comment_id <= 0:
-            continue
-        pointer = {
-            "issue_number": authority["issue_number"],
-            "comment_id": comment_id,
-            "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
-        }
-        try:
-            if authenticate_receipt(pointer, candidate, context, endpoint, authority) == receipt:
-                matches.append(pointer)
-        except (ValueError, TypeError, KeyError) as exc:
-            if str(exc).endswith("_unavailable"):
-                return {"status": "UNAVAILABLE"}
-            continue
-    if len(matches) != 1:
-        if len(matches) > 1:
-            raise ValueError("duplicate_authenticated_receipt_pointers")
-        return {"status": "UNAUTHENTICATED"}
-    return {"status": "AUTHENTICATED", "receipt": deepcopy(receipt), "pointer": matches[0]}
+    return _recover_matching_receipt(
+        candidate, reservation_id, context, endpoint, authority, curator_only=True,
+    )

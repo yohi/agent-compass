@@ -83,6 +83,12 @@ class Attempts(TypedDict):
     evidence: int
 
 
+class CurationProgress(TypedDict):
+    pending_operation: str | None
+    next_purpose: str | None
+    receipt_reservation_id: str | None
+
+
 class Candidate(TypedDict):
     schema_version: int
     candidate_id: str
@@ -100,6 +106,7 @@ class Candidate(TypedDict):
     state: str
     attempts: Attempts
     provenance: dict
+    curation_progress: CurationProgress
 
 
 class Revision(TypedDict):
@@ -119,6 +126,7 @@ class Revision(TypedDict):
     state: str
     attempts: Attempts
     provenance: dict
+    curation_progress: CurationProgress
 
 
 class CuratorDecision(TypedDict):
@@ -285,6 +293,12 @@ class KnowledgeState(TypedDict):
 
 
 _TOP_LEVEL_FIELDS = frozenset(Candidate.__annotations__)
+_LEGACY_TOP_LEVEL_FIELDS = _TOP_LEVEL_FIELDS - {"curation_progress"}
+_EMPTY_CURATION_PROGRESS = {
+    "pending_operation": None,
+    "next_purpose": None,
+    "receipt_reservation_id": None,
+}
 _EVIDENCE_FIELDS = frozenset({"source_id", "source_sha256", "locator"})
 _LOCATOR_FIELDS = frozenset({"unit", "start", "end", "excerpt_sha256"})
 _ATTEMPT_FIELDS = frozenset({"extraction", "curation", "recovery", "revision", "evidence"})
@@ -302,7 +316,7 @@ def _require(condition, code):
         raise ValueError(code)
 
 
-def _validate_json_value(value, *, depth=0):
+def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_items=1024):
     _require(depth <= 32, "json_depth")
     if value is None or type(value) in (bool, int):
         return
@@ -315,23 +329,34 @@ def _validate_json_value(value, *, depth=0):
         _require(not any(ord(char) < 32 and char not in "\n\r\t" for char in value), "control_character")
         return
     if isinstance(value, list):
-        _require(len(value) <= 1024, "list_size")
+        _require(len(value) <= max_list_items, "list_size")
         for item in value:
-            _validate_json_value(item, depth=depth + 1)
+            _validate_json_value(
+                item, depth=depth + 1,
+                max_object_items=max_object_items, max_list_items=max_list_items,
+            )
         return
     if isinstance(value, dict):
-        _require(len(value) <= 1024, "object_size")
+        _require(len(value) <= max_object_items, "object_size")
         for key, item in value.items():
             _require(isinstance(key, str), "object_key")
-            _validate_json_value(key, depth=depth + 1)
-            _validate_json_value(item, depth=depth + 1)
+            _validate_json_value(
+                key, depth=depth + 1,
+                max_object_items=max_object_items, max_list_items=max_list_items,
+            )
+            _validate_json_value(
+                item, depth=depth + 1,
+                max_object_items=max_object_items, max_list_items=max_list_items,
+            )
         return
     raise ValueError("unsupported_json_type")
 
 
-def canonical(value):
+def canonical(value, *, max_object_items=1024, max_list_items=1024):
     """Return compact UTF-8 JSON with stable key order and JSON-only values."""
-    _validate_json_value(value)
+    _validate_json_value(
+        value, max_object_items=max_object_items, max_list_items=max_list_items,
+    )
     try:
         return json.dumps(
             value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False
@@ -366,7 +391,11 @@ def _validate_payload(value, *, depth=0):
 
 def validate_candidate(value):
     """Validate and copy a version-1 candidate; unknown data is never passed through."""
-    _require(isinstance(value, dict) and set(value) == _TOP_LEVEL_FIELDS, "candidate_fields")
+    _require(
+        isinstance(value, dict)
+        and frozenset(value) in {_TOP_LEVEL_FIELDS, _LEGACY_TOP_LEVEL_FIELDS},
+        "candidate_fields",
+    )
     _validate_json_value(value)
     _require(type(value["schema_version"]) is int and value["schema_version"] == 1,
              "candidate_schema")
@@ -460,6 +489,39 @@ def validate_candidate(value):
             _require(item["source_sha256"] == source_hash, "evidence_source_mismatch")
 
     result = deepcopy(value)
+    progress = result.get("curation_progress", _EMPTY_CURATION_PROGRESS)
+    _require(
+        isinstance(progress, dict)
+        and set(progress) == {
+            "pending_operation", "next_purpose", "receipt_reservation_id",
+        },
+        "candidate_curation_progress",
+    )
+    _require(
+        progress["pending_operation"] in (None, "REVISE", "NEED_EVIDENCE")
+        and progress["next_purpose"] in (None, "confirmation", "evidence")
+        and (
+            progress["receipt_reservation_id"] is None
+            or isinstance(progress["receipt_reservation_id"], str)
+            and SHA256.fullmatch(progress["receipt_reservation_id"]) is not None
+        ),
+        "candidate_curation_progress",
+    )
+    if progress["pending_operation"] is None:
+        _require(
+            progress["receipt_reservation_id"] is None,
+            "candidate_curation_progress",
+        )
+    else:
+        expected_purpose = (
+            "confirmation" if progress["pending_operation"] == "REVISE" else "evidence"
+        )
+        _require(
+            progress["next_purpose"] == expected_purpose
+            and progress["receipt_reservation_id"] is not None,
+            "candidate_curation_progress",
+        )
+    result["curation_progress"] = deepcopy(progress)
     _require(len(canonical(result)) <= MAX_CANDIDATE_BYTES, "candidate_size")
     return result
 

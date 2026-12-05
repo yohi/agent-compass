@@ -338,7 +338,7 @@ def _endpoint_for(provider):
     return endpoint
 
 
-def _persist(store, candidate, expected_digest=None):
+def _persist(store, candidate, expected_digest=None, *, consume_reservation_id=None):
     head, state = store.load()
     candidate_id = candidate["candidate_id"]
     current = state["candidates"].get(candidate_id)
@@ -349,9 +349,18 @@ def _persist(store, candidate, expected_digest=None):
     if isinstance(current, dict):
         for field in updated["attempts"]:
             updated["attempts"][field] = max(updated["attempts"][field], current["attempts"][field])
-        if current["state"] in _TERMINAL_STATES | _NONCURATION_STATES \
-                and updated["state"] == "RECOVERABLE":
+        if current["state"] in _TERMINAL_STATES | _NONCURATION_STATES:
             updated["state"] = current["state"]
+    if consume_reservation_id is not None:
+        reservation = state["attempts"].get(consume_reservation_id)
+        _require(
+            isinstance(reservation, dict)
+            and reservation["candidate_id"] == candidate_id
+            and reservation["kind"] == "curator"
+            and reservation["status"] in {"RESERVED", "CONSUMED"},
+            "curator_reservation_consume",
+        )
+        reservation["status"] = "CONSUMED"
     state["candidates"][candidate_id] = updated
     store.commit(head, state)
     return deepcopy(updated)
@@ -398,6 +407,15 @@ def _reservation_records(state, candidate_id):
     return sorted(rows, key=lambda row: row["reserved_at"])
 
 
+def _curator_attempt_records(state, candidate_id):
+    rows = [
+        row for row in state["attempts"].values()
+        if row["candidate_id"] == candidate_id and row["kind"] == "curator"
+        and row["status"] in {"RESERVED", "CONSUMED"}
+    ]
+    return sorted(rows, key=lambda row: row["reserved_at"])
+
+
 def _save_result(store, candidate, state, reason=None, **details):
     candidate["state"] = state
     saved = _persist(store, candidate)
@@ -415,7 +433,8 @@ def _fetch_revision(candidate, fetch_evidence, requests, *, evidence_expansion):
     if evidence_expansion:
         _require(all(item in evidence for item in candidate["evidence"]),
                  "evidence_expansion_removed_prior")
-        _require(evidence != candidate["evidence"], "evidence_expansion_empty")
+        _require(any(item not in candidate["evidence"] for item in evidence),
+                 "evidence_expansion_empty")
         updated["revision"] = candidate["revision"] + 1
         updated["provenance"]["parent_revision_digest"] = revision_digest(candidate)
     else:
@@ -456,6 +475,8 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
     current = state["candidates"].get(candidate["candidate_id"])
     _require(isinstance(current, dict) and revision_digest(current) == expected_digest,
              "candidate_state_changed")
+    current = validate_candidate(current)
+    state["candidates"][candidate["candidate_id"]] = current
     now = clock()
     reservation = reserve(
         state,
@@ -472,11 +493,23 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         reason = reservation.get("reason", "quota_unavailable")
         if reason == "candidate_attempt_limit":
             return _save_result(store, candidate, "EXHAUSTED", reason)
-        candidate["state"] = "RECOVERABLE"
         state["candidates"][candidate["candidate_id"]]["state"] = "RECOVERABLE"
+        progress = state["candidates"][candidate["candidate_id"]]["curation_progress"]
+        if purpose in {"confirmation", "evidence"}:
+            if progress["next_purpose"] not in (None, purpose):
+                raise ValueError("curator_purpose_state")
+            progress["next_purpose"] = purpose
         store.commit(head, state)
-        return _result(candidate, "RECOVERABLE", "WAIT_QUOTA", wait_reason=reason)
+        return _result(
+            state["candidates"][candidate["candidate_id"]],
+            "RECOVERABLE", "WAIT_QUOTA", wait_reason=reason,
+        )
     state_candidate = state["candidates"][candidate["candidate_id"]]
+    progress = state_candidate["curation_progress"]
+    _require(progress["pending_operation"] is None, "curator_pending_operation")
+    if progress["next_purpose"] is not None:
+        _require(progress["next_purpose"] == purpose, "curator_purpose_state")
+        progress["next_purpose"] = None
     if technical_retry:
         state_candidate["attempts"]["recovery"] = min(4, state_candidate["attempts"]["recovery"] + 1)
     state_candidate["state"] = "RECOVERABLE"
@@ -563,9 +596,20 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             return _result(working, "OWNER_REQUIRED", "candidate_not_validated")
 
     head, state = store.load()
-    receipts = []
     endpoint = _endpoint_for(provider)
-    for attempt in _reservation_records(state, working["candidate_id"]):
+    progress = working["curation_progress"]
+    reservations = _reservation_records(state, working["candidate_id"])
+    if progress["pending_operation"] is not None:
+        pending_reservation_id = progress["receipt_reservation_id"]
+        reservations = [
+            row for row in reservations if row["reservation_id"] == pending_reservation_id
+        ]
+        if not reservations:
+            return _save_result(
+                store, working, "OWNER_REQUIRED", "pending_operation_reservation_missing",
+            )
+    receipts = []
+    for attempt in reservations:
         attempt_context = {**normalized_context, "reservation_id": attempt["reservation_id"]}
         try:
             recovered = recover_receipt_with_pointer(
@@ -579,59 +623,156 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             receipts.append(recovered)
     if len(receipts) > 1:
         return _save_result(store, working, "OWNER_REQUIRED", "multiple_authenticated_receipts")
+    if progress["pending_operation"] is not None and not receipts:
+        return _save_result(
+            store, working, "RECOVERABLE", "pending_operation_receipt_unavailable",
+        )
     if receipts:
         recovered = receipts[0]
         receipt, pointer = recovered["receipt"], recovered["pointer"]
+        reservation_id = receipt["reservation_id"]
+        if progress["pending_operation"] is not None \
+                and progress["receipt_reservation_id"] != reservation_id:
+            return _save_result(
+                store, working, "OWNER_REQUIRED", "pending_operation_receipt_mismatch",
+            )
+        if working["state"] in _TERMINAL_STATES | _NONCURATION_STATES:
+            saved = _persist(
+                store, working, revision_digest(working),
+                consume_reservation_id=reservation_id,
+            )
+            return _result(
+                saved, saved["state"], receipt=receipt, pointer=pointer,
+                authenticated=True, decision=receipt,
+            )
         advanced = _apply_authenticated(working, receipt, pointer)
         if advanced["state"] != "RECOVERABLE" or receipt["verdict"] not in {"REVISE", "NEED_EVIDENCE"}:
-            saved = _persist(store, advanced, revision_digest(working))
+            saved = _persist(
+                store, advanced, revision_digest(working),
+                consume_reservation_id=reservation_id,
+            )
             return _result(
                 saved, saved["state"], receipt=receipt, pointer=pointer,
                 authenticated=True, decision=receipt,
             )
         if receipt["semantic_risk"] == SemanticRisk.HIGH:
-            saved = _persist(store, advanced, revision_digest(working))
+            saved = _persist(
+                store, advanced, revision_digest(working),
+                consume_reservation_id=reservation_id,
+            )
             return _result(saved, saved["state"], receipt=receipt, pointer=pointer,
                            authenticated=True, decision=receipt)
         if receipt["verdict"] == "REVISE":
-            if working["attempts"]["revision"] >= 1:
-                return _save_result(store, working, "OWNER_REQUIRED", "revision_limit")
-            revision_attempt = deepcopy(working)
-            revision_attempt["attempts"]["revision"] += 1
-            revision_attempt["state"] = "RECOVERABLE"
-            _persist(store, revision_attempt, revision_digest(working))
+            if progress["pending_operation"] not in (None, "REVISE"):
+                return _save_result(
+                    store, working, "OWNER_REQUIRED", "pending_operation_type_mismatch",
+                )
+            if progress["pending_operation"] is None:
+                if working["attempts"]["revision"] >= 1:
+                    advanced["state"] = "OWNER_REQUIRED"
+                    saved = _persist(
+                        store, advanced, revision_digest(working),
+                        consume_reservation_id=reservation_id,
+                    )
+                    return _result(saved, saved["state"], "revision_limit")
+                revision_attempt = deepcopy(working)
+                revision_attempt["attempts"]["revision"] += 1
+                revision_attempt["state"] = "RECOVERABLE"
+                revision_attempt["curation_progress"] = {
+                    "pending_operation": "REVISE",
+                    "next_purpose": "confirmation",
+                    "receipt_reservation_id": reservation_id,
+                }
+                revision_attempt = _persist(
+                    store, revision_attempt, revision_digest(working),
+                )
+            else:
+                revision_attempt = working
             revised = validate_candidate(receipt["revision_or_null"])
             revised["attempts"] = deepcopy(revision_attempt["attempts"])
             revised["state"] = "RECOVERABLE"
+            revised["curation_progress"] = deepcopy(
+                revision_attempt["curation_progress"],
+            )
             try:
                 revised, next_context, prompt_context = _fetch_revision(
                     revised, fetch_evidence, [], evidence_expansion=False,
                 )
             except Exception:
-                return _save_result(
-                    store, revision_attempt, "RECOVERABLE", "revision_evidence_unavailable",
+                return _result(
+                    revision_attempt, "RECOVERABLE", "revision_evidence_unavailable",
                 )
             revised["state"] = "RECOVERABLE"
-            _persist(store, revised, revision_digest(working))
+            revised["curation_progress"] = {
+                "pending_operation": None,
+                "next_purpose": "confirmation",
+                "receipt_reservation_id": None,
+            }
+            revised = _persist(
+                store, revised, revision_digest(working),
+                consume_reservation_id=reservation_id,
+            )
             return _infer_one(
                 revised, next_context, "confirmation", store, provider, clock, authority,
                 prompt_context=prompt_context,
             )
-        if working["attempts"]["evidence"] >= 1:
-            return _save_result(store, working, "OWNER_REQUIRED", "evidence_expansion_limit")
-        expansion_attempt = deepcopy(working)
-        expansion_attempt["attempts"]["evidence"] += 1
-        expansion_attempt["state"] = "RECOVERABLE"
-        _persist(store, expansion_attempt, revision_digest(working))
+        if progress["pending_operation"] not in (None, "NEED_EVIDENCE"):
+            return _save_result(
+                store, working, "OWNER_REQUIRED", "pending_operation_type_mismatch",
+            )
+        if progress["pending_operation"] is None and working["attempts"]["evidence"] >= 1:
+            advanced["state"] = "OWNER_REQUIRED"
+            saved = _persist(
+                store, advanced, revision_digest(working),
+                consume_reservation_id=reservation_id,
+            )
+            return _result(saved, saved["state"], "evidence_expansion_limit")
+        if progress["pending_operation"] is None:
+            expansion_attempt = deepcopy(working)
+            expansion_attempt["attempts"]["evidence"] += 1
+            expansion_attempt["state"] = "RECOVERABLE"
+            expansion_attempt["curation_progress"] = {
+                "pending_operation": "NEED_EVIDENCE",
+                "next_purpose": "evidence",
+                "receipt_reservation_id": reservation_id,
+            }
+            expansion_attempt = _persist(
+                store, expansion_attempt, revision_digest(working),
+            )
+        else:
+            expansion_attempt = working
         try:
             expanded, next_context, prompt_context = _fetch_revision(
                 expansion_attempt, fetch_evidence, receipt["evidence_requests"],
                 evidence_expansion=True,
             )
-        except Exception:
-            return _save_result(store, working, "RECOVERABLE", "evidence_expansion_unavailable")
+        except Exception as exc:
+            if str(exc) in {"evidence_expansion_empty", "evidence_expansion_removed_prior"}:
+                held = deepcopy(expansion_attempt)
+                held["state"] = "OWNER_REQUIRED"
+                held["curation_progress"] = {
+                    "pending_operation": None,
+                    "next_purpose": None,
+                    "receipt_reservation_id": None,
+                }
+                saved = _persist(
+                    store, held, revision_digest(working),
+                    consume_reservation_id=reservation_id,
+                )
+                return _result(saved, saved["state"], str(exc))
+            return _result(
+                expansion_attempt, "RECOVERABLE", "evidence_expansion_unavailable",
+            )
         expanded["state"] = "RECOVERABLE"
-        _persist(store, expanded, revision_digest(working))
+        expanded["curation_progress"] = {
+            "pending_operation": None,
+            "next_purpose": "evidence",
+            "receipt_reservation_id": None,
+        }
+        expanded = _persist(
+            store, expanded, revision_digest(working),
+            consume_reservation_id=reservation_id,
+        )
         return _infer_one(
             expanded, next_context, "evidence", store, provider, clock, authority,
             prompt_context=prompt_context,
@@ -642,20 +783,29 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
     if working["state"] in _NONCURATION_STATES:
         return _save_result(store, working, "RECOVERABLE", "authenticated_receipt_unavailable")
 
-    attempts = _reservation_records(state, working["candidate_id"])
+    if progress["pending_operation"] is not None:
+        return _save_result(
+            store, working, "RECOVERABLE", "pending_operation_receipt_unavailable",
+        )
+    attempts = _curator_attempt_records(state, working["candidate_id"])
     last_purpose = attempts[-1]["purpose"] if attempts else None
-    if working["attempts"]["revision"] > 0:
+    if progress["next_purpose"] is not None:
+        next_purpose = progress["next_purpose"]
+    elif working["attempts"]["revision"] > 0:
         next_purpose = "confirmation"
     elif working["attempts"]["evidence"] > 0:
         next_purpose = "evidence"
     else:
         next_purpose = "initial"
-    if last_purpose is not None and last_purpose == next_purpose:
+    previous_purposes = {row["purpose"] for row in attempts}
+    if last_purpose == next_purpose:
         if working["attempts"]["recovery"] >= 1:
             return _save_result(store, working, "EXHAUSTED", "attestation_recovery_exhausted")
         next_purpose = "technical"
-    elif last_purpose == "technical":
-        return _save_result(store, working, "EXHAUSTED", "technical_recovery_exhausted")
+    elif last_purpose == "technical" and next_purpose in previous_purposes:
+        if working["attempts"]["recovery"] >= 1:
+            return _save_result(store, working, "EXHAUSTED", "technical_recovery_exhausted")
+        next_purpose = "technical"
     return _infer_one(
         working, normalized_context, next_purpose, store, provider, clock, authority,
         technical_retry=next_purpose == "technical",
