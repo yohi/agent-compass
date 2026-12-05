@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 45499,
+  "identity": "9c18304cd9b7f05737bbfdf833d98fe296cd05b48cda13338b653ce5c776d6b5",
+  "model": "gemini-3.8-flash",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 12095,
+        "chunk_normalized_line": 105,
+        "quote_length": 108,
+        "quote_sha256": "a794207b2c35d2643bd23fae75aecbef5ff84e6e644385792d839ac0f2f18dcc"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "delegation",
+        "en": "Add explicit guidance specifying when subagents are and are not warranted when observing excessive subagent delegation.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "サブエージェントの過剰な起動が見られる場合は、委譲すべき状況と直接作業すべき状況をプロンプトで明示的に指示する。",
+        "local_eval": "not_verified",
+        "reason": "Documentation highlights that models like Claude Opus 4.6 tend to overuse subagents for simple tasks unless guided by explicit boundaries.",
+        "scope": "Agent orchestration for Claude models that delegate frequently to subagents.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 5556,
+        "chunk_normalized_line": 60,
+        "quote_length": 107,
+        "quote_sha256": "f3512cd0fb7fcd397fb4693b00b9396dcfcddc09f0dc223b4968918145134071"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "security",
+        "en": "Prompt Claude Opus 4.6 to seek confirmation before performing hard-to-reverse, destructive, or shared-system actions.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "Claude Opus 4.6に対して、不可逆な操作、破壊的な操作、または共有システムに影響する操作の実行前に確認を求めるプロンプト指示を追加する。",
+        "local_eval": "not_verified",
+        "reason": "Anthropic advises adding confirmation prompts for Claude Opus 4.6 to avoid unintended destructive or difficult-to-reverse actions.",
+        "scope": "Autonomy and safety prompting for Claude Opus 4.6 agents.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 627,
+        "chunk_normalized_line": 3,
+        "quote_length": 81,
+        "quote_sha256": "a38e9bc5f820c2c2cd499a40948bb1685ce96312eca159213faa87c9fa399eba"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "context",
+        "en": "Notify Claude in the prompt if using an agent harness that compacts or saves context so it does not stop tasks early near context limits.",
+        "evidence": [
+          "claude-prompting"
+        ],
+        "ja": "コンテキストの圧縮や外部保存を行うエージェントハーネスでは、上限接近によるタスク中断を防ぐためその挙動をプロンプトでClaudeに伝える。",
+        "local_eval": "not_verified",
+        "reason": "Claude may naturally attempt to wrap up tasks prematurely near context limits unless informed that context compaction enables continued work.",
+        "scope": "Prompt configuration for agent harnesses supporting context compaction or state saving.",
+        "status": "candidate",
+        "target": "claude"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "b98b935e810ad8999ba5839a285b24fc69fb84ff1aaf79211e85a4c9acb8c71b",
+  "source_id": "claude-prompting",
+  "source_sha256": "c15a4b48fc888cb18646e0f37a0a03f62e818a4c1e1adead01de4c8d7643abe5",
+  "source_url": "https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/claude-prompting-best-practices"
+}
