@@ -39,6 +39,30 @@ class SiteTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 build_site.build(dest)
 
+    def test_history_dependent_workflows_fetch_complete_git_history(self):
+        workflows = (
+            "validate.yml",
+            "monitor.yml",
+            "maintenance.yml",
+            "advisory.yml",
+            "pilot.yml",
+            "portal-health.yml",
+            "adopt.yml",
+            "auto-adopt.yml",
+            "register.yml",
+            "validate-adoption.yml",
+        )
+        for name in workflows:
+            with self.subTest(workflow=name):
+                text = (build_site.ROOT / ".github/workflows" / name).read_text(
+                    encoding="utf-8",
+                )
+                self.assertIn("      - uses: actions/checkout@", text)
+                checkout_step = text.split(
+                    "      - uses: actions/checkout@", 1,
+                )[1].split("\n      - ", 1)[0]
+                self.assertRegex(checkout_step, r"(?m)^\s+fetch-depth:\s*0$")
+
     def test_changelog_metadata_manifest_and_full_pages_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "site"
