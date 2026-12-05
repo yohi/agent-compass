@@ -1,13 +1,15 @@
 import copy
 import hashlib
+import json
 import unittest
 
 import compass
 import knowledge_domains
+import model_selection
 from knowledge_policy import assess
 from knowledge_state import _expected_attestation, _validate_receipt
 from knowledge_types import canonical
-from knowledge_pipeline_fixtures import make_curator_result
+from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
 
 
 TODAY = "2026-12-04"
@@ -209,6 +211,32 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             ["expired", "due"],
         )
 
+    def test_expired_source_precedes_changed_only_observation(self):
+        expired = source_row("expired", expires="2026-12-03")
+        due = source_row("due-priority", expires="2026-12-09")
+        changed = source_row("changed", expires="2027-03-04")
+
+        selected = knowledge_domains.select_revalidation(
+            [changed, due, expired],
+            [],
+            [{"source_id": "changed", "kind": "changed"}],
+            TODAY,
+        )
+
+        self.assertEqual(
+            [item["source_id"] for item in selected],
+            ["expired", "due-priority", "changed"],
+        )
+        protected = source_row("unavailable", state="UNAVAILABLE")
+        constrained = knowledge_domains.select_revalidation(
+            [changed, protected],
+            [],
+            [{"source_id": "changed", "kind": "changed"}],
+            TODAY,
+            limit=1,
+        )
+        self.assertEqual(constrained[0]["source_id"], "unavailable")
+
     def test_due_selection_is_fair_and_never_repeats_a_source(self):
         urgent = [
             source_row(f"urgent-{index:02}", state="UNAVAILABLE",
@@ -388,6 +416,35 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             policy_context,
         )
         self.assertEqual(result["disposition"], "READY")
+
+    def test_outage_suppresses_only_active_evidence_and_preserves_last_good_data(self):
+        source = source_row(state="STALE", expires="2026-12-11")
+        active = evidence_row(source, "MS-ACTIVE", state="ACTIVE")
+        stale = evidence_row(source, "MS-STALE", state="STALE")
+
+        entries = knowledge_domains.observe_source(
+            source,
+            fetched("UNAVAILABLE", source, None, error="timeout"),
+            context_for(source, [active, stale]),
+            TODAY,
+        )
+
+        evidence_entries = [
+            item["candidate"] for item in entries
+            if item["candidate"]["type"] == "SELECTION_EVIDENCE_UPDATE"
+        ]
+        self.assertEqual(len(evidence_entries), 1)
+        self.assertEqual(
+            evidence_entries[0]["expected_record_digest"], digest(active),
+        )
+        self.assertEqual(evidence_entries[0]["proposed"]["state"], "UNAVAILABLE")
+        source_candidate = next(
+            item["candidate"] for item in entries
+            if item["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        self.assertEqual(source_candidate["source_sha256"], CONTENT_SHA)
+        for field in ("content_sha256", "checked", "inspected", "expires"):
+            self.assertNotIn(field, source_candidate["proposed"])
 
     def test_protective_source_suppression_does_not_require_prior_receipt(self):
         source = source_row()
@@ -594,22 +651,92 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
                 "record_sha256": digest(evidence[0]),
                 "policy_identity": context["policy_identity"],
                 "prior_decision_pointer": copy.deepcopy(POINTER),
-            }
+            },
+            source["id"]: {
+                "status": "MERGED",
+                "ancestor": True,
+                "merge_sha": "b" * 40,
+                "source_sha256": CONTENT_SHA,
+                "record_sha256": digest(source),
+                "policy_identity": context["policy_identity"],
+                "prior_decision_pointer": copy.deepcopy(POINTER),
+            },
         }
 
         merged = knowledge_domains.observe_source(
             source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
         )
         context["canonical_admissions"]["MS-001"]["status"] = "PREPARED"
+        context["canonical_admissions"].pop(source["id"])
         prepared = knowledge_domains.observe_source(
             source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
         )
 
-        self.assertIn("REFRESH", {item["candidate"]["operation_kind"] for item in merged})
+        self.assertEqual(
+            {
+                item["candidate"]["type"]: item["candidate"]["operation_kind"]
+                for item in merged
+            },
+            {
+                "SOURCE_UPDATE": "REFRESH",
+                "SELECTION_EVIDENCE_UPDATE": "REFRESH",
+            },
+        )
         self.assertNotIn(
             "REFRESH", {item["candidate"]["operation_kind"] for item in prepared}
         )
         self.assertIn("SEMANTIC", {item["candidate"]["operation_kind"] for item in prepared})
+
+    def test_expired_receipt_log_never_emits_evidence_only_refresh(self):
+        source = source_row()
+        evidence = [evidence_row(source)]
+        context = context_for(source, evidence)
+        context["receipt_log_status"] = "EXPIRED"
+        context["source_decision_pointers"] = {}
+        context["canonical_admissions"] = {
+            "MS-001": {
+                "status": "MERGED",
+                "ancestor": True,
+                "merge_sha": "a" * 40,
+                "source_sha256": CONTENT_SHA,
+                "record_sha256": digest(evidence[0]),
+                "policy_identity": context["policy_identity"],
+                "prior_decision_pointer": copy.deepcopy(POINTER),
+            },
+        }
+
+        entries = knowledge_domains.observe_source(
+            source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
+        )
+
+        evidence_refreshes = [
+            item for item in entries
+            if item["candidate"]["type"] == "SELECTION_EVIDENCE_UPDATE"
+            and item["candidate"]["operation_kind"] == "REFRESH"
+        ]
+        self.assertEqual(evidence_refreshes, [])
+
+    def test_no_locator_fetch_failure_still_creates_protective_source_suppression(self):
+        source = source_row()
+        context = context_for(source, [])
+        context["source_decision_pointers"] = {}
+
+        entries = knowledge_domains.observe_source(
+            source, fetched("UNAVAILABLE", source, None, error="timeout"),
+            context, TODAY,
+        )
+
+        source_candidate = next(
+            item["candidate"] for item in entries
+            if item["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        self.assertEqual(source_candidate["operation_kind"], "SUPPRESS")
+        self.assertIsNone(source_candidate["source_sha256"])
+        self.assertEqual(source_candidate["evidence"], [])
+        self.assertEqual(source_candidate["proposed"]["verification_state"], "UNAVAILABLE")
+        self.assertNotIn("content_sha256", source_candidate["proposed"])
+        self.assertNotIn("inspected", source_candidate["proposed"])
+        self.assertNotIn("expires", source_candidate["proposed"])
 
     def test_maintenance_receipt_is_exact_authenticated_kind_and_attestation(self):
         source = source_row()
@@ -735,6 +862,105 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
 
         self.assertEqual(result["disposition"], "READY")
         self.assertEqual(result["reason"], "authenticated_adopt")
+
+    def test_confirmed_source_update_records_observed_hash_as_stale(self):
+        selection_registry = model_selection.load()
+        selection_source = next(
+            row for row in selection_registry["sources"]
+            if row["id"] == "openai-selection"
+        )
+        selection_evidence = next(
+            row for row in selection_registry["evidence"]
+            if row["source"] == selection_source["id"]
+        )
+        old_hash = CONTENT_SHA
+        selection_source.update({
+            "verification_state": "ACTIVE",
+            "content_sha256": old_hash,
+            "inspected": "2026-09-05",
+            "expires": "2026-12-04",
+            "last_attempt_at": "2026-09-05T00:00:00Z",
+            "last_error": None,
+        })
+        selection_evidence.update({
+            "state": "ACTIVE",
+            "state_reason": None,
+            "reviewed": selection_source["inspected"],
+            "source_sha256": old_hash,
+            "evidence_locator": {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(CONTENT),
+                "excerpt_sha256": old_hash,
+            },
+        })
+        source = {
+            **copy.deepcopy(selection_source),
+            "target": "codex",
+            "checked": selection_source["inspected"],
+            "format": "html",
+        }
+        changed_content = CONTENT + " Updated official source content."
+        observed = context_for(source, [selection_evidence])
+        entries = knowledge_domains.observe_source(
+            source, fetched("VERIFIED_CHANGED", source, changed_content),
+            observed, TODAY,
+        )
+        candidate = next(
+            item["candidate"] for item in entries
+            if item["candidate"]["operation_kind"] == "SEMANTIC"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        content_sha = hashlib.sha256(changed_content.encode()).hexdigest()
+        assessment_context = {
+            "verified_evidence": copy.deepcopy(candidate["evidence"]),
+            "evidence_digest": digest(candidate["evidence"]),
+            "context_digest": observed["context_digest"],
+            "policy_identity": observed["policy_identity"],
+            "master_sha": observed["master_sha"],
+            "workflow_blob_sha": observed["workflow_blob_sha"],
+            "control_epoch": observed["control_epoch"],
+            "sources": {source["id"]: copy.deepcopy(source)},
+            "targets": make_shared_context()["targets"],
+            "source_snapshots": {
+                source["id"]: {
+                    "final_url": source["url"],
+                    "normalized_content": changed_content,
+                    "complete": True,
+                    "sha256": content_sha,
+                },
+            },
+        }
+        receipt = make_curator_result(candidate, assessment_context)
+        assessment = assess(candidate, receipt, assessment_context)
+        self.assertEqual(assessment["disposition"], "READY", assessment)
+        planning = {
+            "selection_registry": selection_registry,
+            "receipts": {candidate["candidate_id"]: receipt},
+            "candidate_contexts": {
+                candidate["candidate_id"]: assessment_context,
+            },
+            "today_utc": TODAY,
+        }
+
+        files = knowledge_domains.plan_selection(candidate, planning)
+
+        updated = json.loads(files["registry/model-selection.json"])
+        updated_source = next(
+            row for row in updated["sources"] if row["id"] == source["id"]
+        )
+        self.assertEqual(updated_source["content_sha256"], content_sha)
+        self.assertEqual(updated_source["verification_state"], "STALE")
+        self.assertEqual(updated_source["inspected"], "2026-09-05")
+        self.assertEqual(updated_source["expires"], "2026-12-04")
+        updated_evidence = next(
+            row for row in updated["evidence"] if row["id"] == selection_evidence["id"]
+        )
+        self.assertEqual(updated_evidence["state"], "STALE")
+        self.assertEqual(updated_evidence["state_reason"], "verified_changed")
+        self.assertEqual(updated_evidence["reviewed"], selection_evidence["reviewed"])
+        self.assertEqual(updated_evidence["source_sha256"], old_hash)
 
     def test_related_conflict_holds_semantic_source_update(self):
         source = source_row()

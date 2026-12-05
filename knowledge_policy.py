@@ -357,6 +357,7 @@ def _practice_shape(candidate, policy):
     kind = candidate["type"]
     if kind == "PRACTICE_RETIRE":
         if set(proposed) != {"practice_id", "status"} \
+                or not isinstance(proposed.get("status"), str) \
                 or proposed.get("status") not in {"deprecated", "superseded"}:
             return "retirement_shape"
         return None
@@ -368,9 +369,12 @@ def _practice_shape(candidate, policy):
     if kind == "PRACTICE_ADD" and "practice_id" in proposed \
             or kind == "PRACTICE_UPDATE" and "practice_id" not in proposed:
         return "practice_identity_shape"
-    if proposed["status"] not in {"recommended", "conditional", "discouraged"}:
+    if not isinstance(proposed["status"], str) \
+            or proposed["status"] not in {"recommended", "conditional", "discouraged"}:
         return "practice_status"
     category = proposed["category"]
+    if not isinstance(category, str):
+        return "practice_category"
     placement = policy["category_placements"].get(category)
     if placement is None:
         return "practice_category"
@@ -445,6 +449,11 @@ def _maintenance_assessment(candidate, receipt, context, policy):
 
     fetch_status = receipt.get("fetch_status")
     if operation == "SUPPRESS":
+        if "reviewed" in proposed:
+            return _result(
+                candidate["risk"], "OWNER_REQUIRED",
+                "maintenance_suppression_reviewed",
+            )
         state_field = "verification_state" if source_update else "state"
         state = proposed.get(state_field)
         allowed_states = {
@@ -456,7 +465,8 @@ def _maintenance_assessment(candidate, receipt, context, policy):
             "WITHDRAWN": {"WITHDRAWN", "SUPPRESSED"},
             "SUPPRESSED": {"SUPPRESSED"},
         }
-        if state not in allowed_states.get(fetch_status, set()):
+        if not isinstance(state, str) \
+                or state not in allowed_states.get(fetch_status, set()):
             return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_suppression_unverified")
         if source_update:
             if state == "WITHDRAWN" and fetch_status not in {

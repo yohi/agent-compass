@@ -86,7 +86,7 @@ class KnowledgePolicyTests(unittest.TestCase):
             kind="SELECTION_EVIDENCE_UPDATE",
             operation_kind="SUPPRESS",
         )
-        candidate["proposed"] = {"state": "UNAVAILABLE", "reviewed": "2026-12-04"}
+        candidate["proposed"] = {"state": "UNAVAILABLE"}
         context = make_context(candidate)
         receipt = _maintenance_result(candidate, context, operation="SUPPRESS")
         self.assertEqual(assess(candidate, receipt, context)["disposition"], "READY")
@@ -155,6 +155,85 @@ class KnowledgePolicyTests(unittest.TestCase):
                 receipt = _maintenance_result(candidate, context, operation="REFRESH")
                 result = assess(candidate, receipt, context)
                 self.assertNotEqual(result["disposition"], "READY")
+
+    def test_failed_suppression_cannot_advance_reviewed_date(self):
+        candidate = make_candidate(
+            kind="SELECTION_EVIDENCE_UPDATE",
+            operation_kind="SUPPRESS",
+        )
+        candidate["proposed"] = {
+            "state": "UNAVAILABLE",
+            "reviewed": "2026-12-04",
+        }
+        context = make_context(candidate)
+        receipt = _maintenance_result(candidate, context, operation="SUPPRESS")
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
+
+    def test_non_string_maintenance_status_is_held_without_type_error(self):
+        candidate = make_candidate(
+            kind="SELECTION_EVIDENCE_UPDATE",
+            operation_kind="SUPPRESS",
+        )
+        candidate["proposed"] = {"state": []}
+        context = make_context(candidate)
+        receipt = _maintenance_result(candidate, context, operation="SUPPRESS")
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
+
+    def test_suppressed_status_returns_a_fixed_policy_reason(self):
+        candidate = make_candidate(
+            kind="SELECTION_EVIDENCE_UPDATE",
+            operation_kind="SUPPRESS",
+        )
+        candidate["proposed"] = {"state": "SUPPRESSED"}
+        context = make_context(candidate)
+        receipt = _maintenance_result(candidate, context, operation="SUPPRESS")
+        receipt["decision"]["fetch_status"] = "SUPPRESSED"
+        receipt["decision"]["reason"] = "untrusted free-form transport detail"
+        receipt["pointer"]["receipt_sha256"] = digest(canonical(receipt["decision"]))
+
+        result = assess(candidate, receipt, context)
+
+        self.assertEqual(result["disposition"], "READY")
+        self.assertEqual(result["reason"], "verified_suppression")
+
+    def test_non_string_practice_status_is_held_without_type_error(self):
+        candidate = copy.deepcopy(self.candidate)
+        candidate["proposed"]["status"] = []
+        context = make_context(candidate)
+        receipt = make_curator_result(candidate, context)
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
+
+    def test_non_object_selection_model_record_is_held(self):
+        import model_selection
+
+        model_id = model_selection.load()["models"][0]["id"]
+        candidate = make_candidate(
+            candidate_id="a" * 64,
+            kind="SELECTION_EVIDENCE_ADD",
+            target=model_id,
+        )
+        candidate["proposed"] = {
+            "model_record": [],
+            "source_record": {},
+            "evidence_record": {},
+        }
+        context = make_context(candidate)
+        context["sources"][candidate["source_id"]]["target"] = model_id
+        receipt = make_curator_result(candidate, context)
+        context["selection_registry"] = model_selection.load()
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
 
 
 def _maintenance_result(candidate, context, *, operation):

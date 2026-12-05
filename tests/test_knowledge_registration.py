@@ -404,13 +404,19 @@ class KnowledgeRegistrationTests(unittest.TestCase):
                     )
 
     def test_discovery_rejects_out_of_scope_and_cross_publisher_links(self):
-        escaped = index_observation(self.index)
+        escaped_url = "https://aistudio.google.com/account/settings"
+        escaped = index_observation(
+            self.index, text=f"An escaped path is linked here: {escaped_url}",
+        )
         escaped["candidates"] = [
-            ("link", "https://aistudio.google.com/account/settings"),
+            ("link", escaped_url),
         ]
-        cross_publisher = index_observation(self.index)
+        cross_publisher_url = "https://evil.example.test/docs/models/gemini-fixture-999"
+        cross_publisher = index_observation(
+            self.index, text=f"A cross-publisher link appears here: {cross_publisher_url}",
+        )
         cross_publisher["candidates"] = [
-            ("link", "https://evil.example.test/docs/models/gemini-fixture-999"),
+            ("link", cross_publisher_url),
         ]
 
         for observation in (escaped, cross_publisher):
@@ -419,6 +425,62 @@ class KnowledgeRegistrationTests(unittest.TestCase):
                     self.indexes, [observation], self.canonical,
                 )
                 self.assertEqual(result, [])
+
+        in_scope = index_observation(
+            self.index, text=f"The official model page is linked here: {LINK}",
+        )
+        in_scope["candidates"] = [("link", LINK)]
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [in_scope], self.canonical,
+        )
+        self.assertEqual(
+            [item["proposed"]["source_url"] for item in candidates
+             if item["type"] == "SOURCE_REGISTER"],
+            [LINK],
+        )
+
+    def test_verified_href_survives_when_normalized_text_omits_url(self):
+        text = (
+            f"{MODEL} appears in the official model catalog. "
+            "Its documentation page is linked from this verified index."
+        )
+        observed = index_observation(self.index, text=text)
+        observed["candidates"] = [("link", LINK)]
+
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+
+        source = next(
+            item for item in candidates if item["type"] == "SOURCE_REGISTER"
+        )
+        self.assertEqual(source["proposed"]["source_url"], LINK)
+        locator = source["evidence"][0]["locator"]
+        excerpt = text[locator["start"]:locator["end"]]
+        self.assertTrue(excerpt)
+        self.assertNotIn(LINK, excerpt)
+
+    def test_dotted_model_id_keeps_its_explicit_lifecycle(self):
+        model_id = "gemini-2.5-pro"
+        self.canonical["targets"][model_id] = {
+            "id": model_id,
+            "kind": "model",
+            "name": "Gemini 2.5 Pro",
+        }
+        indexes = discovery.load_indexes(self.canonical["targets"])
+        text = f"{model_id} is generally available in this official catalog."
+        observed = index_observation(indexes[INDEX_ID], text=text)
+        observed["candidates"] = [("model-mention", model_id)]
+
+        candidates = knowledge_domains.discover_candidates(
+            {INDEX_ID: indexes[INDEX_ID]}, [observed], self.canonical,
+        )
+
+        lifecycle = next(
+            item for item in candidates
+            if item["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        self.assertEqual(lifecycle["proposed"]["lifecycle"], "generally-available")
 
     def test_explicit_scoped_lifecycle_becomes_candidate_only_for_known_model(self):
         self.canonical["targets"][MODEL] = {

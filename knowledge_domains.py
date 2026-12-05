@@ -170,12 +170,16 @@ def _registration_candidate(
     evidence_quote=None,
 ):
     quote = evidence_quote or value
+    if kind == "SOURCE_REGISTER" and value not in text:
+        quote = text[:150]
+        words = list(re.finditer(r"\S+", quote))
+        if len(words) > 20:
+            quote = quote[:words[19].end()]
     start = text.find(quote)
     if start < 0:
         return None
     end = start + len(quote)
-    if kind == "SOURCE_REGISTER" and value not in quote \
-            or kind != "SOURCE_REGISTER" \
+    if kind != "SOURCE_REGISTER" \
             and not registration.literal_model(quote, value):
         return None
     source_hash = observation["sha256"]
@@ -247,15 +251,14 @@ def _registration_candidate(
 
 
 def _explicit_lifecycle(text, model):
-    sentence_pattern = re.compile(r"[^.!?\n]+(?:[.!?]+|$)")
     markers = (
         ("generally-available", re.compile(r"\bgenerally available\b|\bGA\b", re.I)),
         ("deprecated", re.compile(r"\bdeprecated\b", re.I)),
         ("retired", re.compile(r"\bretired\b", re.I)),
         ("preview", re.compile(r"\bpreview\b", re.I)),
     )
-    for match in sentence_pattern.finditer(text):
-        sentence = match.group().strip()
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
+        sentence = sentence.strip()
         if not registration.literal_model(sentence, model):
             continue
         states = [state for state, marker in markers if marker.search(sentence)]
@@ -331,7 +334,6 @@ def discover_candidates(indexes: dict, observations: list[dict], canonical: dict
             value for kind, value in pairs
             if kind == "link"
             and discovery.candidate_url(value, index["url"], index) == value
-            and re.search(re.escape(value), text)
         }
         source_candidates = {}
         target = targets.get(index["target"])
@@ -719,7 +721,7 @@ def select_revalidation(
         if isinstance(row, dict) and isinstance(row.get("source"), str):
             evidence_by_source.setdefault(row["source"], []).append(row)
 
-    urgent, routine = [], []
+    urgent, routine, changed_only = [], [], []
     due_limit = today + timedelta(days=_REVALIDATION_WINDOW_DAYS)
     for source_id, source in by_id.items():
         last_attempt = source.get("last_attempt_at")
@@ -727,10 +729,10 @@ def select_revalidation(
             continue
         state = source.get("verification_state", "UNVERIFIED")
         signals = observation_kinds.get(source_id, set())
-        if signals or state in {"UNAVAILABLE", "STALE", "WITHDRAWN"}:
+        if signals - {"changed"} or state in {"UNAVAILABLE", "STALE", "WITHDRAWN"}:
             reason = sorted(signals)[0] if signals else state.lower()
             attempt_order = last_attempt if isinstance(last_attempt, str) else ""
-            urgent.append((0, attempt_order, source_id, reason))
+            urgent.append((1, attempt_order, source_id, reason))
             continue
         if state not in {"ACTIVE", "UNVERIFIED"}:
             continue
@@ -742,19 +744,25 @@ def select_revalidation(
         if expiry is not None:
             expires = _utc_day(expiry)
             if expires <= today:
-                urgent.append((1, expires.isoformat(), source_id, "expired"))
+                urgent.append((0, expires.isoformat(), source_id, "expired"))
             elif expires <= due_limit:
-                routine.append((expires.isoformat(), source_id, "expires_within_seven_days"))
-            continue
+                routine.append((
+                    0, expires.isoformat(), source_id, "expires_within_seven_days",
+                ))
+            if expires <= today or expires <= due_limit:
+                continue
         if state == "UNVERIFIED" or source.get("content_sha256") is None:
-            routine.append((today.isoformat(), source_id, "unverified_source"))
+            routine.append((1, today.isoformat(), source_id, "unverified_source"))
         elif evidence_by_source.get(source_id) and not all(
             row.get("state") == "ACTIVE" for row in evidence_by_source[source_id]
         ):
-            routine.append((today.isoformat(), source_id, "evidence_not_active"))
+            routine.append((1, today.isoformat(), source_id, "evidence_not_active"))
+        elif signals:
+            changed_only.append((today.isoformat(), source_id, "changed"))
 
     urgent.sort()
     routine.sort()
+    changed_only.sort()
     if urgent and routine:
         reserved = min(_REVALIDATION_RESERVED_NONURGENT, len(routine), limit)
         chosen_routine = routine[:reserved]
@@ -768,13 +776,19 @@ def select_revalidation(
         chosen_urgent, chosen_routine = urgent[:limit], []
     else:
         chosen_urgent, chosen_routine = [], routine[:limit]
+    remaining = limit - len(chosen_urgent) - len(chosen_routine)
+    chosen_changed = changed_only[:max(0, remaining)]
     selected = [
         {"source_id": source_id, "priority": "PROTECTIVE", "reason": reason}
         for _, _, source_id, reason in chosen_urgent
     ]
     selected.extend(
         {"source_id": source_id, "priority": "DUE", "reason": reason}
-        for _, source_id, reason in chosen_routine
+        for _, _, source_id, reason in chosen_routine
+    )
+    selected.extend(
+        {"source_id": source_id, "priority": "DUE", "reason": reason}
+        for _, source_id, reason in chosen_changed
     )
     return selected
 
@@ -938,6 +952,11 @@ def observe_source(
         _prior_pointer(fallback_evidence, context, old_hash)
         if fallback_evidence is not None else None,
     )
+    evidence_to_update = active_evidence
+    if maintenance_operation == "SUPPRESS":
+        evidence_to_update = [
+            row for row in active_evidence if row.get("state") == "ACTIVE"
+        ]
     source_evidence = _source_evidence(
         source,
         [fallback_evidence] if fallback_evidence is not None else [],
@@ -958,10 +977,19 @@ def observe_source(
             ) is None:
                 unhandled_refresh = True
 
+    source_candidate_hash = source_hash_for_maintenance
+    source_candidate_evidence = (
+        source_evidence if source_candidate_hash is not None else []
+    )
+    source_candidate_pointer = source_pointer
+    if maintenance_operation == "SUPPRESS" and not source_candidate_evidence:
+        source_candidate_hash = None
+        source_candidate_pointer = None
+
     if (
         source_pointer is not None
         or source_hash_for_maintenance is None
-        or maintenance_operation == "SUPPRESS" and source_evidence
+        or maintenance_operation == "SUPPRESS"
     ) \
             and not unhandled_refresh:
         source_proposed = {
@@ -986,15 +1014,15 @@ def observe_source(
         append_maintenance(
             "SOURCE_UPDATE",
             source_proposed,
-            source_hash_for_maintenance,
-            source_evidence if source_hash_for_maintenance is not None else [],
-            source_pointer,
+            source_candidate_hash,
+            source_candidate_evidence,
+            source_candidate_pointer,
             "source-maintenance",
             hashlib.sha256(canonical(source)).hexdigest(),
         )
 
     if maintenance_operation is not None:
-        for row in active_evidence:
+        for row in evidence_to_update:
             pointer = _prior_pointer(row, context, old_hash)
             row_hash = row.get("source_sha256") or old_hash
             binding = _evidence_binding(row, source, source_hash=row_hash)
@@ -1043,6 +1071,8 @@ def observe_source(
                         observation_id_override=suppress_observation_id,
                         reason_override=suppress_reason,
                     )
+                    continue
+                if source_pointer is None:
                     continue
                 proposed = {
                     "reviewed": today.isoformat(),
@@ -1250,6 +1280,35 @@ def _apply_selection_maintenance(registry, candidate, candidate_context):
         if len(matches) != 1:
             raise ValueError("selection_source_missing")
         row = rows[matches[0]]
+        if candidate["operation_kind"] == "SEMANTIC":
+            if set(proposed) != {
+                "verification_state", "content_sha256", "reassessment_required",
+            } or proposed.get("verification_state") != "STALE" \
+                    or proposed.get("content_sha256") != candidate["source_sha256"] \
+                    or proposed.get("reassessment_required") is not True:
+                raise ValueError("selection_source_update_shape")
+            sources = candidate_context.get("sources")
+            source_record = sources.get(candidate["source_id"]) \
+                if isinstance(sources, dict) else None
+            if not isinstance(source_record, dict) \
+                    or source_record.get("id") != candidate["source_id"] \
+                    or any(
+                        row.get(field) != source_record.get(field)
+                        for field in (
+                            "id", "publisher", "url", "model_ids", "kind",
+                            "trust_anchor_id", "observed_link", "content_sha256",
+                        )
+                    ):
+                raise ValueError("selection_source_changed")
+            row["verification_state"] = "STALE"
+            row["content_sha256"] = proposed["content_sha256"]
+            row["last_error"] = "verified_changed"
+            for evidence in registry["evidence"]:
+                if evidence["source"] == candidate["source_id"] \
+                        and evidence["state"] == "ACTIVE":
+                    evidence["state"] = "STALE"
+                    evidence["state_reason"] = "verified_changed"
+            return
         allowed = {
             "verification_state", "content_sha256", "inspected", "expires",
             "last_attempt_at", "last_error", "checked",
@@ -1342,9 +1401,13 @@ def plan_selection(candidate: dict, context: dict) -> dict[str, bytes]:
         and value["operation_kind"] == "SEMANTIC"
     semantic_update = value["type"] == "SELECTION_EVIDENCE_UPDATE" \
         and value["operation_kind"] == "SEMANTIC"
+    semantic_source_update = value["type"] == "SOURCE_UPDATE" \
+        and value["operation_kind"] == "SEMANTIC"
     maintenance_update = value["type"] == "SELECTION_EVIDENCE_UPDATE" \
         and value["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}
-    if not (semantic_add or semantic_update or maintenance_update):
+    if not (
+        semantic_add or semantic_update or semantic_source_update or maintenance_update
+    ):
         raise ValueError("selection_candidate_type")
     registry, candidate_context = _selection_assess(value, context)
     updated = copy.deepcopy(registry)
@@ -1416,14 +1479,21 @@ def refresh_cohort(
     if not maintenance_entries:
         raise ValueError("selection_maintenance_missing")
 
-    expected_active = {
-        row["id"] for row in current_evidence
-        if row["state"] not in {"WITHDRAWN", "UNVERIFIED"}
-    }
     evidence_candidates = [
         candidate for candidate, _ in maintenance_entries
         if candidate["type"] == "SELECTION_EVIDENCE_UPDATE"
     ]
+    operations = {candidate["operation_kind"] for candidate, _ in maintenance_entries}
+    if len(operations) != 1:
+        raise ValueError("selection_cohort_operation_mixed")
+    operation = next(iter(operations))
+    expected_active = {
+        row["id"] for row in current_evidence
+        if row["state"] == "ACTIVE"
+    } if operation == "SUPPRESS" else {
+        row["id"] for row in current_evidence
+        if row["state"] not in {"WITHDRAWN", "UNVERIFIED"}
+    }
     record_ids = []
     for candidate in evidence_candidates:
         index = _selection_record_index(
@@ -1811,6 +1881,7 @@ def materialize_group(group: list[dict], context: dict) -> dict[str, bytes]:
     working = copy.deepcopy(context)
     for candidate in ordered:
         candidate_context = _candidate_context(working, candidate["candidate_id"])
+        candidate_context["practices"] = copy.deepcopy(working["practices"])
         result = assess(
             candidate,
             receipts.get(candidate["candidate_id"]),

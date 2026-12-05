@@ -193,6 +193,39 @@ class KnowledgeDomainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conflicting_practice_updates"):
             knowledge_domains.materialize_group(conflict_groups[0], self.context)
 
+    def test_duplicate_practice_adds_use_the_updated_component_registry(self):
+        first = make_candidate(
+            candidate_id="1" * 64,
+            en="The same component must not add this practice twice.",
+            ja="同じコンポーネントでこの指針を重複登録しない。",
+        )
+        second = make_candidate(
+            candidate_id="2" * 64,
+            en=first["proposed"]["en"],
+            ja=first["proposed"]["ja"],
+            dependencies=[first["candidate_id"]],
+        )
+        context = make_context(first)
+        second_context = make_context(second)
+        context["candidate_contexts"] = {
+            first["candidate_id"]: make_context(first),
+            second["candidate_id"]: second_context,
+        }
+        context["receipts"] = {
+            first["candidate_id"]: make_curator_result(
+                first, context["candidate_contexts"][first["candidate_id"]],
+            ),
+            second["candidate_id"]: make_curator_result(second, second_context),
+        }
+        group = knowledge_domains.dependency_groups(
+            [first, second], context["practices"],
+        )[0]
+
+        with self.assertRaisesRegex(
+            ValueError, "candidate_not_ready:duplicate_practice",
+        ):
+            knowledge_domains.materialize_group(group, context)
+
     def test_add_update_retire_preserve_identity_evidence_and_unverified_eval(self):
         add_context = copy.deepcopy(self.context)
         add_context["receipts"] = {self.candidate["candidate_id"]: self.receipt}
