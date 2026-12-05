@@ -380,7 +380,7 @@ class InMemoryStore:
     def __init__(self, state: KnowledgeState | None = None):
         self._state = deepcopy(empty_state() if state is None else state)
         validate_state(self._state)
-        self._head = hashlib.sha1(_canonical_bytes(self._state)).hexdigest()
+        self._head = hashlib.sha256(_canonical_bytes(self._state)).hexdigest()
         self._sequence = 0
 
     def load(self) -> tuple[str, KnowledgeState]:
@@ -392,7 +392,7 @@ class InMemoryStore:
         updated = deepcopy(state)
         validate_state(updated)
         self._sequence += 1
-        new_head = hashlib.sha1(
+        new_head = hashlib.sha256(
             expected_head.encode("ascii") + self._sequence.to_bytes(8, "big")
             + _canonical_bytes(updated)
         ).hexdigest()

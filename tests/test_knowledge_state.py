@@ -102,6 +102,14 @@ class KnowledgeStateTests(unittest.TestCase):
         self.assertEqual(current_head, first_head)
         self.assertEqual(set(current["migration"]["source_cursors"]), {"a"})
 
+    def test_in_memory_head_tokens_use_sha256(self):
+        store = InMemoryStore()
+        head, state = store.load()
+        self.assertRegex(head, r"^[0-9a-f]{64}$")
+
+        committed_head = store.commit(head, state)
+        self.assertRegex(committed_head, r"^[0-9a-f]{64}$")
+
     def test_state_rejects_invalid_schema_path_and_oversize_records(self):
         invalid_schema = empty_state()
         invalid_schema["schema_version"] = 2
