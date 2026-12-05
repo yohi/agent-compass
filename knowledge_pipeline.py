@@ -30,6 +30,7 @@ WRITER_GROUPS = (
     WRITER_GROUP,
 )
 MAX_CONTROL_BYTES = 4096
+MAX_DRAIN_OBLIGATIONS = knowledge_state.MAX_DRAIN_OBLIGATIONS
 GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 CONTROL_FIELDS = {
@@ -645,37 +646,86 @@ def attestation_identity_matches(actual, expected):
     return all(actual[field] == expected[field] for field in fields)
 
 
-def drain_writer_runs(endpoint, *, owner, actor, triggering_actor):
-    """Cancel and reconcile active/queued shared and pre-cutover writers."""
+def _validated_drain_obligations(obligations):
+    """Return a normalized obligation map, or None when the input is untrusted."""
+    if obligations is None:
+        return {}
+    if not isinstance(obligations, dict) or len(obligations) > MAX_DRAIN_OBLIGATIONS:
+        return None
+    result = {}
+    for key, value in obligations.items():
+        if not isinstance(key, str) or not isinstance(value, dict) \
+                or set(value) != {"run_id", "workflow_id"}:
+            return None
+        run_id = value.get("run_id")
+        workflow_id = value.get("workflow_id")
+        if type(run_id) is not int or run_id <= 0 \
+                or type(workflow_id) is not int or workflow_id <= 0 \
+                or key != str(run_id) or key != str(int(key)):
+            return None
+        result[key] = {"run_id": run_id, "workflow_id": workflow_id}
+    return result
+
+
+def drain_writer_runs(
+    endpoint, *, owner, actor, triggering_actor, obligations=None,
+):
+    """Cancel and reconcile active/queued shared and pre-cutover writers.
+
+    Canceled-but-unreconciled runs stay obligations until their effects are
+    proven reconciled, even after they disappear from writer-group listings;
+    callers durably round-trip ``obligations`` through ``KnowledgeState``.
+    """
     if owner != "yohi" or actor != owner or triggering_actor != owner:
-        return {"status": "DENIED", "runs": []}
+        return {"status": "DENIED", "runs": [], "obligations": {}}
+    carried = _validated_drain_obligations(obligations)
+    if carried is None:
+        return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
     active_statuses = {"queued", "pending", "in_progress", "requested", "waiting"}
+    pending = dict(carried)
     active_ids = set()
     for group in WRITER_GROUPS:
         try:
             rows = endpoint.list_writer_runs(group)
         except Exception:
-            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+            return {
+                "status": "DRAIN_REQUIRED",
+                "runs": sorted(active_ids), "obligations": pending,
+            }
         if not isinstance(rows, list):
-            return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
+            return {
+                "status": "DRAIN_REQUIRED",
+                "runs": sorted(active_ids), "obligations": pending,
+            }
         for row in rows:
-            if isinstance(row, dict) and row.get("status") in active_statuses:
-                if type(row.get("id")) is not int or row["id"] <= 0:
-                    return {"status": "DRAIN_REQUIRED", "runs": sorted(active_ids)}
-                active_ids.add(row["id"])
+            if not (isinstance(row, dict) and row.get("status") in active_statuses):
+                continue
+            # Every active row must identify its owning workflow so the
+            # obligation can survive the run leaving the listing.
+            if type(row.get("id")) is not int or row["id"] <= 0 \
+                    or type(row.get("workflow_id")) is not int \
+                    or row["workflow_id"] <= 0:
+                return {
+                    "status": "DRAIN_REQUIRED",
+                    "runs": sorted(active_ids), "obligations": pending,
+                }
+            active_ids.add(row["id"])
+            pending[str(row["id"])] = {
+                "run_id": row["id"], "workflow_id": row["workflow_id"],
+            }
     active = sorted(active_ids)
     try:
         for run_id in active:
             endpoint.cancel_run(run_id)
     except Exception:
-        return {"status": "DRAIN_REQUIRED", "runs": active}
+        return {"status": "DRAIN_REQUIRED", "runs": active, "obligations": pending}
     for group in WRITER_GROUPS:
         try:
             after = endpoint.list_writer_runs(group)
         except Exception:
-            return {"status": "DRAIN_REQUIRED", "runs": active}
+            return {"status": "DRAIN_REQUIRED", "runs": active, "obligations": pending}
         if not isinstance(after, list):
-            return {"status": "DRAIN_REQUIRED", "runs": active}
+            return {"status": "DRAIN_REQUIRED", "runs": active, "obligations": pending}
         remaining = [
             row for row in after
             if isinstance(row, dict) and row.get("status") in active_statuses
@@ -685,20 +735,42 @@ def drain_writer_runs(endpoint, *, owner, actor, triggering_actor):
                 row["id"] for row in remaining
                 if type(row.get("id")) is int and row["id"] > 0
             }
+            for row in remaining:
+                if type(row.get("id")) is not int or row["id"] <= 0 \
+                        or type(row.get("workflow_id")) is not int \
+                        or row["workflow_id"] <= 0:
+                    return {
+                        "status": "DRAIN_REQUIRED",
+                        "runs": sorted(set(active) | remaining_ids),
+                        "obligations": pending,
+                    }
+                pending[str(row["id"])] = {
+                    "run_id": row["id"], "workflow_id": row["workflow_id"],
+                }
             return {
                 "status": "DRAIN_REQUIRED",
                 "runs": sorted(set(active) | remaining_ids),
+                "obligations": pending,
             }
     reconciled = []
-    for run_id in active:
+    for key in sorted(pending, key=lambda item: (len(item), item)):
         try:
-            result = endpoint.reconcile_run_effects(run_id)
+            result = endpoint.reconcile_run_effects(pending[key]["run_id"])
         except Exception:
-            return {"status": "RECONCILIATION_REQUIRED", "runs": active}
+            return {
+                "status": "RECONCILIATION_REQUIRED",
+                "runs": sorted(value["run_id"] for value in pending.values()),
+                "obligations": pending,
+            }
         if not isinstance(result, dict) or result.get("status") != "RECONCILED":
-            return {"status": "RECONCILIATION_REQUIRED", "runs": active}
-        reconciled.append(run_id)
-    return {"status": "DRAINED", "runs": reconciled}
+            return {
+                "status": "RECONCILIATION_REQUIRED",
+                "runs": sorted(value["run_id"] for value in pending.values()),
+                "obligations": pending,
+            }
+        reconciled.append(pending[key]["run_id"])
+        pending.pop(key)
+    return {"status": "DRAINED", "runs": reconciled, "obligations": pending}
 
 
 def _now_utc(clock):
@@ -1034,7 +1106,10 @@ def _prepare_and_publish(ready, curated_results, context, store, endpoint,
         result["status"] = "MERGE_RECONCILIATION_REQUIRED"
         result["batch_status"] = "RECONCILE_REQUIRED"
         return
-    publication = resume(persisted, endpoint, store)
+    # The merge-to-resume hop is already authorized: propagate the checked
+    # runtime instead of re-deriving identity from ambient variables, while
+    # resume still re-reads live control before every fenced effect.
+    publication = resume(persisted, endpoint, store, runtime=runtime)
     result["batch_status"] = publication.get("status", "RECONCILE_REQUIRED")
     result["publication"] = publication.get("status", "NOT_ATTEMPTED")
     if publication.get("manifest_sha256") is not None:
@@ -1305,8 +1380,15 @@ def run(mode, store, providers, endpoint, clock):
         if receipt_summary is not None:
             receipts.append(receipt_summary)
         result["ready_candidate_ids"].append(ident)
-        head, updated = store.load()
-        updated["candidates"][ident] = ready_candidate
+        try:
+            head, updated = store.load()
+            updated["candidates"][ident] = ready_candidate
+        except Exception:
+            # A candidate must only be affected by its own state read/update
+            # cycle; unrelated candidates keep their independent outcomes.
+            result["ready_candidate_ids"].remove(ident)
+            result["held_candidate_ids"].append(ident)
+            continue
         try:
             _FencedStore(
                 store, endpoint, control["epoch"], runtime,
@@ -1368,18 +1450,76 @@ def migration_report(observations, canonical_registry, ledgers):
     }
 
 
-def resume(batch, endpoint, store):
+def _verify_published_read_only(endpoint, batch_id, row, canonical_merge):
+    """Re-verify an already published merge without writing state or dispatching.
+
+    A verified merge M may only be reconciled read-only while master has since
+    advanced to N: re-dispatching M would publish stale pages against N.
+    """
+    if not isinstance(canonical_merge, dict) \
+            or set(canonical_merge) != {
+                "status", "ancestor", "base", "batch_id", "tree_digest",
+                "receipt_digest", "record_digests", "merge_sha",
+            } or canonical_merge.get("status") != "MERGED" \
+            or canonical_merge.get("ancestor") is not True \
+            or canonical_merge.get("base") != row.get("base") \
+            or canonical_merge.get("batch_id") != batch_id \
+            or canonical_merge.get("tree_digest") != row.get("expected_tree") \
+            or canonical_merge.get("merge_sha") != row.get("merge_sha"):
+        return {
+            "status": "HOLD", "reason": "canonical_merge_mismatch",
+            "batch_id": batch_id,
+        }
+    receipt_path = f"adoptions/{batch_id}.json"
+    file_digests = row.get("file_digests")
+    if not isinstance(file_digests, dict) \
+            or canonical_merge.get("receipt_digest") != file_digests.get(receipt_path) \
+            or canonical_merge.get("record_digests") != row.get("record_digests"):
+        return {
+            "status": "HOLD", "reason": "canonical_merge_mismatch",
+            "batch_id": batch_id,
+        }
+    expected_getter = getattr(endpoint, "expected_publication_manifest", None)
+    verify = getattr(endpoint, "verify_publication", None)
+    if not callable(expected_getter) or not callable(verify):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    try:
+        expected_manifest = expected_getter(batch_id, canonical_merge["merge_sha"])
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest) \
+            or expected_manifest != row.get("publication_manifest_sha256"):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    try:
+        observed = verify(batch_id)
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if isinstance(observed, dict) \
+            and observed.get("manifest_sha256") == expected_manifest:
+        return {
+            "status": "PUBLISHED",
+            "batch_id": batch_id,
+            "manifest_sha256": expected_manifest,
+            "read_only": True,
+        }
+    return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+
+
+def resume(batch, endpoint, store, runtime=None):
     """Reconcile a possibly merged batch and retry only exact-manifest publication."""
     if not isinstance(batch, dict):
         return {"status": "HOLD", "reason": "batch_invalid"}
     batch_id = batch.get("batch_id")
     if not isinstance(batch_id, str) or not SHA256.fullmatch(batch_id):
         return {"status": "HOLD", "reason": "batch_invalid"}
+    if runtime is None:
+        runtime = _runtime(endpoint, {}, "autonomous")
+    else:
+        runtime = deepcopy(runtime)
     try:
         control = load_live_control(endpoint)
     except (TypeError, ValueError):
         return {"status": "HOLD", "reason": "control_unavailable"}
-    runtime = _runtime(endpoint, {}, "autonomous")
     if not authorize_mutation(control, control["epoch"], "pipeline", runtime):
         return {"status": "HOLD", "reason": "pipeline_not_authorized"}
     try:
@@ -1395,10 +1535,30 @@ def resume(batch, endpoint, store):
     ):
         if field in batch and batch.get(field) != current.get(field):
             return {"status": "HOLD", "reason": "batch_identity_mismatch"}
+    pending_manifest = current.get("publication_manifest_sha256")
+    read_only = (
+        current.get("status") == "PUBLISHED"
+        and isinstance(pending_manifest, str)
+        and SHA256.fullmatch(pending_manifest)
+        and isinstance(current.get("merge_sha"), str)
+        and GIT_SHA.fullmatch(current["merge_sha"])
+    )
     try:
         canonical_merge = endpoint.canonical_merge(batch_id)
     except Exception:
         return {"status": "HOLD", "reason": "merge_reconciliation_failed"}
+    if isinstance(canonical_merge, dict) \
+            and canonical_merge.get("status") == "RACE":
+        return {
+            "status": "ALERT", "reason": "master_advanced_race",
+            "batch_id": batch_id,
+        }
+    if read_only:
+        # An already published batch must never dispatch again, even when a
+        # fully authorized runtime resumes it after master moved on.
+        return _verify_published_read_only(
+            endpoint, batch_id, current, canonical_merge,
+        )
     if isinstance(canonical_merge, dict) \
             and canonical_merge.get("status") == "MERGED":
         merge_sha = canonical_merge.get("merge_sha")

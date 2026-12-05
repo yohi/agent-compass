@@ -5,10 +5,15 @@ import unittest
 from unittest.mock import patch
 
 import auto_adoption
+import discovery
 import knowledge_batch
+import knowledge_domains
 from knowledge_state import InMemoryStore, empty_state
 from knowledge_types import canonical, revision_digest
 from knowledge_pipeline_fixtures import make_candidate, make_context, make_curator_result
+from test_knowledge_registration import (
+    INDEX_ID, LINK, index_observation, registration_context, registry_context,
+)
 
 
 class BatchEndpoint:
@@ -230,6 +235,25 @@ def validation_contexts(context):
     return result
 
 
+def registration_component():
+    """Return one curated SOURCE_REGISTER candidate with its binding context."""
+    canonical_registry = registry_context()
+    indexes = discovery.load_indexes(canonical_registry["targets"])
+    index = indexes[INDEX_ID]
+    observed = index_observation(index)
+    source = next(
+        item for item in knowledge_domains.discover_candidates(
+            {INDEX_ID: index}, [observed], canonical_registry,
+        )
+        if item["type"] == "SOURCE_REGISTER"
+        and item["proposed"]["candidate_value"] == LINK
+    )
+    source["state"] = "CURATED"
+    source["attempts"]["curation"] = 1
+    binding = registration_context(source, index, observed)
+    return source, binding
+
+
 def resign_plan(plan):
     """Make a self-consistent untrusted envelope after changing one claim."""
     files = copy.deepcopy(plan["files"])
@@ -324,6 +348,53 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         )
         self.assertEqual(len(plan["omitted_components"]), 1)
 
+    def test_mixed_independent_components_validate_component_wise(self):
+        practice_candidates, practice_context = batch_fixture(1)
+        practice = practice_candidates[0]
+        registration_candidate, registration_binding = registration_component()
+        binding = copy.deepcopy(practice_context)
+        binding["sources"] = copy.deepcopy(registration_binding["sources"])
+        binding["candidate_contexts"][registration_candidate["candidate_id"]] = \
+            copy.deepcopy(registration_binding)
+        binding["receipts"][registration_candidate["candidate_id"]] = make_curator_result(
+            registration_candidate, registration_binding,
+        )
+        binding["source_snapshots"] = {
+            **copy.deepcopy(practice_context["source_snapshots"]),
+            **copy.deepcopy(registration_binding["source_snapshots"]),
+        }
+        expected_ids = sorted(
+            [practice["candidate_id"], registration_candidate["candidate_id"]],
+        )
+
+        planned = knowledge_batch.plan_batch([practice, registration_candidate], binding)
+
+        self.assertEqual(
+            [item["candidate_id"] for item in planned["items"]],
+            expected_ids,
+        )
+        endpoint = BatchEndpoint()
+        endpoint.snapshot = valid_validation_snapshot(planned, binding)
+        endpoint.current_batch_head = "b" * 40
+        decisions = {
+            ident: copy.deepcopy(row["decision"])
+            for ident, row in binding["receipts"].items()
+        }
+
+        with patch(
+            "knowledge_batch.authenticate_receipt",
+            side_effect=lambda _pointer, candidate, *_args: decisions[
+                candidate["candidate_id"]
+            ],
+        ):
+            result = knowledge_batch.validate_batch(
+                planned, planned["base"], "b" * 40, endpoint, batch_authority(planned),
+            )
+
+        self.assertTrue(result["valid"])
+        self.assertEqual(result["batch_id"], planned["batch_id"])
+        self.assertEqual(result["status"], "VALIDATED")
+
     def test_prepare_records_batched_before_side_effect_and_is_idempotent_after_crash(self):
         candidates, context = batch_fixture(1)
         plan = knowledge_batch.plan_batch(candidates, context)
@@ -374,6 +445,46 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         self.assertEqual(prepared["head"], "b" * 40)
         self.assertEqual(prepared["pr_number"], 71)
         self.assertEqual(endpoint.create_count, 1)
+
+    def test_prepared_batch_reuses_its_live_branch_and_pr_without_recreating(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        prepared_row = {
+            **persisted_batch(plan),
+            "status": "PREPARED",
+            "branch": f"knowledge-batches/{plan['batch_id']}",
+            "head": "b" * 40,
+            "pr_number": 71,
+        }
+        for candidate in candidates:
+            candidate["state"] = "BATCHED"
+        store = candidate_store(candidates, prepared_row)
+        endpoint = BatchEndpoint()
+        endpoint.store = store
+        endpoint.created = {
+            plan["batch_id"]: {
+                "batch_id": plan["batch_id"],
+                "base": plan["base"],
+                "branch": f"knowledge-batches/{plan['batch_id']}",
+                "head": "b" * 40,
+                "pr_number": 71,
+                "expected_tree": plan["expected_tree"],
+                "files": copy.deepcopy(plan["files"]),
+            }
+        }
+        endpoint.current_batch_head = "b" * 40
+        endpoint.find_batch = lambda batch_id: None
+
+        prepared = knowledge_batch.prepare_batch(plan, endpoint, store)
+
+        self.assertEqual(prepared["status"], "PREPARED")
+        self.assertEqual(prepared["head"], "b" * 40)
+        self.assertEqual(prepared["pr_number"], 71)
+        self.assertEqual(endpoint.create_count, 0)
+        row = store.load()[1]["batches"][plan["batch_id"]]
+        self.assertEqual(row["status"], "PREPARED")
+        self.assertEqual(row["head"], "b" * 40)
+        self.assertEqual(row["pr_number"], 71)
 
     def test_unknown_persisted_batch_status_blocks_prepare(self):
         candidates, context = batch_fixture(1)
@@ -944,6 +1055,25 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
 
 
 class KnowledgeBatchLifecycleTests(unittest.TestCase):
+    def test_terminal_batch_rows_cannot_return_to_prepared(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        for status in ("MERGED", "PUBLISHED"):
+            with self.subTest(status=status):
+                row = persisted_batch(plan, status=status)
+                store = candidate_store(candidates, row)
+                endpoint = BatchEndpoint()
+                endpoint.store = store
+
+                with self.assertRaisesRegex(ValueError, "batch_terminal"):
+                    knowledge_batch.prepare_batch(plan, endpoint, store)
+
+                self.assertEqual(endpoint.create_count, 0)
+                self.assertEqual(
+                    store.load()[1]["batches"][plan["batch_id"]]["status"],
+                    status,
+                )
+
     def test_published_batch_still_rechecks_canonical_merge_before_resume(self):
         candidates, context = batch_fixture(1)
         plan = knowledge_batch.plan_batch(candidates, context)

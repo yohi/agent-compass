@@ -637,6 +637,53 @@ class KnowledgeCutoverTests(unittest.TestCase):
 
         self.assertEqual(actions, [])
 
+    def test_legacy_control_change_after_effect_stops_with_reconcile_required(self):
+        class ChangingEndpoint(ControlEndpoint):
+            def read_master_control(self):
+                self.read_count += 1
+                # Change the control only for the fence's post-effect read:
+                # the legacy effect itself ran under an authorized control.
+                if self.read_count >= 3:
+                    if self.after_mode == "epoch":
+                        self.value = control("legacy", "manual", epoch=8)
+                    else:
+                        self.commit_sha = "d" * 40
+                body = (json.dumps(self.value, sort_keys=True, separators=(",", ":"))
+                        + "\n").encode("utf-8")
+                blob_header = f"blob {len(body)}\0".encode("ascii")
+                return {
+                    "ref": MASTER,
+                    "commit_sha": self.commit_sha,
+                    "path": "registry/knowledge-control.json",
+                    "blob_sha": hashlib.sha1(blob_header + body).hexdigest(),
+                    "content": body,
+                }
+
+        for after_mode in ("epoch", "master"):
+            with self.subTest(after_mode=after_mode):
+                endpoint = ChangingEndpoint(control("legacy", "manual"))
+                endpoint.after_mode = after_mode
+                actions = []
+                with patch.dict(
+                    os.environ,
+                    {"KNOWLEDGE_CONTROL_OPERATION": "legacy_maintenance",
+                     "KNOWLEDGE_CONTROL_ENABLED": "true"},
+                    clear=False,
+                ), patch.object(
+                    knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+                ):
+                    with self.assertRaisesRegex(
+                        ValueError, "legacy_control_reconcile_required",
+                    ):
+                        knowledge_pipeline.guard_legacy_effect(
+                            "legacy_maintenance",
+                            lambda: actions.append("write"),
+                            endpoint=endpoint,
+                            runtime=runtime("legacy"),
+                        )
+
+                self.assertEqual(actions, ["write"])
+
     def test_live_github_control_endpoint_pins_contents_to_master_commit(self):
         body = (json.dumps(control("stopped", "manual"), sort_keys=True,
                            separators=(",", ":")) + "\n").encode("utf-8")
@@ -791,12 +838,66 @@ class KnowledgeCutoverTests(unittest.TestCase):
 
         run.assert_not_called()
 
+    def test_drain_keeps_canceled_runs_obligations_across_calls(self):
+        class Runs:
+            def __init__(self):
+                self.rows = [
+                    {"id": 31, "status": "in_progress", "workflow_id": 301},
+                ]
+                self.cancelled = []
+                self.reconcile_attempts = 0
+
+            def list_writer_runs(self, group):
+                # GitHub stops listing cancelled-but-unreconciled runs in the
+                # shared writer groups, so the obligations must carry them.
+                if self.reconcile_attempts:
+                    return [
+                        row for row in self.rows
+                        if row.get("conclusion") != "cancelled"
+                    ]
+                return list(self.rows)
+
+            def cancel_run(self, run_id):
+                self.cancelled.append(run_id)
+                for row in self.rows:
+                    if row["id"] == run_id:
+                        row["status"] = "completed"
+                        row["conclusion"] = "cancelled"
+
+            def reconcile_run_effects(self, run_id):
+                self.reconcile_attempts += 1
+                if self.reconcile_attempts == 1:
+                    raise OSError("simulated reconciliation outage")
+                return {"status": "RECONCILED", "run_id": run_id}
+
+        endpoint = Runs()
+        first = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+        )
+
+        self.assertEqual(first["status"], "RECONCILIATION_REQUIRED", first)
+        self.assertEqual(endpoint.cancelled, [31])
+        self.assertEqual(first["runs"], [31])
+        self.assertEqual(
+            first["obligations"],
+            {"31": {"run_id": 31, "workflow_id": 301}},
+        )
+
+        second = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            obligations=first["obligations"],
+        )
+
+        self.assertEqual(second["status"], "DRAINED", second)
+        self.assertEqual(endpoint.reconcile_attempts, 2)
+        self.assertEqual(second["obligations"], {})
+
     def test_active_and_queued_runs_are_drained_before_rollback(self):
         class Runs:
             def __init__(self):
                 self.rows = [
-                    {"id": 11, "status": "in_progress"},
-                    {"id": 12, "status": "queued"},
+                    {"id": 11, "status": "in_progress", "workflow_id": 501},
+                    {"id": 12, "status": "queued", "workflow_id": 501},
                     {"id": 13, "status": "completed"},
                 ]
                 self.cancelled = []
@@ -826,20 +927,21 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(endpoint.reconciled, [11, 12])
         self.assertEqual(result["status"], "DRAINED")
         self.assertEqual(result["runs"], [11, 12])
+        self.assertEqual(result["obligations"], {})
 
     def test_drain_reconciles_runs_from_legacy_and_shared_writer_groups(self):
         legacy_groups = {
             "agent-compass-knowledge-maintenance": [
-                {"id": 21, "status": "queued"},
+                {"id": 21, "status": "queued", "workflow_id": 502},
             ],
             "agent-compass-advisory": [
-                {"id": 22, "status": "in_progress"},
+                {"id": 22, "status": "in_progress", "workflow_id": 503},
             ],
             "agent-compass-adoption": [
-                {"id": 23, "status": "waiting"},
+                {"id": 23, "status": "waiting", "workflow_id": 504},
             ],
             WRITER_GROUP: [
-                {"id": 24, "status": "pending"},
+                {"id": 24, "status": "pending", "workflow_id": 501},
             ],
         }
 
@@ -881,6 +983,7 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(endpoint.reconciled, [21, 22, 23, 24])
         self.assertEqual(result["status"], "DRAINED")
         self.assertEqual(result["runs"], [21, 22, 23, 24])
+        self.assertEqual(result["obligations"], {})
 
     def test_rollback_requires_owner_and_reconciled_reservations(self):
         stopped = control("stopped", "manual")

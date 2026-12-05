@@ -657,17 +657,42 @@ def merge_and_publish(endpoint, master, prepared, env, sleep=time.sleep):
     verify_merge_inputs(endpoint, master, head, pr["head"]["ref"], expected_tree)
     # GitHub's REST merge SHA guards the HEAD, not an atomic expected-base SHA.
     # Check the resulting commit/tree before requesting deployment.
-    merged = gh("--method", "PUT", f"{endpoint}/pulls/{number}/merge",
-                payload={"sha": head, "merge_method": "merge",
-                         "commit_title": f"Adopt policy-selected knowledge (#{number})"})
-    require(merged.get("merged") is True and adoption.commit_sha(merged.get("sha")), "merge_rejected")
-    sha = merged["sha"]
+    verified = False
+    try:
+        merged = gh("--method", "PUT", f"{endpoint}/pulls/{number}/merge",
+                    payload={"sha": head, "merge_method": "merge",
+                             "commit_title": f"Adopt policy-selected knowledge (#{number})"})
+        require(merged.get("merged") is True and adoption.commit_sha(merged.get("sha")),
+                "merge_rejected")
+        sha = merged["sha"]
+    except subprocess.CalledProcessError:
+        # The merge PUT response was lost, so the merge may or may not have
+        # landed. Do not retry: a retry could double-apply or merge onto an
+        # unrelated master. Reconcile against the live master ref instead.
+        live = adoption.current_ref(endpoint, "master")
+        if live == master:
+            print("AUTO_ADOPTION_MERGE_RESPONSE_LOST", number, flush=True)
+            raise ValueError("merge_reconcile_required") from None
+        actual = gh(f"{endpoint}/git/commits/{live}")
+        tree_matches = isinstance(actual, dict) and (
+            tree_files(endpoint, live) == expected_tree
+            if isinstance(expected_tree, dict)
+            else actual.get("tree", {}).get("sha") == expected_tree
+        )
+        parent_chain = ([v["sha"] for v in actual.get("parents", [])]
+                        if isinstance(actual.get("parents"), list) else None)
+        if not (tree_matches and parent_chain == [master, head]):
+            print("AUTO_ADOPTION_MERGE_RECONCILE_MISMATCH", number, live, flush=True)
+            raise ValueError("merge_reconcile_required") from None
+        sha = live
+        verified = True
     print("AUTO_ADOPTION_MERGED", number, sha, flush=True)
-    actual = gh(f"{endpoint}/git/commits/{sha}")
-    tree_matches = (tree_files(endpoint, sha) == expected_tree if isinstance(expected_tree, dict)
-                    else actual["tree"]["sha"] == expected_tree)
-    require(tree_matches and [v["sha"] for v in actual["parents"]] == [master, head],
-            "merged_tree_or_base_changed")
+    if not verified:
+        actual = gh(f"{endpoint}/git/commits/{sha}")
+        tree_matches = (tree_files(endpoint, sha) == expected_tree if isinstance(expected_tree, dict)
+                        else actual["tree"]["sha"] == expected_tree)
+        require(tree_matches and [v["sha"] for v in actual["parents"]] == [master, head],
+                "merged_tree_or_base_changed")
     require(adoption.current_ref(endpoint, "master") == sha, "master_advanced_after_merge")
     # GITHUB_TOKEN merges do not trigger ordinary push workflows. Explicit dispatch
     # is supported; existing portal-health workflow verifies the published snapshot.

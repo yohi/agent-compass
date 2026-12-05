@@ -548,6 +548,53 @@ def _mark_candidates_batched(
     return changed
 
 
+def _live_prepared_readback(
+    endpoint: object,
+    batch_id: str,
+    checked: dict,
+    branch: str,
+    existing: object,
+) -> object:
+    """Re-read a batch/PR already recorded by a trusted PREPARED row.
+
+    Returns the endpoint's prepared snapshot when it still matches the stored
+    plan identity and the live branch head, or None so the caller falls back
+    to the normal create path; never invents a PR number.
+    """
+    if not isinstance(existing, dict) or existing.get("status") != "PREPARED":
+        return None
+    recorded_head = existing.get("head")
+    recorded_pr = existing.get("pr_number")
+    if not isinstance(recorded_head, str) or not _GIT_SHA.fullmatch(recorded_head) \
+            or type(recorded_pr) is not int or recorded_pr <= 0:
+        return None
+    try:
+        prepared = endpoint.read_batch(batch_id)
+    except Exception:
+        return None
+    if not isinstance(prepared, dict) or set(prepared) != {
+        "batch_id", "base", "branch", "head", "pr_number",
+        "expected_tree", "files",
+    }:
+        return None
+    if prepared.get("batch_id") != batch_id \
+            or prepared.get("base") != checked["base"] \
+            or prepared.get("branch") != branch \
+            or prepared.get("expected_tree") != checked["expected_tree"] \
+            or prepared.get("files") != checked["files"] \
+            or not isinstance(prepared.get("head"), str) \
+            or not _GIT_SHA.fullmatch(prepared["head"]) \
+            or type(prepared.get("pr_number")) is not int \
+            or prepared["pr_number"] <= 0:
+        return None
+    try:
+        if endpoint.current_ref(branch) != prepared["head"]:
+            return None
+    except Exception:
+        return None
+    return prepared
+
+
 def prepare_batch(plan: dict, endpoint: object, store: object) -> dict:
     """Persist BATCHED before the first branch/PR write and recover by batch ID."""
     checked = _validate_plan(plan)
@@ -582,6 +629,12 @@ def prepare_batch(plan: dict, endpoint: object, store: object) -> dict:
         if endpoint.current_ref("master") != checked["base"]:
             raise ValueError("batch_base_changed")
         prepared = endpoint.find_batch(batch_id)
+        if prepared is None:
+            # A PREPARED row already recorded a live branch/PR: re-read the
+            # batch from the endpoint instead of creating a duplicate PR.
+            prepared = _live_prepared_readback(
+                endpoint, batch_id, checked, branch, existing,
+            )
         if prepared is None:
             current_head, updated = store.load()
             row = updated["batches"].get(batch_id)
@@ -897,11 +950,32 @@ def validate_batch(
     root_context["receipts"] = wrappers
     root_context["candidate_contexts"] = candidate_contexts
     try:
-        files = _materialize_component(candidates, root_context)
-    except Exception:
+        # Planning materializes complete dependency components in a canonical
+        # order and chains the working context; validation must reconstruct
+        # exactly that loop, one typed component at a time.
+        groups = sorted(
+            knowledge_domains.dependency_groups(
+                candidates, root_context.get("practices"),
+            ),
+            key=_group_priority,
+        )
+        working = copy.deepcopy(root_context)
+        component_files = {}
+        component_ids = []
+        for group in groups:
+            group_files = _materialize_component(group, working)
+            _checked_files(group_files)
+            component_ids.extend(item["candidate_id"] for item in group)
+            component_files.update(group_files)
+            working = _updated_context(working, group_files)
+    except (ValueError, TypeError, KeyError):
         raise ValueError("batch_materialization_rejected") from None
+    if sorted(component_ids) != sorted(
+        item["candidate_id"] for item in checked["items"]
+    ):
+        raise ValueError("batch_component_reconstruction_mismatch")
     try:
-        updated_context = _updated_context(root_context, files)
+        updated_context = _updated_context(root_context, component_files)
     except (KeyError, TypeError, ValueError, UnicodeError):
         raise ValueError("batch_materialized_records_invalid") from None
     if _all_record_digests(root_context, updated_context) \
@@ -911,7 +985,7 @@ def validate_batch(
         path: value for path, value in checked["files"].items()
         if path in _DATA_PATHS
     }
-    actual_data = _checked_files(files)
+    actual_data = _checked_files(component_files)
     if actual_data != expected_data:
         raise ValueError("batch_materialized_files_mismatch")
     if snapshot["tree"] != checked["files"]:

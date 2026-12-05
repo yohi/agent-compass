@@ -30,6 +30,7 @@ STATE_REF = "refs/heads/knowledge-state/v1"
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_RECORD_BYTES = 64 * 1024
 MAX_STATE_ITEMS = 5000
+MAX_DRAIN_OBLIGATIONS = 128
 MAX_RECEIPT_BYTES = 64 * 1024
 MAX_RECEIPT_LOOKUP = 100
 MAX_RECEIPT_LOOKUP_PAGES = 100
@@ -162,6 +163,7 @@ def empty_state() -> KnowledgeState:
                 "extractor_reconciliation_required": False,
             },
         },
+        "drain_obligations": {},
     }
 
 
@@ -274,12 +276,31 @@ def _validate_attempts(attempts, candidates):
         _record_size(row)
 
 
+def _validate_drain_obligations(obligations):
+    _require(isinstance(obligations, dict)
+             and len(obligations) <= MAX_DRAIN_OBLIGATIONS,
+             "state_drain_obligations")
+    for run_key, obligation in obligations.items():
+        _require(isinstance(run_key, str)
+                 and re.fullmatch(r"[1-9][0-9]*", run_key) is not None
+                 and isinstance(obligation, dict)
+                 and set(obligation) == {"run_id", "workflow_id"}
+                 and type(obligation["run_id"]) is int and obligation["run_id"] > 0
+                 and type(obligation["workflow_id"]) is int
+                 and obligation["workflow_id"] > 0
+                 and str(obligation["run_id"]) == run_key,
+                 "state_drain_obligation")
+
+
 def validate_state(state: dict) -> KnowledgeState:
     """Validate the complete canonical state and all bounded per-record maps."""
     root_fields = {
         "schema_version", "candidates", "attempts", "batches", "budgets", "migration",
     }
-    _require(isinstance(state, dict) and set(state) == root_fields, "state_shape")
+    shape_fields = (
+        root_fields, root_fields | {"drain_obligations"},
+    )
+    _require(isinstance(state, dict) and set(state) in shape_fields, "state_shape")
     _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
              "state_schema")
     try:
@@ -308,6 +329,8 @@ def validate_state(state: dict) -> KnowledgeState:
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)
+    if "drain_obligations" in state:
+        _validate_drain_obligations(state["drain_obligations"])
     migration = state["migration"]
     migration_fields = {
         "identity_map", "legacy_dispositions", "closed_unadopted",
@@ -437,6 +460,8 @@ class GitStateBackend:
             "budgets": state["budgets"],
             "migration": state["migration"],
         }
+        if "drain_obligations" in state:
+            meta["drain_obligations"] = state["drain_obligations"]
         files = {
             "state/meta.json": _canonical_bytes(
                 meta, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
@@ -483,7 +508,11 @@ class GitStateBackend:
             max_object_items=MAX_STATE_ITEMS,
             max_list_items=MAX_STATE_ITEMS,
         )
-        _require(set(meta) == {"schema_version", "budgets", "migration"}, "state_meta_shape")
+        # Older durable trees carry no drain obligations; the key stays
+        # optional so states written before the field exist keep loading.
+        meta_fields = {"schema_version", "budgets", "migration"}
+        meta_shapes = (meta_fields, meta_fields | {"drain_obligations"})
+        _require(set(meta) in meta_shapes, "state_meta_shape")
         state = {
             "schema_version": meta["schema_version"],
             "candidates": {},
@@ -492,6 +521,8 @@ class GitStateBackend:
             "budgets": meta["budgets"],
             "migration": meta["migration"],
         }
+        if "drain_obligations" in meta:
+            state["drain_obligations"] = meta["drain_obligations"]
         for path, body in tree.items():
             if path == "state/meta.json":
                 continue

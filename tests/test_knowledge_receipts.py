@@ -303,6 +303,16 @@ class KnowledgeReceiptTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             authenticate_receipt(forged, self.candidate, self.context, endpoint, self.authority)
 
+    def test_pointer_digest_mismatch_alone_rejects_an_attested_receipt(self):
+        endpoint, pointer = publish_and_attest(self.receipt)
+        stale = {
+            "issue_number": pointer["issue_number"],
+            "comment_id": pointer["comment_id"],
+            "receipt_sha256": "0" * 64,
+        }
+        with self.assertRaises(ValueError):
+            authenticate_receipt(stale, self.candidate, self.context, endpoint, self.authority)
+
     def test_wrong_bot_app_issue_or_edited(self):
         variants = (
             ("wrong bot id", "user", {**BOT, "id": 1}),

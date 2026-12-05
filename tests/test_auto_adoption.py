@@ -1,5 +1,6 @@
 import copy
 import json
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -461,6 +462,110 @@ class AutoAdoptionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "merged_tree_or_base_changed"):
                 a.merge_and_publish(self.endpoint, master, prepared, {})
             self.assertEqual(gh.call_count, 3)
+
+    def test_lost_merge_response_recovers_only_a_verified_exact_merge(self):
+        head, master = self.head, self.master
+        number = 4
+        prepared = (number, head, "tree", "receipt")
+        ready = {"data": {"markPullRequestReadyForReview": {"pullRequest":
+                         {"isDraft": False, "headRefOid": head}}}}
+        draft = {"node_id": "id", "draft": True, "mergeable": None,
+                 "mergeable_state": "unknown",
+                 "base": {"sha": "f"*40}, "head": {"ref": "compass-proposals/" + head}}
+        clean = dict(draft, draft=False, mergeable=True, mergeable_state="clean")
+        # The merge PUT response is lost, but the merge landed exactly: the live
+        # master head carries the expected tree and the exact [master, head] parents.
+        merged_commit = {"tree": {"sha": "tree"}, "parents": [{"sha": master}, {"sha": head}]}
+        with patch.object(adoption, "current_ref", side_effect=[master, "c"*40, "c"*40]), \
+                patch.object(a, "dispatch_validation"), \
+                patch.object(a, "verify_merge_inputs"), \
+                patch.object(a, "read_pr", side_effect=[draft, clean]), \
+                patch.object(a, "gh", side_effect=[
+                    ready, subprocess.CalledProcessError(1, "gh"),
+                    merged_commit, None,
+                ]) as gh:
+            self.assertEqual(
+                a.merge_and_publish(self.endpoint, master, prepared, {}), "MERGED",
+            )
+            self.assertTrue(a.gh is gh)
+            put_call = gh.call_args_list[1]
+            self.assertEqual(put_call.args[-1], f"{self.endpoint}/pulls/{number}/merge")
+            self.assertEqual(put_call.kwargs["payload"]["sha"], head)
+            self.assertIn(
+                "/actions/workflows/pages.yml/dispatches",
+                gh.call_args_list[-1].args[-1],
+            )
+            self.assertEqual(gh.call_args_list[-1].kwargs["payload"]["ref"], "master")
+
+    def test_recovery_reconciliation_verifies_parents_against_the_prepared_base(self):
+        head, master = self.head, self.master
+        number = 4
+        prepared = (number, head, "tree", "receipt")
+        ready = {"data": {"markPullRequestReadyForReview": {"pullRequest":
+                         {"isDraft": False, "headRefOid": head}}}}
+        draft = {"node_id": "id", "draft": True, "mergeable": None,
+                 "mergeable_state": "unknown",
+                 "base": {"sha": "f"*40}, "head": {"ref": "compass-proposals/" + head}}
+        clean = dict(draft, draft=False, mergeable=True, mergeable_state="clean")
+        # A recovered master commit whose parents do not point at the exact
+        # prepared [master, head] chain is not this batch's merge: the tree
+        # hash alone cannot prove the merge base.
+        with patch.object(adoption, "current_ref", side_effect=[master, "c"*40, "c"*40]), \
+                patch.object(a, "dispatch_validation"), \
+                patch.object(a, "verify_merge_inputs"), \
+                patch.object(a, "read_pr", side_effect=[draft, clean]), \
+                patch.object(a, "gh", side_effect=[
+                    ready, subprocess.CalledProcessError(1, "gh"),
+                    {"tree": {"sha": "tree"}, "parents": [{"sha": "0"*40}, {"sha": head}]},
+                ]) as gh:
+            with self.assertRaisesRegex(ValueError, "merge_reconcile_required"):
+                a.merge_and_publish(self.endpoint, master, prepared, {})
+            self.assertEqual(gh.call_count, 3)
+
+    def test_lost_merge_response_never_dispatches_an_unrelated_master(self):
+        head, master = self.head, self.master
+        number = 4
+        prepared = (number, head, "tree", "receipt")
+        ready = {"data": {"markPullRequestReadyForReview": {"pullRequest":
+                         {"isDraft": False, "headRefOid": head}}}}
+        draft = {"node_id": "id", "draft": True, "mergeable": None,
+                 "mergeable_state": "unknown",
+                 "base": {"sha": "f"*40}, "head": {"ref": "compass-proposals/" + head}}
+        clean = dict(draft, draft=False, mergeable=True, mergeable_state="clean")
+        with patch.object(adoption, "current_ref", side_effect=[master, "d"*40, "d"*40]), \
+                patch.object(a, "dispatch_validation"), \
+                patch.object(a, "verify_merge_inputs"), \
+                patch.object(a, "read_pr", side_effect=[draft, clean]), \
+                patch.object(a, "gh", side_effect=[
+                    ready, subprocess.CalledProcessError(1, "gh"),
+                    {"tree": {"sha": "wrong"}, "parents": [{"sha": "d"*40}, {"sha": head}]},
+                ]) as gh:
+            with self.assertRaisesRegex(ValueError, "merge_reconcile_required"):
+                a.merge_and_publish(self.endpoint, master, prepared, {})
+            self.assertEqual(gh.call_count, 3)
+
+    def test_lost_merge_response_before_merge_stays_reconcile_required(self):
+        head, master = self.head, self.master
+        number = 4
+        prepared = (number, head, "tree", "receipt")
+        ready = {"data": {"markPullRequestReadyForReview": {"pullRequest":
+                         {"isDraft": False, "headRefOid": head}}}}
+        draft = {"node_id": "id", "draft": True, "mergeable": None,
+                 "mergeable_state": "unknown",
+                 "base": {"sha": "f"*40}, "head": {"ref": "compass-proposals/" + head}}
+        clean = dict(draft, draft=False, mergeable=True, mergeable_state="clean")
+        # The live master ref still equals the prepared base: the merge never
+        # landed, so the run stays uncertain and must not retry or dispatch.
+        with patch.object(adoption, "current_ref", side_effect=[master, master, master]), \
+                patch.object(a, "dispatch_validation"), \
+                patch.object(a, "verify_merge_inputs"), \
+                patch.object(a, "read_pr", side_effect=[draft, clean]), \
+                patch.object(a, "gh", side_effect=[
+                    ready, subprocess.CalledProcessError(1, "gh"),
+                ]) as gh:
+            with self.assertRaisesRegex(ValueError, "merge_reconcile_required"):
+                a.merge_and_publish(self.endpoint, master, prepared, {})
+            self.assertEqual(gh.call_count, 2)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import copy
 from contextlib import redirect_stdout
+import hashlib
 import io
 import os
 import subprocess
@@ -13,7 +14,20 @@ import adoption
 import advisory as a
 import compass
 import generator
+import knowledge_pipeline
 import maintenance
+
+
+MASTER_SHA = "b" * 40
+
+
+def control_snapshot(epoch=7, authority="legacy", mode="manual"):
+    return {
+        "schema_version": 1,
+        "epoch": epoch,
+        "writer_authority": authority,
+        "pipeline_mode": mode,
+    }
 
 
 class AdvisoryTests(unittest.TestCase):
@@ -68,6 +82,85 @@ class AdvisoryTests(unittest.TestCase):
                 )
 
         self.assertEqual(guarded, ["legacy_advisory"])
+
+    def test_provider_response_is_bounded_and_closed_before_post_fence_read(self):
+        control_body = (json.dumps(
+            control_snapshot(), sort_keys=True, separators=(",", ":"),
+        ) + "\n").encode("utf-8")
+        control = {
+            "ref": "refs/heads/master",
+            "commit_sha": "b" * 40,
+            "path": "registry/knowledge-control.json",
+            "blob_sha": hashlib.sha1(f"blob {len(control_body)}\0".encode("ascii")
+                                     + control_body).hexdigest(),
+            "content": control_body,
+        }
+        events = []
+
+        class CountingControlEndpoint:
+            def __init__(self):
+                self.reads = 0
+                self.response_closed_at = []
+
+            def read_master_control(self):
+                self.reads += 1
+                self.response_closed_at.append("close" in events)
+                return copy.deepcopy(control)
+
+        fake_control = CountingControlEndpoint()
+
+        class FakeResponse:
+            def __enter__(self):
+                events.append("open")
+                return self
+
+            def __exit__(self, *_exc):
+                events.append("close")
+                return False
+
+            def read(self, size=-1):
+                events.append(("read", size))
+                return json.dumps({"data": []}).encode("utf-8")
+
+        class FakeOpener:
+            def open(self, *_args, **_kwargs):
+                events.append("http_open")
+                return FakeResponse()
+
+        environment = {
+            "GITHUB_REPOSITORY": "yohi/agent-compass",
+            "GITHUB_REF": "refs/heads/master",
+            "GITHUB_SHA": "b" * 40,
+            "GITHUB_EVENT_NAME": "schedule",
+            "GITHUB_ACTOR": "github-actions[bot]",
+            "KNOWLEDGE_CONTROL_MODE": "legacy",
+            "KNOWLEDGE_CONTROL_ENABLED": "true",
+        }
+        with patch.dict(os.environ, environment, clear=False), patch.dict(
+            os.environ, {"KNOWLEDGE_CONTROL_OPERATION": "legacy_advisory"},
+            clear=False,
+        ), patch.object(
+            knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True,
+        ), patch.object(
+            knowledge_pipeline, "GitHubControlEndpoint",
+            lambda *args, **kwargs: fake_control,
+        ), patch.object(a, "build_opener", return_value=FakeOpener()):
+            result = a.http_json(
+                "https://provider.invalid/chat/completions",
+                "synthetic-key",
+                {"messages": [{"role": "user", "content": "synthetic"}]},
+            )
+
+        self.assertEqual(result, {"data": []})
+        read_events = [item for item in events if isinstance(item, tuple)]
+        self.assertEqual(read_events, [("read", a.MAX_RESPONSE + 1)])
+        # guard pre-read, fenced pre-read, and fenced post-read: only the
+        # post-read must observe the provider response already closed.
+        self.assertEqual(fake_control.reads, 3)
+        self.assertEqual(fake_control.response_closed_at, [False, False, True])
+        self.assertEqual(
+            events, ["http_open", "open", ("read", a.MAX_RESPONSE + 1), "close"],
+        )
 
     def test_advisory_post_is_denied_when_operation_is_unset(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(

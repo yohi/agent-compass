@@ -305,27 +305,30 @@ def http_json(url, key, payload=None, limit=MAX_RESPONSE):
         data = json.dumps(payload, ensure_ascii=False).encode()
     request = Request(url, data=data, headers=headers)
 
-    def send_request():
+    def exchange():
+        # Open, bounded-read, and close the provider response inside the
+        # fenced effect: the post-effect control read must never happen with
+        # a live provider socket, and no partially-read body may outlive the
+        # fence.
         with stage("http_open"):
-            return build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+            response = build_opener(maintenance.NoRedirect()).open(request, timeout=180)
+        with response:
+            with stage("http_read"):
+                raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise InvalidAnswer("response_size")
+        try:
+            return adoption.parse_json(raw, limit)
+        except (ValueError, UnicodeError):
+            raise InvalidAnswer("response_json") from None
 
     operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
     if payload is not None:
         if operation != "legacy_advisory":
             raise ValueError("legacy_control_denied")
         import knowledge_pipeline
-        response = knowledge_pipeline.guard_legacy_effect(operation, send_request)
-    else:
-        response = send_request()
-    with response:
-        with stage("http_read"):
-            raw = response.read(limit + 1)
-    if len(raw) > limit:
-        raise InvalidAnswer("response_size")
-    try:
-        return adoption.parse_json(raw, limit)
-    except (ValueError, UnicodeError):
-        raise InvalidAnswer("response_json") from None
+        return knowledge_pipeline.guard_legacy_effect(operation, exchange)
+    return exchange()
 
 
 def openrouter_free(model, key):

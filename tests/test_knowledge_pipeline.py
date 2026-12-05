@@ -13,7 +13,13 @@ import knowledge_state
 from knowledge_state import GitStateBackend, InMemoryStore, empty_state
 from knowledge_types import canonical, revision_digest
 from knowledge_pipeline_fixtures import make_candidate, make_context, make_curator_result
-from test_knowledge_receipts import ReceiptEndpoint
+from test_knowledge_receipts import (
+    ReceiptEndpoint,
+    authority as receipt_authority,
+    candidate as receipt_candidate,
+    context_for as receipt_context,
+    decision_receipt as curator_decision_receipt,
+)
 
 
 REPOSITORY = "yohi/agent-compass"
@@ -960,6 +966,75 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
 
+    def test_resume_publishes_pending_publication_with_explicit_runtime(self):
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),
+        )
+        self.assertEqual(result["status"], "PUBLICATION_PENDING")
+        batch_id = endpoint.plan["batch_id"]
+        batch = store.load()[1]["batches"][batch_id]
+        # The runtime propagated into resume is the one run() derived and
+        # authorized against the control it acted on.
+        authorized = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+        # A later unrelated run replaces the ambient runtime context with an
+        # untrusted minimal one; only the propagated runtime may finish the work.
+        endpoint.runtime = {"repository": REPOSITORY, "run_id": 9001}
+
+        ambient = knowledge_pipeline.resume(batch, endpoint, store)
+
+        self.assertEqual(ambient["status"], "HOLD", ambient)
+        self.assertEqual(ambient["reason"], "pipeline_not_authorized")
+        self.assertEqual(endpoint.dispatch_calls, 1)
+
+        propagated = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+
+        self.assertEqual(propagated["status"], "PUBLISHED", propagated)
+        self.assertEqual(propagated["manifest_sha256"], endpoint.verified_manifest)
+        self.assertEqual(endpoint.merge_calls, 1)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+
+    def test_published_batch_reconciles_read_only_after_master_advances(self):
+        result, store, endpoint = self._run_autonomous_flow()
+        self.assertEqual(result["status"], "PUBLISHED")
+        batch_id = endpoint.plan["batch_id"]
+        batch = store.load()[1]["batches"][batch_id]
+        authorized = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+        # Master advances beyond the verified merge commit of this batch.
+        endpoint.current_master = "d" * 40
+        endpoint.control["commit_sha"] = "d" * 40
+        endpoint.merge_calls = 0
+        endpoint.dispatch_calls = 0
+
+        reconciled = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+
+        self.assertEqual(reconciled["status"], "PUBLISHED", reconciled)
+        self.assertIs(reconciled.get("read_only"), True)
+        self.assertEqual(reconciled["manifest_sha256"], endpoint.verified_manifest)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        row = store.load()[1]["batches"][batch_id]
+        self.assertEqual(row["status"], "PUBLISHED")
+        self.assertEqual(row["publication_manifest_sha256"], endpoint.verified_manifest)
+
+        endpoint.observed_manifest = "0" * 64
+        pending = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+        self.assertEqual(pending["status"], "PUBLICATION_PENDING", pending)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+        endpoint.canonical_merge_result = {"status": "RACE"}
+        alert = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+        self.assertEqual(alert["status"], "ALERT", alert)
+        self.assertEqual(alert["reason"], "master_advanced_race")
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
     def test_exact_manifest_mismatch_never_marks_batch_published(self):
         result, store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "observed_manifest", "0" * 64),
@@ -1083,6 +1158,136 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["ready_candidate_ids"], ["d" * 64])
         self.assertEqual(result["held_candidate_ids"], ["c" * 64])
         self.assertNotIn("secret provider payload", serialized)
+
+    def test_state_read_failure_is_candidate_local(self):
+        endpoint = PipelineEndpoint(sources=[])
+        candidates = []
+        contexts = {}
+        for ident in ("c" * 64, "d" * 64):
+            candidate = make_candidate(candidate_id=ident)
+            candidate["state"] = "VALIDATED"
+            candidates.append(candidate)
+            contexts[ident] = make_context(candidate)
+        endpoint.snapshot["context"]["candidate_contexts"] = contexts
+        for field in (
+            "sources", "targets", "practices", "generation", "audit",
+            "source_snapshots", "today_utc",
+        ):
+            endpoint.snapshot["context"][field] = copy.deepcopy(
+                contexts[candidates[0]["candidate_id"]][field],
+            )
+
+        class FlakyStore(CountingStore):
+            completed_commit = False
+            failed_once = False
+
+            def commit(self, expected_head, state):
+                result = super().commit(expected_head, state)
+                self.completed_commit = True
+                return result
+
+            def load(self):
+                if not self.failed_once and self.completed_commit:
+                    self.failed_once = True
+                    raise OSError("simulated state read failure")
+                return super().load()
+
+        store = FlakyStore()
+
+        def curate(candidate, *_):
+            return make_curator_result(
+                candidate, contexts[candidate["candidate_id"]],
+            )
+
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            try:
+                result = knowledge_pipeline.run(
+                    "assisted", store,
+                    {"discover_candidates": lambda *_: candidates, "curate": curate},
+                    endpoint, Clock(),
+                )
+            except OSError:
+                self.fail("an isolated state-read failure must hold only that candidate")
+
+        self.assertEqual(result["ready_candidate_ids"], ["c" * 64])
+        self.assertEqual(result["held_candidate_ids"], ["d" * 64])
+        self.assertEqual(store.failed_once, True)
+
+    def test_lost_effect_response_reports_reconcile_required_without_rechecking_control(self):
+        endpoint = PipelineEndpoint(sources=[])
+        control_reads = []
+        original_control = endpoint.read_master_control
+        endpoint.read_master_control = lambda: (
+            control_reads.append(1) or original_control()
+        )
+        reconciled = []
+
+        def reconciler(operation):
+            reconciled.append(operation)
+            return {"status": "RECONCILED"}
+
+        endpoint.reconcile_effect = reconciler
+
+        def applied_but_lost():
+            raise OSError("simulated lost response after the external write")
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="state_write",
+            runtime=endpoint.runtime_context(),
+            effect=applied_but_lost,
+        )
+
+        self.assertEqual(result["status"], "RECONCILE_REQUIRED")
+        self.assertIsNone(result.get("value"))
+        self.assertEqual(reconciled, ["state_write"])
+        self.assertEqual(len(control_reads), 1)
+
+    def test_receipt_endpoint_b_writes_receipts_while_control_reads_endpoint_a(self):
+        control_reads = []
+        control_snapshot_a = control_snapshot(epoch=7)
+
+        class ControlEndpointA:
+            def read_master_control(self):
+                control_reads.append(1)
+                return copy.deepcopy(control_snapshot_a)
+
+        control_a = ControlEndpointA()
+        receipt_endpoint_b = ReceiptEndpoint()
+        value = receipt_candidate()
+        authority = receipt_authority()
+        context = receipt_context(value)
+        receipt = curator_decision_receipt(value)
+        runtime = PipelineEndpoint(sources=[]).runtime
+
+        # The fence reads live control from control endpoint A; the receipt
+        # write and every receipt readback happen on receipt endpoint B.
+        fenced = knowledge_pipeline._FencedEndpoint(
+            receipt_endpoint_b, 7, runtime, control_endpoint=control_a,
+        )
+        pointer = knowledge_state.publish_receipt(receipt, fenced, authority)
+        receipt_endpoint_b.attest(receipt)
+
+        self.assertEqual(len(control_reads), 2)
+        self.assertEqual(pointer["issue_number"], authority["issue_number"])
+        self.assertEqual(
+            pointer["receipt_sha256"],
+            hashlib.sha256(canonical(receipt)).hexdigest(),
+        )
+
+        recovered = knowledge_state.recover_receipt_with_pointer(
+            value, context["reservation_id"], context, receipt_endpoint_b, authority,
+        )
+
+        self.assertEqual(recovered["status"], "AUTHENTICATED")
+        self.assertEqual(
+            recovered["receipt"]["reservation_id"], context["reservation_id"],
+        )
+        self.assertEqual(recovered["pointer"], pointer)
 
 
 if __name__ == "__main__":
