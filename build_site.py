@@ -166,9 +166,18 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("_site"))
     parser.add_argument(
+        "--today-utc",
+        metavar="YYYY-MM-DD",
+        help="pin model-selection freshness to this UTC date",
+    )
+    parser.add_argument(
         "--allow-incomplete-history",
         action="store_true",
         help="allow a bounded preview when local Git ancestry is shallow or incomplete",
     )
     args = parser.parse_args()
-    build(args.output, strict_history=not args.allow_incomplete_history)
+    build(
+        args.output,
+        today_utc=args.today_utc,
+        strict_history=not args.allow_incomplete_history,
+    )
