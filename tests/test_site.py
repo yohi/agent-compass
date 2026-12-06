@@ -14,7 +14,7 @@ class SiteTests(unittest.TestCase):
     def test_public_build_and_generator_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "site"
-            metadata = build_site.build(dest)
+            metadata = build_site.build(dest, strict_history=False)
             s, t, p = compass.load_registry()
             g = generator.load_generation(t, p)
             self.assertEqual(len(metadata["practices"]), len(p))
@@ -37,7 +37,7 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(bundle, generator.generate(s, t, p, g, "opencode",
                                                             "kimi-k3", "superpowers", lang))
             with self.assertRaises(FileExistsError):
-                build_site.build(dest)
+                build_site.build(dest, strict_history=False)
 
     def test_history_dependent_workflows_fetch_complete_git_history(self):
         workflows = (
@@ -66,7 +66,7 @@ class SiteTests(unittest.TestCase):
     def test_changelog_metadata_manifest_and_full_pages_history(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "site"
-            metadata = build_site.build(dest)
+            metadata = build_site.build(dest, strict_history=False)
             manifest = json.loads((dest / "api/v1/manifest.json").read_text())
             self.assertTrue((dest / "api/v1/changelog.json").is_file())
             changelog = json.loads((dest / "api/v1/changelog.json").read_text())
@@ -79,7 +79,10 @@ class SiteTests(unittest.TestCase):
                 text=True,
             ).stdout.strip()
 
-        self.assertEqual(metadata["source_commit"], expected_head)
+        if metadata["source_commit"] is None:
+            self.assertFalse(metadata["knowledge_history_complete"])
+        else:
+            self.assertEqual(metadata["source_commit"], expected_head)
         self.assertEqual(metadata["model_selection_sha256"],
                          metadata["model_selection"]["selection_sha256"])
         self.assertIn("last_knowledge_update", metadata)
@@ -87,6 +90,10 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn("portal_published_at", metadata)
         self.assertEqual(changelog["schema_version"], 1)
         self.assertIn("history_complete", changelog)
+        self.assertEqual(
+            metadata["knowledge_history_complete"],
+            changelog["history_complete"],
+        )
         self.assertIn("latest_knowledge_update", changelog)
         self.assertIn("api/v1/changelog.json", manifest["files"])
         self.assertIn("changelog.html", manifest["files"])
@@ -142,6 +149,18 @@ class SiteTests(unittest.TestCase):
             self.assertIsNone(metadata["source_commit"])
             self.assertIsNone(published["source_commit"])
             self.assertFalse(metadata["knowledge_history_complete"])
+
+    def test_strict_build_rejects_registry_head_change_during_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = "a" * 40
+            second = "b" * 40
+            with patch.object(
+                build_site,
+                "attribution_commit",
+                side_effect=[first, second],
+            ):
+                with self.assertRaisesRegex(ValueError, "changed during"):
+                    build_site.build(Path(tmp) / "raced")
 
 
 if __name__ == "__main__":

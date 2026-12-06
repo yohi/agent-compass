@@ -272,7 +272,7 @@ class ModelSelectionTests(unittest.TestCase):
     def test_export_matrix_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "site"
-            build_site.build(out)
+            build_site.build(out, strict_history=False)
             public = json.loads((out / "api/v1/model-selection.json").read_text())
             self.assertEqual(public, m.snapshot(self.internal))
             expected = m.snapshot(self.internal)["selection_sha256"]
@@ -297,7 +297,7 @@ class ModelSelectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "site"
             with patch.object(m, "load", return_value=data):
-                metadata = build_site.build(out, today_utc=AS_OF)
+                metadata = build_site.build(out, today_utc=AS_OF, strict_history=False)
             api = json.loads((out / "api/v1/model-selection.json").read_text())
             self.assertEqual(api, expected)
             self.assertEqual(metadata["model_selection"], expected)

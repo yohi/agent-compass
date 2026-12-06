@@ -49,17 +49,23 @@ def attribution_commit(repo=ROOT):
 
 
 def build(output, *, today_utc=None, strict_history=True):
+    source_commit = attribution_commit()
+    if source_commit is None and strict_history:
+        raise ValueError("strict public build requires registry data from an exact Git tree")
     sources, targets, practices = compass.load_registry()
     data = generator.load_generation(targets, practices)
     rules = auditor.load_rules(practices)
     selection = model_selection.snapshot(model_selection.load(), today_utc)
-    source_commit = attribution_commit()
-    if source_commit is None and strict_history:
-        raise ValueError("strict public build requires registry data from an exact Git tree")
-    history_head = subprocess.run(
-        ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
-        check=True, capture_output=True, text=True,
-    ).stdout.strip()
+    if source_commit is not None and attribution_commit() != source_commit:
+        if strict_history:
+            raise ValueError("registry Git tree changed during strict public build")
+        source_commit = None
+    history_head = source_commit
+    if history_head is None:
+        history_head = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
     changelog = knowledge_changelog.history(
         ROOT, history_head, strict=strict_history and source_commit is not None,
     )
