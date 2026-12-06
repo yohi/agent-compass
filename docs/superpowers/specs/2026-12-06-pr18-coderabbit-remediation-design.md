@@ -1,5 +1,14 @@
 # PR #18 CodeRabbit Remediation Design
 
+> **Decision update (2026-12-06):** The two contracts left open in this design
+> are resolved by the follow-up design
+> `2026-12-06-pr18-remaining-findings-design.md`: the evidence excerpt is
+> authenticated against the candidate's exact index snapshot (the linked
+> official page is provenance and is not required to repeat the excerpt), and
+> upstream verification accepts omitted optional `run_attempt` fields when the
+> exact attempt-specific endpoint pins the attempt, while any present
+> mismatch remains a hard rejection.
+
 ## Intent
 
 Address the CodeRabbit findings verified against PR #18 at

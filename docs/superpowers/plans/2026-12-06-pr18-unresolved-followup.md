@@ -1,5 +1,15 @@
 # PR #18 Unresolved Review Follow-up Implementation Plan
 
+> **Decision update (2026-12-06):** This plan's task commits are `49ce654`,
+> `d200d2c`, and `7f7350a`, with later fixes in `fdfcde3` and `b13bd95`; its
+> checkboxes below are stale. The Global Constraints on the evidence contract
+> and omitted `run_attempt` are superseded by
+> `docs/superpowers/specs/2026-12-06-pr18-remaining-findings-design.md`
+> (index snapshot is authoritative evidence; attempt-specific endpoints accept
+> omitted optional `run_attempt` fields while present mismatches stay
+> rejected). Follow-up work continues in
+> `docs/superpowers/plans/2026-12-06-pr18-remaining-findings.md`.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Resolve the actionable unresolved findings from the PR #18 triage with regression tests, then push verified commits to the existing PR branch.
