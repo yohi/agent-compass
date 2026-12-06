@@ -89,6 +89,7 @@ jobs:
           KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
+          KNOWLEDGE_ATTESTATION_STEP: Maintain and attest evidence
         run: |
           echo "KNOWLEDGE_STEP_LOG_BEGIN Maintain and attest evidence"
           python knowledge_github.py --stage maintenance
@@ -100,6 +101,7 @@ jobs:
           KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
+          KNOWLEDGE_ATTESTATION_STEP: Curate and attest decision
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           NVIDIA_FREE_TIER_CONFIRMED: ${{ vars.NVIDIA_FREE_TIER_CONFIRMED }}
           NVIDIA_PROTOTYPE_USE_CONFIRMED: ${{ vars.NVIDIA_PROTOTYPE_USE_CONFIRMED }}

@@ -1268,6 +1268,45 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "python knowledge_github.py --stage curate", text,
         )
 
+    def test_pipeline_workflow_attestation_steps_bind_receipt_kind(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+
+        def step_environment(step_name):
+            step = re.search(
+                rf"(?ms)^      - name: {re.escape(step_name)}\n"
+                rf"(?P<body>.*?)(?=^      - name: |\Z)",
+                text,
+            )
+            self.assertIsNotNone(step, step_name)
+            env = re.search(
+                r"(?m)^        env:\n(?P<values>"
+                r"(?:^          [^\n]*\n)+)",
+                step.group("body"),
+            )
+            self.assertIsNotNone(env, step_name)
+            return {
+                key.strip(): value.strip()
+                for key, value in (
+                    line.strip().split(":", 1)
+                    for line in env.group("values").splitlines()
+                )
+            }
+
+        self.assertEqual(
+            step_environment("Maintain and attest evidence").get(
+                "KNOWLEDGE_ATTESTATION_STEP",
+            ),
+            "Maintain and attest evidence",
+        )
+        self.assertEqual(
+            step_environment("Curate and attest decision").get(
+                "KNOWLEDGE_ATTESTATION_STEP",
+            ),
+            "Curate and attest decision",
+        )
+
     def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
             encoding="utf-8",
