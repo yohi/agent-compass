@@ -590,6 +590,29 @@ def _has_domain_conflict(candidate, context):
     return False
 
 
+def _curator_adoption_disposition(candidate, decision, policy, minimum_risk):
+    """Map an authenticated curator verdict onto the adoption disposition."""
+    if decision["verdict"] == "REJECT":
+        return _result(candidate["risk"], "REJECTED", "curator_rejected")
+    if decision["verdict"] == "OWNER_REQUIRED":
+        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
+    risk = max(
+        (candidate["risk"], decision["semantic_risk"], minimum_risk),
+        key=policy["risk_order"].index,
+    )
+    if risk == "INVALID":
+        return _result(risk, "REJECTED", "semantic_invalid")
+    if risk == "HIGH":
+        return _result(risk, "OWNER_REQUIRED", "high_risk")
+    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
+        return _result(risk, "RECOVERABLE", "exact_recuration_required")
+    if decision["verdict"] != "ADOPT":
+        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
+    if candidate["state"] != "CURATED":
+        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
+    return _result(risk, "READY", "authenticated_adopt")
+
+
 def _registration_assessment(candidate, decision, context, policy):
     kind = candidate["type"]
     if kind not in {
@@ -699,27 +722,8 @@ def _registration_assessment(candidate, decision, context, policy):
 
     if not _lifecycle_supported(candidate, context):
         return _result(candidate["risk"], "OWNER_REQUIRED", "lifecycle_evidence_missing")
-    if decision["verdict"] == "REJECT":
-        return _result(candidate["risk"], "REJECTED", "curator_rejected")
-    if decision["verdict"] == "OWNER_REQUIRED":
-        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
-    risk_order = policy["risk_order"]
     minimum = policy["minimum_risk_by_registration_type"][kind]
-    risk = max(
-        (candidate["risk"], decision["semantic_risk"], minimum),
-        key=risk_order.index,
-    )
-    if risk == "INVALID":
-        return _result(risk, "REJECTED", "semantic_invalid")
-    if risk == "HIGH":
-        return _result(risk, "OWNER_REQUIRED", "high_risk")
-    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
-        return _result(risk, "RECOVERABLE", "exact_recuration_required")
-    if decision["verdict"] != "ADOPT":
-        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
-    if candidate["state"] != "CURATED":
-        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
-    return _result(risk, "READY", "authenticated_adopt")
+    return _curator_adoption_disposition(candidate, decision, policy, minimum)
 
 
 def _semantic_source_update_assessment(candidate, decision, context, policy):
@@ -750,27 +754,8 @@ def _semantic_source_update_assessment(candidate, decision, context, policy):
     if evidence_error is not None:
         disposition = "RECOVERABLE" if evidence_error.startswith("evidence_") else "OWNER_REQUIRED"
         return _result(candidate["risk"], disposition, evidence_error)
-    if decision["verdict"] == "REJECT":
-        return _result(candidate["risk"], "REJECTED", "curator_rejected")
-    if decision["verdict"] == "OWNER_REQUIRED":
-        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
-    risk_order = policy["risk_order"]
     minimum = policy["minimum_risk_by_registration_type"]["SOURCE_UPDATE"]
-    risk = max(
-        (candidate["risk"], decision["semantic_risk"], minimum),
-        key=risk_order.index,
-    )
-    if risk == "INVALID":
-        return _result(risk, "REJECTED", "semantic_invalid")
-    if risk == "HIGH":
-        return _result(risk, "OWNER_REQUIRED", "high_risk")
-    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
-        return _result(risk, "RECOVERABLE", "exact_recuration_required")
-    if decision["verdict"] != "ADOPT":
-        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
-    if candidate["state"] != "CURATED":
-        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
-    return _result(risk, "READY", "authenticated_adopt")
+    return _curator_adoption_disposition(candidate, decision, policy, minimum)
 
 
 def _selection_evidence_assessment(candidate, decision, context, policy):
@@ -900,27 +885,8 @@ def _selection_evidence_assessment(candidate, decision, context, policy):
     if _has_domain_conflict(candidate, context):
         return _result(candidate["risk"], "OWNER_REQUIRED", "unresolved_conflict")
 
-    if decision["verdict"] == "REJECT":
-        return _result(candidate["risk"], "REJECTED", "curator_rejected")
-    if decision["verdict"] == "OWNER_REQUIRED":
-        return _result(candidate["risk"], "OWNER_REQUIRED", "curator_owner_required")
-    risk_order = policy["risk_order"]
     minimum = policy["minimum_risk_by_registration_type"]["SOURCE_UPDATE"]
-    risk = max(
-        (candidate["risk"], decision["semantic_risk"], minimum),
-        key=risk_order.index,
-    )
-    if risk == "INVALID":
-        return _result(risk, "REJECTED", "semantic_invalid")
-    if risk == "HIGH":
-        return _result(risk, "OWNER_REQUIRED", "high_risk")
-    if decision["verdict"] in {"REVISE", "NEED_EVIDENCE"}:
-        return _result(risk, "RECOVERABLE", "exact_recuration_required")
-    if decision["verdict"] != "ADOPT":
-        return _result(risk, "OWNER_REQUIRED", "verdict_unusable")
-    if candidate["state"] != "CURATED":
-        return _result(risk, "OWNER_REQUIRED", "candidate_not_curated")
-    return _result(risk, "READY", "authenticated_adopt")
+    return _curator_adoption_disposition(candidate, decision, policy, minimum)
 
 
 def assess(candidate: dict, receipt: dict, context: dict) -> dict:
