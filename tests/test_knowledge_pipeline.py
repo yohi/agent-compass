@@ -235,6 +235,12 @@ class BatchPipelineEndpoint(PipelineEndpoint):
         self.lose_merge_response = False
         self.lose_dispatch_response = False
         self.canonical_merge_result = None
+        self.publication_date = "2026-12-05"
+        self.publication_build_dates = []
+        self.publication_results = []
+        self.dispatch_observed_intents = []
+        self.dispatch_result = None
+        self.verified_run_ids = []
 
     def current_ref(self, ref):
         if ref == "master":
@@ -371,19 +377,41 @@ class BatchPipelineEndpoint(PipelineEndpoint):
             return {"status": "NOT_MERGED"}
         return copy.deepcopy(self.canonical_merge_result)
 
-    def expected_publication_manifest(self, batch_id, merge_sha):
+    def publication_build_date(self, batch_id, merge_sha):
         if merge_sha != "c" * 40:
             raise ValueError("merge_not_verified")
+        return self.publication_date
+
+    def expected_publication_manifest(self, batch_id, merge_sha, build_date=None):
+        if merge_sha != "c" * 40:
+            raise ValueError("merge_not_verified")
+        self.publication_build_dates.append(build_date)
         return self.verified_manifest
 
     def dispatch_pages(self, batch_id):
         self.dispatch_calls += 1
         self.publication_started = True
+        _, state = self.store.load()
+        row = state["batches"].get(batch_id)
+        self.dispatch_observed_intents.append(
+            copy.deepcopy(row.get("publication_dispatch"))
+            if isinstance(row, dict) else None
+        )
         if self.lose_dispatch_response:
             self.lose_dispatch_response = False
             raise OSError("simulated lost deployment response")
+        return copy.deepcopy(self.dispatch_result)
 
-    def verify_publication(self, batch_id):
+    def verify_publication(self, batch_id, build_date=None):
+        self.publication_build_dates.append(build_date)
+        _, state = self.store.load()
+        row = state["batches"].get(batch_id)
+        intent = row.get("publication_dispatch") if isinstance(row, dict) else None
+        self.verified_run_ids.append(
+            intent.get("run_id") if isinstance(intent, dict) else None
+        )
+        if self.publication_results:
+            return copy.deepcopy(self.publication_results.pop(0))
         if not self.publication_started:
             return {"status": "NOT_FOUND"}
         return {"manifest_sha256": self.observed_manifest}
@@ -1954,6 +1982,118 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
 
+    def test_repeated_pages_not_found_does_not_dispatch_again(self):
+        def keep_run_invisible(endpoint):
+            endpoint.publication_results = [
+                {"status": "NOT_FOUND"},
+                {"status": "NOT_FOUND"},
+                {"status": "NOT_FOUND"},
+                {"manifest_sha256": endpoint.verified_manifest},
+            ]
+
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=keep_run_invisible,
+        )
+
+        self.assertEqual(result["status"], "PUBLICATION_PENDING", result)
+        batch_id = endpoint.plan["batch_id"]
+        pending = store.load()[1]["batches"][batch_id]
+        intent = pending.get("publication_dispatch")
+        self.assertEqual(intent, {
+            "merge_sha": "c" * 40,
+            "manifest_sha256": endpoint.verified_manifest,
+            "build_date": endpoint.publication_date,
+            "attempt": 1,
+            "run_id": None,
+        })
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        self.assertEqual(endpoint.dispatch_observed_intents, [intent])
+
+        repeated = knowledge_pipeline.resume(pending, endpoint, store)
+        self.assertEqual(repeated["status"], "PUBLICATION_PENDING", repeated)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+
+        visible = knowledge_pipeline.resume(
+            store.load()[1]["batches"][batch_id],
+            endpoint,
+            store,
+        )
+        self.assertEqual(visible["status"], "PUBLISHED", visible)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        published = store.load()[1]["batches"][batch_id]
+        self.assertEqual(published["published_build_date"], endpoint.publication_date)
+        self.assertNotIn("publication_dispatch", published)
+
+    def test_dispatch_response_run_id_is_persisted_and_reconciled_directly(self):
+        def return_run_id_after_dispatch(endpoint):
+            endpoint.dispatch_result = {"workflow_run_id": 909}
+            endpoint.publication_results = [
+                {"status": "NOT_FOUND"},
+                {"status": "IN_PROGRESS"},
+            ]
+
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=return_run_id_after_dispatch,
+        )
+
+        self.assertEqual(result["status"], "PUBLICATION_PENDING", result)
+        batch_id = endpoint.plan["batch_id"]
+        pending = store.load()[1]["batches"][batch_id]
+        self.assertEqual(
+            pending["publication_dispatch"]["run_id"],
+            909,
+        )
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        self.assertEqual(endpoint.verified_run_ids, [None, 909])
+
+        endpoint.publication_results = [{"status": "NOT_FOUND"}]
+        resumed = knowledge_pipeline.resume(pending, endpoint, store)
+
+        self.assertEqual(resumed["status"], "PUBLICATION_PENDING", resumed)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        self.assertEqual(endpoint.verified_run_ids[-1], 909)
+
+    def test_visible_terminal_pages_failure_allows_one_new_attempt(self):
+        def make_terminal_after_visibility(endpoint):
+            endpoint.publication_results = [
+                {"status": "NOT_FOUND"},
+                {"status": "IN_PROGRESS"},
+                {"status": "IN_PROGRESS"},
+                {"status": "FAILED"},
+                {"status": "NOT_FOUND"},
+            ]
+
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=make_terminal_after_visibility,
+        )
+        batch_id = endpoint.plan["batch_id"]
+        self.assertEqual(result["status"], "PUBLICATION_PENDING", result)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        self.assertEqual(
+            store.load()[1]["batches"][batch_id]["publication_dispatch"]["attempt"],
+            1,
+        )
+
+        still_running = knowledge_pipeline.resume(
+            store.load()[1]["batches"][batch_id],
+            endpoint,
+            store,
+        )
+        self.assertEqual(still_running["status"], "PUBLICATION_PENDING")
+        self.assertEqual(endpoint.dispatch_calls, 1)
+
+        retried = knowledge_pipeline.resume(
+            store.load()[1]["batches"][batch_id],
+            endpoint,
+            store,
+        )
+        self.assertEqual(retried["status"], "PUBLICATION_PENDING", retried)
+        self.assertEqual(endpoint.dispatch_calls, 2)
+        self.assertEqual(
+            store.load()[1]["batches"][batch_id]["publication_dispatch"]["attempt"],
+            2,
+        )
+
     def test_resume_publishes_pending_publication_with_explicit_runtime(self):
         result, store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),
@@ -2046,6 +2186,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         batch = state["batches"][batch_id]
         batch["status"] = "MERGED"
         batch.pop("publication_manifest_sha256", None)
+        batch.pop("published_build_date", None)
         store.commit(head, state)
         authorized = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
         endpoint.current_master = "d" * 40
@@ -2099,12 +2240,12 @@ class KnowledgePipelineTests(unittest.TestCase):
             verify = endpoint.verify_publication
             reads = 0
 
-            def eventually_visible(batch_id):
+            def eventually_visible(batch_id, build_date=None):
                 nonlocal reads
                 reads += 1
                 if reads == 2:
                     return {"status": "NOT_FOUND"}
-                return verify(batch_id)
+                return verify(batch_id, build_date=build_date)
 
             endpoint.verify_publication = eventually_visible
 

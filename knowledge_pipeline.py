@@ -2088,8 +2088,20 @@ def _verify_published_read_only(endpoint, batch_id, row, canonical_merge):
     verify = getattr(endpoint, "verify_publication", None)
     if not callable(expected_getter) or not callable(verify):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    build_date = row.get("published_build_date")
+    if build_date is not None:
+        try:
+            knowledge_state._valid_day(
+                build_date, "publication_build_date",
+            )
+        except ValueError:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     try:
-        expected_manifest = expected_getter(batch_id, canonical_merge["merge_sha"])
+        expected_manifest = expected_getter(
+            batch_id,
+            canonical_merge["merge_sha"],
+            build_date=build_date,
+        )
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if not isinstance(expected_manifest, str) \
@@ -2099,7 +2111,7 @@ def _verify_published_read_only(endpoint, batch_id, row, canonical_merge):
     if recorded_manifest is not None and recorded_manifest != expected_manifest:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     try:
-        observed = verify(batch_id)
+        observed = verify(batch_id, build_date=build_date)
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if isinstance(observed, dict) \
@@ -2209,19 +2221,49 @@ def resume(batch, endpoint, store, runtime=None):
     if not isinstance(merged, dict) or merged.get("status") not in {"MERGED", "PUBLISHED"}:
         return {"status": "HOLD", "batch_id": batch_id}
     expected_getter = getattr(endpoint, "expected_publication_manifest", None)
+    build_date_getter = getattr(endpoint, "publication_build_date", None)
     verify = getattr(endpoint, "verify_publication", None)
     dispatch = getattr(endpoint, "dispatch_pages", None)
-    if not callable(expected_getter) or not callable(verify) or not callable(dispatch):
+    if not callable(expected_getter) or not callable(build_date_getter) \
+            or not callable(verify) or not callable(dispatch):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    merge_sha = merged["merge_sha"]
     try:
-        expected_manifest = expected_getter(batch_id, merged["merge_sha"])
+        _state_head, latest_state = store.load()
+        publication_row = latest_state["batches"].get(batch_id)
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if not isinstance(publication_row, dict) \
+            or publication_row.get("status") != "MERGED" \
+            or publication_row.get("merge_sha") != merge_sha:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    intent = publication_row.get("publication_dispatch")
+    try:
+        build_date = (
+            intent.get("build_date")
+            if isinstance(intent, dict)
+            else build_date_getter(batch_id, merge_sha)
+        )
+        knowledge_state._valid_day(build_date, "publication_build_date")
+        expected_manifest = expected_getter(
+            batch_id, merge_sha, build_date=build_date,
+        )
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if isinstance(intent, dict) and (
+        intent.get("merge_sha") != merge_sha
+        or intent.get("manifest_sha256") != expected_manifest
+        or intent.get("build_date") != build_date
+    ):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    recorded_manifest = publication_row.get("publication_manifest_sha256")
+    if recorded_manifest is not None and recorded_manifest != expected_manifest:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
 
     try:
-        observed = verify(batch_id)
+        observed = verify(batch_id, build_date=build_date)
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if isinstance(observed, dict) \
@@ -2229,49 +2271,128 @@ def resume(batch, endpoint, store, runtime=None):
         published = True
     else:
         published = False
-        if isinstance(observed, dict) and observed.get("status") == "IN_PROGRESS":
-            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-        if isinstance(observed, dict) and observed.get("status") not in {
-            "NOT_FOUND", "FAILED", "OUTDATED",
-        }:
-            return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
-    if not published:
-        dispatched = execute_fenced_effect(
-            endpoint,
-            expected_epoch=current["control_epoch"],
-            operation="pages_dispatch",
-            runtime=runtime,
-            effect=lambda: dispatch(batch_id),
+        observed_status = (
+            observed.get("status") if isinstance(observed, dict) else None
         )
-        if dispatched.get("status") not in {"COMPLETED", "RECONCILED"}:
+        if observed_status == "IN_PROGRESS":
             return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-        try:
-            observed = verify(batch_id)
-        except Exception:
+        if isinstance(intent, dict) and observed_status == "NOT_FOUND":
+            # The dispatch may have succeeded while run indexing is delayed.
+            # Keep the intent durable and never issue a second POST on absence.
             return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-        if isinstance(observed, dict) and observed.get("status") in {
-            "NOT_FOUND", "IN_PROGRESS",
-        }:
-            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-        if not isinstance(observed, dict) \
-                or observed.get("manifest_sha256") != expected_manifest:
+        if observed_status not in {"NOT_FOUND", "FAILED", "OUTDATED"}:
             return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
 
-    new_head, updated = store.load()
-    row = updated["batches"].get(batch_id)
-    if not isinstance(row, dict) or row.get("status") not in {"MERGED", "PUBLISHED"}:
+    def persist_intent(next_intent, previous_intent):
+        try:
+            head, updated = store.load()
+            row = updated["batches"].get(batch_id)
+            if not isinstance(row, dict) or row.get("status") != "MERGED" \
+                    or row.get("merge_sha") != merge_sha \
+                    or row.get("publication_dispatch") != previous_intent:
+                return False
+            row["publication_dispatch"] = deepcopy(next_intent)
+            _FencedStore(
+                store, endpoint, current["control_epoch"], runtime,
+            ).commit(head, updated)
+        except Exception:
+            return False
+        return True
+
+    def persist_run_id(run_id, expected_intent):
+        try:
+            head, updated = store.load()
+            row = updated["batches"].get(batch_id)
+            if not isinstance(row, dict) \
+                    or row.get("publication_dispatch") != expected_intent:
+                return False
+            row["publication_dispatch"]["run_id"] = run_id
+            _FencedStore(
+                store, endpoint, current["control_epoch"], runtime,
+            ).commit(head, updated)
+        except Exception:
+            return False
+        return True
+
+    def persist_published():
+        try:
+            head, updated = store.load()
+            row = updated["batches"].get(batch_id)
+            if not isinstance(row, dict) or row.get("status") != "MERGED" \
+                    or row.get("merge_sha") != merge_sha \
+                    or row.get("publication_dispatch") != intent:
+                return False
+            row["status"] = "PUBLISHED"
+            row["publication_manifest_sha256"] = expected_manifest
+            row["published_build_date"] = build_date
+            row.pop("publication_dispatch", None)
+            _FencedStore(
+                store, endpoint, current["control_epoch"], runtime,
+            ).commit(head, updated)
+        except Exception:
+            return False
+        return True
+
+    if published:
+        if not persist_published():
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        return {
+            "status": "PUBLISHED",
+            "batch_id": batch_id,
+            "manifest_sha256": expected_manifest,
+            "source_commit": merge_sha,
+        }
+
+    attempt = intent.get("attempt", 0) + 1 if isinstance(intent, dict) else 1
+    next_intent = {
+        "merge_sha": merge_sha,
+        "manifest_sha256": expected_manifest,
+        "build_date": build_date,
+        "attempt": attempt,
+        "run_id": None,
+    }
+    if not persist_intent(next_intent, intent):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-    row["status"] = "PUBLISHED"
-    row["publication_manifest_sha256"] = expected_manifest
+    intent = next_intent
+
+    dispatched = execute_fenced_effect(
+        endpoint,
+        expected_epoch=current["control_epoch"],
+        operation="pages_dispatch",
+        runtime=runtime,
+        effect=lambda: dispatch(batch_id),
+    )
+    if dispatched.get("status") not in {"COMPLETED", "RECONCILED"}:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    dispatch_value = dispatched.get("value")
+    if isinstance(dispatch_value, dict):
+        run_id = dispatch_value.get("workflow_run_id")
+        if set(dispatch_value) != {"workflow_run_id"} \
+                or type(run_id) is not int or run_id <= 0:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if not persist_run_id(run_id, intent):
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        intent = dict(intent, run_id=run_id)
+    elif dispatch_value is not None and dispatch_value is not True:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+
     try:
-        _FencedStore(
-            store, endpoint, current["control_epoch"], runtime,
-        ).commit(new_head, updated)
+        observed = verify(batch_id, build_date=build_date)
     except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if not isinstance(observed, dict):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if observed.get("manifest_sha256") != expected_manifest:
+        if observed.get("status") in {
+            "NOT_FOUND", "IN_PROGRESS", "FAILED", "OUTDATED",
+        }:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
+    if not persist_published():
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     return {
         "status": "PUBLISHED",
         "batch_id": batch_id,
         "manifest_sha256": expected_manifest,
-        "source_commit": merged.get("merge_sha"),
+        "source_commit": merge_sha,
     }

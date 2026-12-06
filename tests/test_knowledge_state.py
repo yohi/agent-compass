@@ -125,6 +125,71 @@ class KnowledgeStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "batch_record_size"):
             validate_state(oversized_record)
 
+    def test_merged_batch_publication_intent_is_exact_and_merge_bound(self):
+        batch_id = "b" * 64
+        state = empty_state()
+        state["batches"][batch_id] = {
+            "batch_id": batch_id,
+            "status": "MERGED",
+            "merge_sha": "a" * 40,
+            "publication_dispatch": {
+                "merge_sha": "a" * 40,
+                "manifest_sha256": "c" * 64,
+                "build_date": "2026-12-06",
+                "attempt": 1,
+                "run_id": None,
+            },
+        }
+        validate_state(state)
+
+        invalid_markers = []
+        for field, value in (
+            ("merge_sha", "d" * 40),
+            ("manifest_sha256", "not-a-digest"),
+            ("build_date", "2027-02-30"),
+            ("attempt", 0),
+            ("attempt", True),
+            ("run_id", 0),
+            ("run_id", False),
+        ):
+            invalid = copy.deepcopy(state)
+            invalid["batches"][batch_id]["publication_dispatch"][field] = value
+            invalid_markers.append((field, value, invalid))
+        unknown = copy.deepcopy(state)
+        unknown["batches"][batch_id]["publication_dispatch"]["extra"] = "unexpected"
+        invalid_markers.append(("unknown", "extra", unknown))
+        missing = copy.deepcopy(state)
+        del missing["batches"][batch_id]["publication_dispatch"]["attempt"]
+        invalid_markers.append(("missing", "attempt", missing))
+
+        for label, value, invalid in invalid_markers:
+            with self.subTest(field=label, value=value), self.assertRaises(ValueError):
+                validate_state(invalid)
+
+    def test_published_build_date_is_validated_and_legacy_rows_remain_readable(self):
+        batch_id = "b" * 64
+        state = empty_state()
+        state["batches"][batch_id] = {
+            "batch_id": batch_id,
+            "status": "PUBLISHED",
+            "merge_sha": "a" * 40,
+            "publication_manifest_sha256": "c" * 64,
+            "published_build_date": "2026-12-06",
+        }
+        validate_state(state)
+
+        invalid = copy.deepcopy(state)
+        invalid["batches"][batch_id]["published_build_date"] = "2026-02-30"
+        with self.assertRaises(ValueError):
+            validate_state(invalid)
+
+        legacy = empty_state()
+        legacy["batches"][batch_id] = {
+            "batch_id": batch_id,
+            "status": "PUBLISHED",
+        }
+        validate_state(legacy)
+
     def test_git_backend_is_read_only_when_branch_is_absent(self):
         endpoint = FakeGitEndpoint()
         with self.assertRaises(FileNotFoundError):

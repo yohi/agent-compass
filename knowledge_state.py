@@ -326,6 +326,55 @@ def validate_state(state: dict) -> KnowledgeState:
     for ident, value in batches.items():
         _sha256(ident, "batch_id")
         _require(isinstance(value, dict), "batch_record")
+        if "publication_manifest_sha256" in value:
+            _sha256(
+                value["publication_manifest_sha256"],
+                "batch_publication_manifest",
+            )
+        if "publication_dispatch" in value:
+            marker = value["publication_dispatch"]
+            _require(
+                value.get("status") == "MERGED"
+                and isinstance(marker, dict)
+                and set(marker) == {
+                    "merge_sha", "manifest_sha256", "build_date",
+                    "attempt", "run_id",
+                },
+                "batch_publication_dispatch_shape",
+            )
+            _git_sha(marker["merge_sha"], "batch_publication_dispatch_merge")
+            _require(
+                marker["merge_sha"] == value.get("merge_sha"),
+                "batch_publication_dispatch_merge",
+            )
+            _sha256(
+                marker["manifest_sha256"],
+                "batch_publication_dispatch_manifest",
+            )
+            _valid_day(
+                marker["build_date"],
+                "batch_publication_dispatch_date",
+            )
+            _require(
+                type(marker["attempt"]) is int and marker["attempt"] > 0,
+                "batch_publication_dispatch_attempt",
+            )
+            _require(
+                marker["run_id"] is None
+                or type(marker["run_id"]) is int and marker["run_id"] > 0,
+                "batch_publication_dispatch_run",
+            )
+        if "published_build_date" in value:
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_dispatch" not in value
+                and "publication_manifest_sha256" in value,
+                "batch_published_date_state",
+            )
+            _valid_day(
+                value["published_build_date"],
+                "batch_published_date",
+            )
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)

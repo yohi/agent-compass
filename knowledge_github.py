@@ -2504,6 +2504,7 @@ class GitHubPipelineEndpoint:
             head_repository = run.get("head_repository")
             if type(run_id) is not int or run_id <= 0 or run_id in seen_ids \
                     or type(attempt) is not int or attempt <= 0 \
+                    or type(run.get("workflow_id")) is not int \
                     or run.get("workflow_id") != workflow_id \
                     or run.get("path") != ".github/workflows/pages.yml" \
                     or run.get("head_branch") != "master" \
@@ -2530,16 +2531,34 @@ class GitHubPipelineEndpoint:
         )
         return details, (runs[-1] if runs else None)
 
-    def _pages_run_status(self, merge_sha):
-        details, selected = self._latest_pages_run(merge_sha)
-        if selected is None:
-            return {"status": "NOT_FOUND"}
-        run_id = selected["id"]
-        attempt = selected["run_attempt"]
-        run = self.get_run(run_id)
+    def _pages_run_status(self, merge_sha, run_id=None):
+        details = self._pages_workflow_info(merge_sha)
+        expected_attempt = None
+        if run_id is None:
+            runs = self._pages_workflow_runs(
+                details["workflow_id"], merge_sha,
+            )
+            if not runs:
+                return {"status": "NOT_FOUND"}
+            selected = runs[-1]
+            run_id = selected["id"]
+            expected_attempt = selected["run_attempt"]
+        else:
+            self._positive_id(run_id, "github_pages_run_id")
+        try:
+            run = self.get_run(run_id)
+        except GitHubAPIError as exc:
+            if exc.status == 404 and expected_attempt is None:
+                return {"status": "NOT_FOUND", "run_id": run_id}
+            raise
         repository = run.get("repository")
         head_repository = run.get("head_repository")
-        if run.get("run_attempt") != attempt \
+        attempt = run.get("run_attempt")
+        if type(run.get("id")) is not int or run.get("id") != run_id \
+                or type(run.get("workflow_id")) is not int \
+                or type(attempt) is not int or attempt <= 0 \
+                or expected_attempt is not None \
+                and attempt != expected_attempt \
                 or run.get("workflow_id") != details["workflow_id"] \
                 or run.get("path") != ".github/workflows/pages.yml" \
                 or run.get("head_branch") != "master" \
@@ -2550,10 +2569,24 @@ class GitHubPipelineEndpoint:
                 or not isinstance(head_repository, dict) \
                 or head_repository.get("full_name") != REPOSITORY:
             raise ValueError("github_pages_run_changed")
+        self._parse_pages_created_at(run.get("created_at"))
+        if run.get("status") not in {
+            "queued", "waiting", "requested", "pending", "in_progress",
+            "completed",
+        }:
+            raise ValueError("github_pages_run_status")
         if run.get("status") != "completed":
-            return {"status": "IN_PROGRESS", "run_id": run_id}
+            return {
+                "status": "IN_PROGRESS",
+                "run_id": run_id,
+                "run_attempt": attempt,
+            }
         if run.get("conclusion") != "success":
-            return {"status": "FAILED", "run_id": run_id}
+            return {
+                "status": "FAILED",
+                "run_id": run_id,
+                "run_attempt": attempt,
+            }
         jobs = self.get_attempt_jobs(run_id, attempt)
         required_jobs = {}
         for job in jobs["jobs"]:
@@ -2648,22 +2681,45 @@ class GitHubPipelineEndpoint:
                     shell=False,
                 )
 
-    def expected_publication_manifest(self, batch_id, merge_sha):
-        """Return SHA-256 of the exact deterministic manifest for a merge."""
+    def publication_build_date(self, batch_id, merge_sha):
+        """Return the persisted date, or the exact/latest Pages run date."""
         row = self._publication_row(batch_id, merge_sha)
-        details, latest_run = self._latest_pages_run(merge_sha)
-        if latest_run is None:
-            build_date = datetime.now(timezone.utc).date().isoformat()
-            run_id = None
+        intent = row.get("publication_dispatch")
+        if isinstance(intent, dict):
+            if intent.get("merge_sha") != merge_sha:
+                raise ValueError("github_publication_dispatch_merge")
+            build_date = intent.get("build_date")
         else:
-            build_date = self._parse_pages_created_at(
-                latest_run.get("created_at"),
+            _details, latest_run = self._latest_pages_run(merge_sha)
+            build_date = (
+                self._parse_pages_created_at(latest_run.get("created_at"))
+                if latest_run is not None
+                else datetime.now(timezone.utc).date().isoformat()
             )
-            run_id = latest_run["id"]
+        try:
+            knowledge_state._valid_day(
+                build_date, "github_publication_build_date",
+            )
+        except ValueError:
+            raise ValueError("github_publication_build_date") from None
+        return build_date
+
+    def expected_publication_manifest(
+        self, batch_id, merge_sha, build_date=None,
+    ):
+        """Return SHA-256 of the exact deterministic manifest for a merge/date."""
+        self._publication_row(batch_id, merge_sha)
+        if build_date is None:
+            build_date = self.publication_build_date(batch_id, merge_sha)
+        try:
+            knowledge_state._valid_day(
+                build_date, "github_publication_build_date",
+            )
+        except ValueError:
+            raise ValueError("github_publication_build_date") from None
         cache_key = (batch_id, merge_sha)
         cached = self._publication_manifests.get(cache_key)
-        if not isinstance(cached, dict) or cached.get("build_date") != build_date \
-                or cached.get("run_id") != run_id:
+        if not isinstance(cached, dict) or cached.get("build_date") != build_date:
             builder = self._publication_builder or self._build_publication_manifest
             manifest_bytes = builder(merge_sha, build_date)
             if not isinstance(manifest_bytes, bytes) \
@@ -2685,13 +2741,13 @@ class GitHubPipelineEndpoint:
             self._publication_manifests[cache_key] = {
                 "bytes": manifest_bytes,
                 "build_date": build_date,
-                "run_id": run_id,
+                "run_id": None,
             }
         return hashlib.sha256(
             self._publication_manifests[cache_key]["bytes"],
         ).hexdigest()
 
-    def verify_publication(self, batch_id):
+    def verify_publication(self, batch_id, build_date=None):
         """Verify Pages workflow success and exact public manifest/exports."""
         try:
             _state_head, state = self.store.load()
@@ -2704,19 +2760,34 @@ class GitHubPipelineEndpoint:
             "MERGED", "PUBLISHED",
         }:
             raise ValueError("github_publication_batch_state")
-        expected_sha = self.expected_publication_manifest(batch_id, merge_sha)
-        pages = self._pages_run_status(merge_sha)
+        intent = row.get("publication_dispatch")
+        if build_date is None:
+            build_date = row.get("published_build_date")
+            if build_date is None and isinstance(intent, dict):
+                build_date = intent.get("build_date")
+            if build_date is None:
+                build_date = self.publication_build_date(batch_id, merge_sha)
+        try:
+            knowledge_state._valid_day(
+                build_date, "github_publication_build_date",
+            )
+        except ValueError:
+            raise ValueError("github_publication_build_date") from None
+        expected_sha = self.expected_publication_manifest(
+            batch_id, merge_sha, build_date=build_date,
+        )
+        run_id = (
+            intent.get("run_id")
+            if isinstance(intent, dict)
+            else None
+        )
+        pages = self._pages_run_status(merge_sha, run_id=run_id)
         if pages.get("status") != "SUCCESS":
             return {"status": pages.get("status", "FAILED")}
         cache_key = (batch_id, merge_sha)
         cached = self._publication_manifests.get(cache_key)
-        if not isinstance(cached, dict) or cached.get("run_id") != pages.get("run_id"):
-            expected_sha = self.expected_publication_manifest(
-                batch_id, merge_sha,
-            )
-            cached = self._publication_manifests.get(cache_key)
         if not isinstance(cached, dict) \
-                or cached.get("run_id") != pages.get("run_id") \
+                or cached.get("build_date") != build_date \
                 or hashlib.sha256(cached.get("bytes", b"")).hexdigest() \
                 != expected_sha:
             return {"status": "OUTDATED"}
@@ -2748,17 +2819,49 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_pages_batch_state")
         merge_sha = row.get("merge_sha")
         self._checked_sha(merge_sha, "github_pages_merge_sha")
+        intent = row.get("publication_dispatch")
+        if not isinstance(intent, dict) \
+                or intent.get("merge_sha") != merge_sha:
+            raise ValueError("github_pages_dispatch_intent")
+        build_date = intent.get("build_date")
+        manifest_sha = intent.get("manifest_sha256")
+        try:
+            knowledge_state._valid_day(
+                build_date, "github_pages_dispatch_date",
+            )
+        except ValueError:
+            raise ValueError("github_pages_dispatch_date") from None
+        if not isinstance(manifest_sha, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(manifest_sha):
+            raise ValueError("github_pages_dispatch_manifest")
         if self.current_control_epoch() != row.get("control_epoch"):
             raise ValueError("github_pages_control_changed")
         if self.current_ref("master") != merge_sha:
             raise ValueError("github_pages_master_changed")
         self._publication_row(batch_id, merge_sha)
-        self.expected_publication_manifest(batch_id, merge_sha)
+        expected_manifest = self.expected_publication_manifest(
+            batch_id, merge_sha, build_date=build_date,
+        )
+        if expected_manifest != manifest_sha:
+            raise ValueError("github_pages_dispatch_manifest")
+        if intent.get("run_id") is not None:
+            # A previously identified run remains authoritative. Its absence
+            # is ambiguous, not permission to issue another dispatch.
+            pages = self._pages_run_status(
+                merge_sha, run_id=intent["run_id"],
+            )
+            if pages.get("status") == "NOT_FOUND":
+                return False
+            if pages.get("status") in {"IN_PROGRESS", "SUCCESS"}:
+                return True
+            return False
         pages = self._pages_run_status(merge_sha)
         if pages.get("status") == "IN_PROGRESS":
             return True
         if pages.get("status") == "SUCCESS":
-            verified = self.verify_publication(batch_id)
+            verified = self.verify_publication(
+                batch_id, build_date=build_date,
+            )
             if verified.get("manifest_sha256") == hashlib.sha256(
                 self._publication_manifests[(batch_id, merge_sha)]["bytes"],
             ).hexdigest():
@@ -2771,11 +2874,20 @@ class GitHubPipelineEndpoint:
             "POST",
             f"repos/{REPOSITORY}/actions/workflows/"
             f"{details['workflow_id']}/dispatches",
-            {"ref": "master"},
+            {
+                "ref": "master",
+                "inputs": {"build_date": build_date},
+            },
         )
-        if result is not None:
+        if result is None:
+            return True
+        if isinstance(result, dict) \
+                and set(result) == {"workflow_run_id"} \
+                and type(result["workflow_run_id"]) is int \
+                and result["workflow_run_id"] > 0:
+            return result
+        else:
             raise ValueError("github_pages_dispatch_response")
-        return True
 
     def get_ref(self, ref):
         branch = self._branch_path(ref)
