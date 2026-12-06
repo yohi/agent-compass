@@ -1,0 +1,3151 @@
+"""GitHub REST adapters for the fenced knowledge pipeline.
+
+Mutating methods are called only through ``knowledge_pipeline``'s fenced
+endpoint wrappers. This module deliberately does not bootstrap missing state
+refs, receipt issues, or activation configuration.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+from copy import deepcopy
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+import compass
+import knowledge_batch
+import knowledge_pipeline
+import knowledge_state
+from knowledge_types import canonical, revision_digest, validate_candidate
+
+
+REPOSITORY = knowledge_pipeline.REPOSITORY
+_GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
+_BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,200}\Z")
+_STATE_PATH = re.compile(
+    r"state/(?:meta\.json|(?:candidates|attempts|batches)/[0-9a-f]{64}\.json)\Z",
+)
+_STATE_DIRECTORIES = frozenset({
+    "state", "state/candidates", "state/attempts", "state/batches",
+})
+_RECEIPT_MARKER = "<!-- agent-compass-knowledge-receipt-v1\n"
+_BOT_LOGIN = "github-actions[bot]"
+_BOT_ID = 41898282
+_GITHUB_APP_ID = 15368
+_GITHUB_APP_SLUG = "github-actions"
+_HANDOFF_MAX_BYTES = 32 * 1024 * 1024
+_HANDOFF_MAX_CANDIDATES = 100
+
+
+class GitHubAPIError(RuntimeError):
+    def __init__(self, status=None):
+        super().__init__("github_api_unavailable")
+        self.status = status
+
+
+class _SingleHttpsRedirect(HTTPRedirectHandler):
+    """Follow one signed-log redirect without forwarding the repository token."""
+
+    def __init__(self):
+        super().__init__()
+        self.redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        self.redirect_count += 1
+        if self.redirect_count != 1 or parsed.scheme != "https" \
+                or not parsed.hostname or parsed.username is not None \
+                or parsed.password is not None:
+            raise GitHubAPIError()
+        return Request(
+            newurl,
+            headers={"User-Agent": "AgentCompass/0.1", "Accept": "text/plain"},
+            method="GET",
+        )
+
+
+def _positive_env_int(env, key):
+    value = env.get(key)
+    if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]{0,15}", value):
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        return None
+
+
+def _strict_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("github_json_duplicate_key")
+        value[key] = item
+    return value
+
+
+def _candidate_handoff_path(env, root):
+    runner_temp = env.get("RUNNER_TEMP")
+    run_id = _positive_env_int(env, "GITHUB_RUN_ID")
+    run_attempt = _positive_env_int(env, "GITHUB_RUN_ATTEMPT")
+    if not isinstance(runner_temp, str) or not Path(runner_temp).is_absolute() \
+            or run_id is None or run_attempt is None:
+        raise ValueError("handoff_unavailable")
+    try:
+        temporary = Path(runner_temp).resolve(strict=True)
+        project = Path(root).resolve(strict=True)
+        temporary.relative_to(project)
+    except ValueError:
+        pass
+    except OSError:
+        raise ValueError("handoff_unavailable") from None
+    else:
+        raise ValueError("handoff_path_in_checkout")
+    if not temporary.is_dir():
+        raise ValueError("handoff_unavailable")
+    return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
+
+
+def _write_candidate_handoff(path, payload):
+    data = canonical(payload) + b"\n"
+    if len(data) > _HANDOFF_MAX_BYTES or not path.parent.is_dir():
+        raise ValueError("handoff_size")
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=".agent-compass-knowledge-",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as stream:
+            temporary_path = Path(stream.name)
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, path)
+    except OSError:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except OSError:
+                pass
+        raise ValueError("handoff_write_failed") from None
+
+
+def _read_candidate_handoff(path, context, runtime):
+    required = {
+        "schema_version", "repository", "run_id", "run_attempt",
+        "master_sha", "workflow_blob_sha", "control_epoch",
+        "context_digest", "policy_identity", "candidate_contexts",
+    }
+    try:
+        if path.is_symlink() or not path.is_file() \
+                or path.stat().st_size > _HANDOFF_MAX_BYTES:
+            raise ValueError("handoff_file")
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(descriptor, "rb") as stream:
+            raw = stream.read(_HANDOFF_MAX_BYTES + 1)
+        if len(raw) > _HANDOFF_MAX_BYTES:
+            raise ValueError("handoff_size")
+        payload = json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_strict_object,
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+        raise ValueError("handoff_unavailable") from None
+    if not isinstance(payload, dict) or set(payload) != required \
+            or type(payload.get("schema_version")) is not int \
+            or payload["schema_version"] != 1 \
+            or raw != canonical(payload) + b"\n":
+        raise ValueError("handoff_shape")
+    expected = {
+        "repository": REPOSITORY,
+        "run_id": runtime.get("run_id"),
+        "run_attempt": runtime.get("run_attempt"),
+        "master_sha": context.get("master_sha"),
+        "workflow_blob_sha": context.get("workflow_blob_sha"),
+        "control_epoch": context.get("control_epoch"),
+        "context_digest": context.get("context_digest"),
+        "policy_identity": context.get("policy_identity"),
+    }
+    if any(payload.get(key) != value for key, value in expected.items()):
+        raise ValueError("handoff_identity")
+    contexts = payload.get("candidate_contexts")
+    if not isinstance(contexts, dict) \
+            or len(contexts) > _HANDOFF_MAX_CANDIDATES:
+        raise ValueError("handoff_candidates")
+    for candidate_id, binding in contexts.items():
+        if not isinstance(candidate_id, str) \
+                or knowledge_state.SHA256_RE.fullmatch(candidate_id) is None \
+                or not isinstance(binding, dict):
+            raise ValueError("handoff_candidate_identity")
+        if any(binding.get(key) != value for key, value in {
+            "context_digest": context["context_digest"],
+            "policy_identity": context["policy_identity"],
+            "master_sha": context["master_sha"],
+            "workflow_blob_sha": context["workflow_blob_sha"],
+            "control_epoch": context["control_epoch"],
+        }.items()):
+            raise ValueError("handoff_candidate_identity")
+        evidence = binding.get("verified_evidence")
+        if not isinstance(evidence, list) or not evidence or len(evidence) > 32 \
+                or binding.get("evidence_digest") != hashlib.sha256(
+                    canonical(evidence),
+                ).hexdigest():
+            raise ValueError("handoff_candidate_evidence")
+        snapshots = binding.get("source_snapshots", {})
+        registrations = binding.get("registration_snapshots", {})
+        for name, values in (
+            ("source_snapshots", snapshots),
+            ("registration_snapshots", registrations),
+        ):
+            if not isinstance(values, dict) or len(values) > 32:
+                raise ValueError("handoff_candidate_snapshots")
+            for snapshot in values.values():
+                if not isinstance(snapshot, dict) \
+                        or snapshot.get("complete") is not True \
+                        or not isinstance(snapshot.get("final_url"), str) \
+                        or not isinstance(snapshot.get("normalized_content"), str) \
+                        or compass.digest(snapshot["normalized_content"]) \
+                        != snapshot.get("sha256"):
+                    raise ValueError("handoff_candidate_snapshot")
+        source_context = binding.get("source_context")
+        if not isinstance(source_context, list) or len(source_context) > 32 \
+                or len(canonical(source_context)) > 10_000 \
+                or len(source_context) != len(evidence):
+            raise ValueError("handoff_candidate_source_context")
+        for item, source_row in zip(evidence, source_context):
+            if not isinstance(item, dict) \
+                    or set(item) != {"source_id", "source_sha256", "locator"} \
+                    or not isinstance(source_row, dict) \
+                    or source_row.get("source_id") != item.get("source_id") \
+                    or source_row.get("source_sha256") != item.get("source_sha256") \
+                    or source_row.get("complete") is not True:
+                raise ValueError("handoff_candidate_source_context")
+            snapshot = snapshots.get(item["source_id"])
+            locator = item.get("locator")
+            if not isinstance(snapshot, dict) or not isinstance(locator, dict) \
+                    or snapshot.get("sha256") != item["source_sha256"]:
+                raise ValueError("handoff_candidate_evidence")
+            content = snapshot.get("normalized_content")
+            start, end = locator.get("start"), locator.get("end")
+            if locator.get("unit") != "unicode-codepoint" \
+                    or type(start) is not int or type(end) is not int \
+                    or start < 0 or end <= start or end > len(content):
+                raise ValueError("handoff_candidate_locator")
+            excerpt = content[start:end]
+            if compass.digest(excerpt) != locator.get("excerpt_sha256") \
+                    or source_row.get("url") != snapshot.get("final_url") \
+                    or source_row.get("excerpt") != excerpt[:2000]:
+                raise ValueError("handoff_candidate_excerpt")
+    return contexts
+
+
+def build_providers(endpoint, *, env=None):
+    """Wire the existing typed pipeline contracts to trusted local adapters."""
+    import discovery
+    import knowledge_curator
+    import knowledge_domains
+
+    environment = dict(endpoint.env if env is None else env)
+    curator_provider = knowledge_curator.CuratorProvider.from_environment(
+        environment,
+        environment.get("GITHUB_EVENT_NAME"),
+        endpoint,
+    )
+
+    def discover_candidates(snapshot, today):
+        if not isinstance(snapshot, dict) \
+                or not isinstance(snapshot.get("context"), dict):
+            return []
+        context = snapshot["context"]
+        targets = context.get("targets")
+        sources = context.get("sources")
+        practices = context.get("practices")
+        if not all(isinstance(value, dict) for value in (targets, sources, practices)):
+            return []
+        indexes = discovery.load_indexes(targets, root=endpoint.root)
+        known_urls = {
+            row["url"].rstrip("/")
+            for row in list(sources.values()) + list(indexes.values())
+            if isinstance(row, dict) and isinstance(row.get("url"), str)
+        }
+        observations = []
+        observed_candidates = {}
+        source_snapshots = context.setdefault("source_snapshots", {})
+        registration_snapshots = context.setdefault("registration_snapshots", {})
+        for index_id, index in sorted(indexes.items()):
+            host = urlsplit(index["url"]).hostname
+            try:
+                raw, fmt, final_url = endpoint._source_fetcher(index, {host})
+                if final_url != index["url"]:
+                    continue
+                content = compass.normalize(raw, fmt)
+                pairs = discovery.extract(
+                    raw, fmt, index["url"], index, known_urls,
+                )
+                normalized_pairs = sorted(
+                    set(pairs.values()), key=lambda pair: (pair[0], pair[1]),
+                )
+                source_hash = compass.digest(content)
+            except Exception:
+                continue
+            checked_at = datetime.now(timezone.utc).replace(
+                microsecond=0,
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            snapshot_value = {
+                "final_url": index["url"],
+                "normalized_content": content,
+                "complete": True,
+                "sha256": source_hash,
+            }
+            source_snapshots[index_id] = snapshot_value
+            registration_snapshots[index["url"]] = snapshot_value
+            observations.append({
+                "id": index_id,
+                "normalized_content": content,
+                "complete": True,
+                "final_url": index["url"],
+                "sha256": source_hash,
+                "checked_at": checked_at,
+                "candidates": normalized_pairs,
+            })
+            observed_candidates[index_id] = {
+                discovery.identity(kind, value): (kind, value)
+                for kind, value in normalized_pairs
+            }
+
+        context["discovery_indexes"] = deepcopy(indexes)
+        context["observed_candidates"] = observed_candidates
+        canonical_registry = {
+            "sources": sources,
+            "targets": targets,
+            "practices": practices,
+        }
+        try:
+            candidates = knowledge_domains.discover_candidates(
+                indexes, observations, canonical_registry,
+            )
+        except (KeyError, TypeError, ValueError):
+            return []
+
+        selected = []
+        page_fetches = 0
+        page_bytes = 0
+        for candidate in candidates[:knowledge_batch.MAX_BATCH_CANDIDATES]:
+            proposed = candidate.get("proposed", {})
+            index = indexes.get(proposed.get("index"))
+            source_url = proposed.get("source_url")
+            if not isinstance(index, dict) or not isinstance(source_url, str):
+                continue
+            if source_url != index["url"] and (
+                discovery.candidate_url(source_url, index["url"], index) != source_url
+                or urlsplit(source_url).hostname
+                != urlsplit(index["url"]).hostname
+            ):
+                continue
+            if source_url != index["url"] \
+                    and source_url not in registration_snapshots:
+                if page_fetches >= 10:
+                    continue
+                page_host = urlsplit(source_url).hostname
+                page_fetches += 1
+                try:
+                    raw, fmt, final_url = endpoint._source_fetcher(
+                        {"url": source_url, "format": index["format"]},
+                        {page_host},
+                    )
+                    if final_url != source_url:
+                        continue
+                    linked_content = compass.normalize(raw, fmt)
+                except Exception:
+                    continue
+                page_bytes += len(linked_content.encode("utf-8"))
+                if page_bytes > 32 * 1024 * 1024:
+                    continue
+                registration_snapshots[source_url] = {
+                    "final_url": source_url,
+                    "normalized_content": linked_content,
+                    "complete": True,
+                    "sha256": compass.digest(linked_content),
+                }
+            index_snapshot = source_snapshots.get(index["id"])
+            if not isinstance(index_snapshot, dict):
+                continue
+            linked_snapshot = registration_snapshots.get(source_url)
+            if not isinstance(linked_snapshot, dict):
+                continue
+            candidate = deepcopy(candidate)
+            proposed_source_id = proposed.get("source_id")
+            if isinstance(proposed_source_id, str) \
+                    and proposed_source_id != candidate.get("source_id"):
+                registered_source = sources.get(proposed_source_id)
+                if isinstance(registered_source, dict) \
+                        and registered_source.get("url") != source_url:
+                    continue
+                content = linked_snapshot.get("normalized_content")
+                if not isinstance(content, str) or len(content) < 8:
+                    continue
+                end = min(len(content), 1500)
+                additional_evidence = {
+                    "source_id": proposed_source_id,
+                    "source_sha256": linked_snapshot["sha256"],
+                    "locator": {
+                        "unit": "unicode-codepoint",
+                        "start": 0,
+                        "end": end,
+                        "excerpt_sha256": compass.digest(content[:end]),
+                    },
+                }
+                if not any(
+                    item.get("source_id") == proposed_source_id
+                    for item in candidate["evidence"]
+                    if isinstance(item, dict)
+                ):
+                    candidate["evidence"].append(additional_evidence)
+                try:
+                    candidate = validate_candidate(candidate)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                source_snapshots[proposed_source_id] = linked_snapshot
+
+            evidence = deepcopy(candidate["evidence"])
+            source_context = []
+            context_chars = 0
+            evidence_context_valid = True
+            for item in evidence:
+                evidence_source_id = item.get("source_id")
+                evidence_snapshot = source_snapshots.get(evidence_source_id)
+                if not isinstance(evidence_snapshot, dict) \
+                        and evidence_source_id == index["id"]:
+                    evidence_snapshot = index_snapshot
+                if not isinstance(evidence_snapshot, dict):
+                    evidence_context_valid = False
+                    break
+                content = evidence_snapshot.get("normalized_content")
+                locator = item.get("locator")
+                if not isinstance(content, str) or not isinstance(locator, dict):
+                    evidence_context_valid = False
+                    break
+                start, end = locator.get("start"), locator.get("end")
+                if type(start) is not int or type(end) is not int \
+                        or start < 0 or end <= start or end > len(content):
+                    evidence_context_valid = False
+                    break
+                excerpt = content[start:end]
+                if compass.digest(excerpt) != locator.get("excerpt_sha256"):
+                    evidence_context_valid = False
+                    break
+                excerpt_start = max(0, start - 240)
+                excerpt_end = min(len(content), end + 240)
+                bounded_excerpt = excerpt[:2000]
+                row = sources.get(evidence_source_id)
+                source_index = indexes.get(evidence_source_id)
+                if isinstance(row, dict):
+                    source_url_for_evidence = row.get("url")
+                    publisher = row.get("publisher")
+                elif isinstance(source_index, dict):
+                    source_url_for_evidence = source_index.get("url")
+                    publisher = source_index.get("publisher")
+                elif evidence_source_id == proposed_source_id:
+                    source_url_for_evidence = source_url
+                    publisher = index.get("publisher")
+                else:
+                    evidence_context_valid = False
+                    break
+                if not isinstance(source_url_for_evidence, str) \
+                        or evidence_snapshot.get("final_url") != source_url_for_evidence:
+                    evidence_context_valid = False
+                    break
+                row = {
+                    "source_id": evidence_source_id,
+                    "url": source_url_for_evidence,
+                    "publisher": publisher,
+                    "source_sha256": item["source_sha256"],
+                    "complete": evidence_snapshot.get("complete") is True,
+                    "excerpt": bounded_excerpt,
+                    "preceding_context": content[excerpt_start:start][-240:],
+                    "following_context": content[end:excerpt_end][:240],
+                    "excerpt_truncated": len(bounded_excerpt) != len(excerpt),
+                }
+                row_size = len(canonical(row))
+                if context_chars + row_size > 10_000:
+                    evidence_context_valid = False
+                    break
+                context_chars += row_size
+                source_context.append(row)
+            if not evidence_context_valid or not source_context:
+                continue
+
+            current_practices = [
+                deepcopy(row) for row in practices.values()
+                if isinstance(row, dict) and row.get("target") == candidate["target"]
+            ][:25]
+            candidate_context = {
+                "verified_evidence": evidence,
+                "evidence_digest": hashlib.sha256(canonical(evidence)).hexdigest(),
+                "context_digest": context["context_digest"],
+                "policy_identity": context["policy_identity"],
+                "master_sha": context["master_sha"],
+                "workflow_blob_sha": context["workflow_blob_sha"],
+                "control_epoch": context["control_epoch"],
+                "today_utc": today,
+                "source_context": source_context,
+                "current_records": {
+                    "target": deepcopy(targets.get(candidate["target"])),
+                    "practices": current_practices,
+                },
+                "omissions": [],
+                "conflicts": deepcopy(context.get("conflicts", [])),
+                "evidence_qualifiers": [
+                    {
+                        "source_id": row["source_id"],
+                        "preceding": row["preceding_context"],
+                        "following": row["following_context"],
+                    }
+                    for row in source_context
+                ],
+                "source_snapshots": deepcopy(source_snapshots),
+                "registration_snapshots": deepcopy(registration_snapshots),
+                "discovery_indexes": deepcopy(indexes),
+                "observed_candidates": deepcopy(observed_candidates),
+                "sources": deepcopy(sources),
+                "targets": deepcopy(targets),
+                "practices": deepcopy(practices),
+            }
+            context["candidate_contexts"][candidate["candidate_id"]] = candidate_context
+            selected.append(candidate)
+        return selected
+
+    def maintain(candidate, observation, context, _store, fenced_endpoint,
+                 _clock, authority):
+        receipt = knowledge_domains.maintenance_receipt(
+            candidate, observation, context, authority,
+        )
+        pointer = knowledge_state.publish_receipt(
+            receipt, fenced_endpoint, authority,
+        )
+        return {"candidate": deepcopy(candidate), "pointer": dict(pointer)}
+
+    def fetch_evidence(candidate, requests):
+        try:
+            checked = validate_candidate(candidate)
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("evidence_candidate_invalid") from None
+        if not isinstance(requests, list) \
+                or len(requests) > knowledge_curator.MAX_EVIDENCE_REQUESTS \
+                or any(
+                    not isinstance(request, str)
+                    or not request.strip()
+                    or len(request) > knowledge_curator.MAX_EVIDENCE_REQUEST_CHARS
+                    for request in requests
+                ):
+            raise ValueError("evidence_requests_invalid")
+        pipeline_context = endpoint._pipeline_context
+        candidate_contexts = pipeline_context.get("candidate_contexts") \
+            if isinstance(pipeline_context, dict) else None
+        binding = candidate_contexts.get(checked["candidate_id"]) \
+            if isinstance(candidate_contexts, dict) else None
+        if not isinstance(binding, dict) \
+                or binding.get("verified_evidence") != checked["evidence"] \
+                or binding.get("evidence_digest") != hashlib.sha256(
+                    canonical(checked["evidence"]),
+                ).hexdigest() \
+                or binding.get("context_digest") != pipeline_context.get(
+                    "context_digest",
+                ) \
+                or binding.get("policy_identity") != pipeline_context.get(
+                    "policy_identity",
+                ):
+            raise ValueError("evidence_context_unavailable")
+
+        sources = binding.get("sources")
+        indexes = binding.get("discovery_indexes", {})
+        snapshots = binding.get("source_snapshots")
+        if not isinstance(sources, dict) or not isinstance(indexes, dict) \
+                or not isinstance(snapshots, dict):
+            raise ValueError("evidence_sources_unavailable")
+        allowed = {}
+        for source_id, source in sources.items():
+            if not isinstance(source, dict) or source.get("id") != source_id \
+                    or source.get("target") not in {checked["target"], "common"}:
+                continue
+            allowed[source_id] = {
+                "url": source.get("url"),
+                "publisher": source.get("publisher"),
+            }
+        for index_id, index in indexes.items():
+            if not isinstance(index, dict) or index.get("id") != index_id \
+                    or index.get("target") != checked["target"]:
+                continue
+            allowed[index_id] = {
+                "url": index.get("url"),
+                "publisher": index.get("publisher"),
+            }
+        proposed = checked.get("proposed", {})
+        proposed_source_id = proposed.get("source_id")
+        proposed_url = proposed.get("source_url")
+        proposed_index = indexes.get(proposed.get("index")) \
+            if isinstance(indexes, dict) else None
+        if isinstance(proposed_source_id, str) and isinstance(proposed_url, str) \
+                and isinstance(proposed_index, dict):
+            try:
+                import discovery
+                parsed_url = urlsplit(proposed_url)
+                index_url = urlsplit(proposed_index["url"])
+                in_scope = (
+                    discovery.candidate_url(
+                        proposed_url, proposed_index["url"], proposed_index,
+                    ) == proposed_url
+                    and parsed_url.hostname == index_url.hostname
+                )
+            except (KeyError, TypeError, ValueError):
+                in_scope = False
+            snapshot = snapshots.get(proposed_source_id)
+            if in_scope and isinstance(snapshot, dict) \
+                    and snapshot.get("final_url") == proposed_url:
+                allowed[proposed_source_id] = {
+                    "url": proposed_url,
+                    "publisher": proposed_index.get("publisher"),
+                }
+
+        existing_ids = {item["source_id"] for item in checked["evidence"]}
+        expanded_evidence = deepcopy(checked["evidence"])
+        expanded_context = deepcopy(binding)
+        source_context = expanded_context.get("source_context")
+        if not isinstance(source_context, list):
+            raise ValueError("evidence_source_context_unavailable")
+        qualifiers = expanded_context.get("evidence_qualifiers")
+        if not isinstance(qualifiers, list):
+            qualifiers = []
+        stopwords = {
+            "a", "an", "and", "another", "about", "evidence", "for",
+            "from", "independent", "more", "official", "provide", "source",
+            "the", "this", "with",
+        }
+        selected_ids = set(existing_ids)
+        for request in requests:
+            terms = {
+                token.casefold()
+                for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,}", request)
+                if token.casefold() not in stopwords
+            }
+            if len(terms) < 2 or len(expanded_evidence) >= 32:
+                continue
+            match = None
+            for source_id in sorted(allowed):
+                if source_id in selected_ids:
+                    continue
+                source = allowed[source_id]
+                snapshot = snapshots.get(source_id)
+                if not isinstance(snapshot, dict) \
+                        or snapshot.get("complete") is not True \
+                        or snapshot.get("final_url") != source.get("url"):
+                    continue
+                content = snapshot.get("normalized_content")
+                source_hash = snapshot.get("sha256")
+                if not isinstance(content, str) or not content \
+                        or compass.digest(content) != source_hash:
+                    continue
+                sentences = list(re.finditer(r"[^.!?\n]+[.!?]?", content))
+                for sentence in sentences:
+                    text = sentence.group(0)
+                    matched_terms = {
+                        term for term in terms
+                        if re.search(
+                            r"(?<![A-Za-z0-9_])" + re.escape(term)
+                            + r"(?![A-Za-z0-9_])",
+                            text,
+                            flags=re.IGNORECASE,
+                        )
+                    }
+                    if len(matched_terms) < 2:
+                        continue
+                    start = sentence.start()
+                    end = sentence.end()
+                    while start < end and content[start].isspace():
+                        start += 1
+                    while end > start and content[end - 1].isspace():
+                        end -= 1
+                    if end - start > 1500:
+                        term_match = re.search(
+                            r"(?<![A-Za-z0-9_])" + re.escape(
+                                sorted(matched_terms)[0],
+                            ) + r"(?![A-Za-z0-9_])",
+                            content[start:end],
+                            flags=re.IGNORECASE,
+                        )
+                        if term_match is None:
+                            continue
+                        center = start + term_match.start()
+                        start = max(start, center - 500)
+                        end = min(end, start + 1500)
+                    match = (source_id, source, snapshot, content, start, end)
+                    break
+                if match is not None:
+                    break
+            if match is None:
+                continue
+            source_id, source, snapshot, content, start, end = match
+            excerpt = content[start:end]
+            if not excerpt:
+                continue
+            item = {
+                "source_id": source_id,
+                "source_sha256": snapshot["sha256"],
+                "locator": {
+                    "unit": "unicode-codepoint",
+                    "start": start,
+                    "end": end,
+                    "excerpt_sha256": compass.digest(excerpt),
+                },
+            }
+            expanded_evidence.append(item)
+            selected_ids.add(source_id)
+            preceding = content[max(0, start - 240):start]
+            following = content[end:min(len(content), end + 240)]
+            source_context.append({
+                "source_id": source_id,
+                "url": source["url"],
+                "publisher": source.get("publisher"),
+                "source_sha256": snapshot["sha256"],
+                "complete": True,
+                "excerpt": excerpt[:2000],
+                "preceding_context": preceding,
+                "following_context": following,
+                "excerpt_truncated": len(excerpt) > 2000,
+            })
+            qualifiers.append({
+                "source_id": source_id,
+                "preceding": preceding,
+                "following": following,
+            })
+        try:
+            validate_candidate({
+                **checked,
+                "evidence": expanded_evidence,
+            })
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("evidence_expansion_invalid") from None
+        expanded_context["verified_evidence"] = expanded_evidence
+        expanded_context["evidence_digest"] = hashlib.sha256(
+            canonical(expanded_evidence),
+        ).hexdigest()
+        expanded_context["source_context"] = source_context
+        expanded_context["evidence_qualifiers"] = qualifiers
+        return {"evidence": expanded_evidence, "context": expanded_context}
+
+    return {
+        "discover_candidates": discover_candidates,
+        "fetch_source": endpoint.fetch_source,
+        "fetch_evidence": fetch_evidence,
+        "maintain": maintain,
+        "curate": knowledge_curator.curate,
+        "curator_provider": curator_provider,
+    }
+
+
+class GitHubPipelineEndpoint:
+    """Concrete repository adapter used behind the pipeline's live fences."""
+
+    def __init__(
+        self, *, api=None, env=None, stdout=None, log_fetcher=None, root=None,
+        source_fetcher=None, publication_builder=None, portal_verifier=None,
+    ):
+        self._api = api or self._default_api
+        self.env = dict(os.environ if env is None else env)
+        self.stdout = sys.stdout if stdout is None else stdout
+        self._log_fetcher = log_fetcher or self._download_job_log
+        self._source_fetcher = source_fetcher or compass.fetch_document
+        self._publication_builder = publication_builder
+        self._portal_verifier = portal_verifier
+        self.root = Path(__file__).resolve().parent if root is None else Path(root)
+        self.store = None
+        self.stage = None
+        self.candidate_handoff_path = None
+        self._runtime_context = None
+        self._pipeline_context = None
+        self._curator_attestations = []
+        self._validation_authorities = {}
+        self._pending_effect = None
+        self._publication_manifests = {}
+        self._control = knowledge_pipeline.GitHubControlEndpoint(
+            gh=self._control_get,
+        )
+
+    @staticmethod
+    def _default_api(method, path, payload=None):
+        command = ["gh", "api", "--method", method, path]
+        input_data = None
+        if payload is not None:
+            command.extend(["--input", "-"])
+            input_data = json.dumps(payload, ensure_ascii=False)
+        try:
+            result = subprocess.run(
+                command,
+                input=input_data,
+                text=True,
+                capture_output=True,
+                check=True,
+                timeout=60,
+                shell=False,
+            )
+        except subprocess.CalledProcessError as exc:
+            match = re.search(r"\bHTTP\s+([0-9]{3})\b", exc.stderr or "")
+            raise GitHubAPIError(int(match.group(1)) if match else None) from None
+        except (OSError, subprocess.SubprocessError):
+            raise GitHubAPIError() from None
+        if not result.stdout.strip():
+            return None
+        try:
+            return json.loads(result.stdout, object_pairs_hook=_strict_object)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raise GitHubAPIError() from None
+
+    def _request(self, method, path, payload=None):
+        return self._api(method, path, payload)
+
+    def _download_job_log(self, job_id):
+        token = self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
+        if not isinstance(token, str) or not token:
+            raise GitHubAPIError()
+        self._positive_id(job_id, "github_job_id")
+        request = Request(
+            f"https://api.github.com/repos/{REPOSITORY}/actions/jobs/{job_id}/logs",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer " + token,
+                "User-Agent": "AgentCompass/0.1",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="GET",
+        )
+        try:
+            opener = build_opener(_SingleHttpsRedirect())
+            with opener.open(request, timeout=60) as response:
+                raw = response.read(1024 * 1024 + 1)
+        except Exception:
+            raise GitHubAPIError() from None
+        if len(raw) > 1024 * 1024:
+            raise ValueError("github_job_log_size")
+        try:
+            return raw.decode("utf-8", errors="strict")
+        except UnicodeError:
+            raise ValueError("github_job_log_encoding") from None
+
+    def get_run(self, run_id):
+        self._positive_id(run_id, "github_run_id")
+        result = self._request(
+            "GET", f"repos/{REPOSITORY}/actions/runs/{run_id}",
+        )
+        if not isinstance(result, dict) or result.get("id") != run_id:
+            raise ValueError("github_run_shape")
+        return result
+
+    def get_attempt_jobs(self, run_id, run_attempt):
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        jobs = []
+        total_count = None
+        for page in range(1, knowledge_state.MAX_RECEIPT_LOOKUP_PAGES + 1):
+            result = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/runs/{run_id}/attempts/"
+                f"{run_attempt}/jobs?per_page=100&page={page}",
+            )
+            if not isinstance(result, dict) or not isinstance(result.get("jobs"), list) \
+                    or type(result.get("total_count")) is not int \
+                    or result["total_count"] < 0:
+                raise ValueError("github_jobs_shape")
+            if total_count is None:
+                total_count = result["total_count"]
+                if total_count > knowledge_state.MAX_RECEIPT_LOOKUP:
+                    raise ValueError("github_jobs_limit")
+            elif result["total_count"] != total_count:
+                raise ValueError("github_jobs_changed")
+            batch = result["jobs"]
+            if len(batch) > 100 or any(not isinstance(job, dict) for job in batch):
+                raise ValueError("github_jobs_shape")
+            jobs.extend(batch)
+            if len(jobs) > total_count:
+                raise ValueError("github_jobs_count")
+            if len(jobs) == total_count:
+                return {"total_count": total_count, "jobs": jobs}
+            if not batch:
+                raise ValueError("github_jobs_incomplete")
+        raise ValueError("github_jobs_incomplete")
+
+    @staticmethod
+    def _strip_log_timestamp(line):
+        return re.sub(
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s?",
+            "",
+            line,
+            count=1,
+        )
+
+    def get_step_log(self, run_id, run_attempt, job_id, step_name):
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        self._positive_id(job_id, "github_job_id")
+        if step_name not in {
+            knowledge_state.DECISION_STEP, knowledge_state.MAINTENANCE_STEP,
+        }:
+            raise ValueError("github_step_name")
+        page = self.get_attempt_jobs(run_id, run_attempt)
+        selected = [job for job in page["jobs"] if job.get("id") == job_id]
+        if len(selected) != 1:
+            raise ValueError("github_job_identity")
+        steps = selected[0].get("steps")
+        if not isinstance(steps, list):
+            raise ValueError("github_job_steps")
+        matching = [step for step in steps
+                    if isinstance(step, dict) and step.get("name") == step_name]
+        if len(matching) != 1 or matching[0].get("conclusion") != "success":
+            raise ValueError("github_step_not_successful")
+        raw = self._log_fetcher(job_id)
+        if not isinstance(raw, str) or len(raw.encode("utf-8")) > 1024 * 1024:
+            raise ValueError("github_job_log")
+        lines = [self._strip_log_timestamp(line) for line in raw.splitlines()]
+        begin = f"KNOWLEDGE_STEP_LOG_BEGIN {step_name}"
+        end = f"KNOWLEDGE_STEP_LOG_END {step_name}"
+        starts = [index for index, line in enumerate(lines) if line == begin]
+        ends = [index for index, line in enumerate(lines) if line == end]
+        if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+            raise ValueError("github_step_log_bounds")
+        return "\n".join(lines[starts[0] + 1:ends[0]])
+
+    def _control_get(self, *args, payload=None):
+        if payload is not None or len(args) != 1 or not isinstance(args[0], str):
+            raise GitHubAPIError()
+        return self._request("GET", args[0])
+
+    @staticmethod
+    def _checked_sha(value, code):
+        if not isinstance(value, str) or not _GIT_SHA.fullmatch(value):
+            raise ValueError(code)
+        return value
+
+    @staticmethod
+    def _branch_path(ref):
+        if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+            raise ValueError("github_ref")
+        branch = ref[len("refs/heads/"):]
+        if not _BRANCH.fullmatch(branch) or any(
+            part in {"", ".", ".."} for part in branch.split("/")
+        ) or branch.endswith(("/", ".lock")):
+            raise ValueError("github_ref")
+        return quote(branch, safe="/")
+
+    def read_master_control(self):
+        return self._control.read_master_control()
+
+    def current_control_epoch(self):
+        control = knowledge_pipeline.load_live_control(self)
+        return control["epoch"]
+
+    def _git_output(self, *args):
+        try:
+            result = subprocess.run(
+                ["git", *args],
+                cwd=self.root,
+                capture_output=True,
+                check=True,
+                timeout=15,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("github_checkout_unavailable") from None
+        return result.stdout.decode("ascii", errors="strict").strip()
+
+    def _local_head(self):
+        head = self._git_output("rev-parse", "HEAD")
+        return self._checked_sha(head, "github_checkout_sha")
+
+    def _git_blob(self, commit, path):
+        self._checked_sha(commit, "github_checkout_sha")
+        if not isinstance(path, str) or not path or path.startswith("-") \
+                or "\x00" in path or ".." in path.split("/"):
+            raise ValueError("github_checkout_path")
+        value = self._git_output("rev-parse", f"{commit}:{path}")
+        return self._checked_sha(value, "github_checkout_blob")
+
+    def runtime_context(self):
+        repository = self.env.get("GITHUB_REPOSITORY")
+        ref = self.env.get("GITHUB_REF")
+        master_sha = self.env.get("GITHUB_SHA")
+        event = self.env.get("GITHUB_EVENT_NAME")
+        workflow_id = _positive_env_int(
+            self.env, "KNOWLEDGE_PIPELINE_WORKFLOW_ID",
+        )
+        run_id = _positive_env_int(self.env, "GITHUB_RUN_ID")
+        run_attempt = _positive_env_int(self.env, "GITHUB_RUN_ATTEMPT")
+        if repository != REPOSITORY or ref != knowledge_pipeline.MASTER_REF \
+                or not isinstance(master_sha, str) or not _GIT_SHA.fullmatch(master_sha) \
+                or event not in {"schedule", "workflow_dispatch"} \
+                or workflow_id is None or run_id is None or run_attempt is None:
+            return {}
+        try:
+            if self._local_head() != master_sha:
+                return {}
+            if self._git_output("status", "--porcelain"):
+                return {}
+            workflow_blob_sha = self._git_blob(
+                master_sha, ".github/workflows/knowledge-pipeline.yml",
+            )
+            control = knowledge_pipeline.load_live_control(self)
+            if control["master_sha"] != master_sha:
+                return {}
+            run = self.get_run(run_id)
+            if run.get("workflow_id") != workflow_id \
+                    or run.get("path") != ".github/workflows/knowledge-pipeline.yml" \
+                    or run.get("head_branch") != "master" \
+                    or run.get("head_sha") != master_sha \
+                    or run.get("event") != event \
+                    or run.get("run_attempt") != run_attempt \
+                    or run.get("status") not in {"in_progress", "completed"} \
+                    or not isinstance(run.get("repository"), dict) \
+                    or run["repository"].get("full_name") != REPOSITORY \
+                    or not isinstance(run.get("head_repository"), dict) \
+                    or run["head_repository"].get("full_name") != REPOSITORY:
+                return {}
+            jobs_page = self.get_attempt_jobs(run_id, run_attempt)
+            jobs = [
+                job for job in jobs_page["jobs"]
+                if job.get("name") == "curate"
+            ]
+            if len(jobs) != 1 or type(jobs[0].get("id")) is not int \
+                    or jobs[0]["id"] <= 0 or jobs[0].get("status") != "in_progress":
+                return {}
+            actor = run.get("actor")
+            triggering_actor = run.get("triggering_actor")
+            if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) \
+                    or not isinstance(triggering_actor, dict) \
+                    or not isinstance(triggering_actor.get("login"), str):
+                return {}
+            result = {
+                "repository": repository,
+                "ref": ref,
+                "master_sha": master_sha,
+                "event": event,
+                "actor": actor["login"],
+                "triggering_actor": triggering_actor["login"],
+                "pipeline_mode": self.env.get("KNOWLEDGE_PIPELINE_MODE"),
+                "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+                "workflow_blob_sha": workflow_blob_sha,
+                "run_id": run_id,
+                "run_attempt": run_attempt,
+                "job_id": jobs[0]["id"],
+                "control_epoch": control["epoch"],
+            }
+        except (KeyError, TypeError, ValueError):
+            return {}
+        self._runtime_context = deepcopy(result)
+        return result
+
+    def pipeline_snapshot(self):
+        runtime = self._runtime_context
+        if not isinstance(runtime, dict):
+            runtime = self.runtime_context()
+        if not isinstance(runtime, dict) or not isinstance(runtime.get("master_sha"), str) \
+                or self._local_head() != runtime["master_sha"]:
+            raise ValueError("pipeline_checkout_identity")
+
+        import compass
+        import generator
+        import model_selection
+        from knowledge_types import canonical
+
+        sources, targets, practices = compass.load_registry(self.root)
+        generation = generator.load_generation(targets, practices, root=self.root)
+        audit = compass.read_json(self.root / "registry/audit.json")
+        selection = compass.read_json(self.root / "registry/model-selection.json")
+        model_selection.validate(selection)
+        evidence = selection.get("evidence")
+        if not isinstance(evidence, list):
+            raise ValueError("pipeline_selection_evidence")
+
+        registry_paths = (
+            "registry/sources.json",
+            "registry/targets.json",
+            "registry/practices.json",
+            "registry/generation.json",
+            "registry/audit.json",
+            "registry/model-selection.json",
+            "registry/discovery.json",
+        )
+        registry_blobs = {
+            path: self._git_blob(runtime["master_sha"], path)
+            for path in registry_paths
+        }
+        registry_sha256 = hashlib.sha256(canonical(registry_blobs)).hexdigest()
+        policy_paths = (
+            ".github/workflows/knowledge-pipeline.yml",
+            "knowledge_github.py",
+            "knowledge_pipeline.py",
+            "knowledge_state.py",
+            "knowledge_batch.py",
+            "knowledge_curator.py",
+            "knowledge_domains.py",
+            "knowledge_policy.py",
+            "knowledge_types.py",
+            "advisory.py",
+            "compass.py",
+            "model_selection.py",
+            "registry/knowledge-policy.json",
+            "registry/knowledge-control.json",
+        )
+        policy_blobs = {
+            path: self._git_blob(runtime["master_sha"], path)
+            for path in policy_paths
+        }
+        policy_identity = hashlib.sha256(canonical(policy_blobs)).hexdigest()
+        context_digest = hashlib.sha256(canonical({
+            "registry_sha256": registry_sha256,
+            "sources": sources,
+            "targets": targets,
+            "practices": practices,
+            "generation": generation,
+            "audit": audit,
+            "selection_registry": selection,
+            "control_epoch": runtime["control_epoch"],
+        })).hexdigest()
+        today = datetime.now(timezone.utc).date().isoformat()
+        context = {
+            "registry_sha256": registry_sha256,
+            "sources": deepcopy(sources),
+            "targets": deepcopy(targets),
+            "practices": deepcopy(practices),
+            "generation": generation,
+            "audit": audit,
+            "selection_registry": selection,
+            "source_snapshots": {},
+            "conflicts": [],
+            "today_utc": today,
+            "context_digest": context_digest,
+            "policy_identity": policy_identity,
+            "master_sha": runtime["master_sha"],
+            "workflow_blob_sha": runtime["workflow_blob_sha"],
+            "control_epoch": runtime["control_epoch"],
+            "evidence": deepcopy(evidence),
+            "candidate_contexts": {},
+            "receipts": {},
+        }
+        if self.stage == "curate":
+            if not isinstance(self.candidate_handoff_path, Path) \
+                    or not isinstance(runtime, dict):
+                raise ValueError("pipeline_handoff_unavailable")
+            context["candidate_contexts"].update(
+                _read_candidate_handoff(
+                    self.candidate_handoff_path, context, runtime,
+                ),
+            )
+        result = {
+            "sources": list(sources.values()),
+            "evidence": deepcopy(evidence),
+            "observations": [],
+            "context": context,
+        }
+        if not knowledge_pipeline.knowledge_batch.shared_context_complete(context):
+            raise ValueError("pipeline_context_incomplete")
+        self._pipeline_context = context
+        return result
+
+    def fetch_source(self, source, today_utc):
+        """Fetch one trusted registry URL and return a bounded observation."""
+        if not isinstance(source, dict) or not isinstance(source.get("url"), str):
+            raise ValueError("github_source_identity")
+        parsed = urlsplit(source["url"])
+        if parsed.scheme != "https" or not parsed.hostname \
+                or parsed.username is not None or parsed.password is not None:
+            raise ValueError("github_source_url")
+        if not isinstance(today_utc, str) \
+                or re.fullmatch(r"\d{4}-\d{2}-\d{2}", today_utc) is None:
+            raise ValueError("github_source_day")
+        fetch_source = dict(source)
+        fetch_source.setdefault("format", "html")
+        try:
+            raw, fmt, final_url = self._source_fetcher(
+                fetch_source, {parsed.hostname},
+            )
+            if final_url != source["url"]:
+                return {
+                    "status": "INCOMPLETE",
+                    "normalized_content": None,
+                    "sha256": None,
+                    "final_url": final_url if isinstance(final_url, str) else None,
+                    "complete": False,
+                    "error": "redirected_source",
+                }
+            content = compass.normalize(raw, fmt)
+        except Exception as exc:
+            return {
+                "status": "UNAVAILABLE",
+                "normalized_content": None,
+                "sha256": None,
+                "final_url": None,
+                "complete": False,
+                "error": compass.error_reason(exc),
+            }
+        source_hash = compass.digest(content)
+        previous_hash = source.get("content_sha256")
+        status = (
+            "VERIFIED_UNCHANGED"
+            if previous_hash == source_hash else "VERIFIED_CHANGED"
+        )
+        return {
+            "status": status,
+            "normalized_content": content,
+            "sha256": source_hash,
+            "final_url": source["url"],
+            "complete": True,
+            "error": None,
+        }
+
+    def create_batch(self, batch_id, base, branch, files, expected_tree):
+        """Create one immutable batch commit and its ordinary pull request."""
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_batch_id")
+        self._checked_sha(base, "github_batch_base")
+        if branch != f"knowledge-batches/{batch_id}":
+            raise ValueError("github_batch_branch")
+        normalized = knowledge_batch._checked_files(files)
+        if normalized != files:
+            raise ValueError("github_batch_files")
+        file_digests = {
+            path: hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for path, content in normalized.items()
+        }
+        computed_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        if expected_tree != computed_tree:
+            raise ValueError("github_batch_tree_digest")
+        if self.current_ref("master") != base:
+            raise ValueError("github_batch_base_changed")
+        full_ref = "refs/heads/" + branch
+        if self.get_ref(full_ref) is not None:
+            raise ValueError("github_batch_branch_exists")
+
+        parent = self._request(
+            "GET", f"repos/{REPOSITORY}/git/commits/{base}",
+        )
+        parent_tree = parent.get("tree") if isinstance(parent, dict) else None
+        base_tree = parent_tree.get("sha") if isinstance(parent_tree, dict) else None
+        self._checked_sha(base_tree, "github_batch_base_tree")
+        entries = [
+            {
+                "path": path,
+                "mode": "100644",
+                "type": "blob",
+                "content": content,
+            }
+            for path, content in normalized.items()
+        ]
+        tree = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/git/trees",
+            {"base_tree": base_tree, "tree": entries},
+        )
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        self._checked_sha(tree_sha, "github_batch_tree")
+        commit = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/git/commits",
+            {
+                "message": f"Prepare knowledge batch {batch_id[:12]}",
+                "tree": tree_sha,
+                "parents": [base],
+            },
+        )
+        commit_sha = commit.get("sha") if isinstance(commit, dict) else None
+        self._checked_sha(commit_sha, "github_batch_commit")
+        if not isinstance(commit.get("tree"), dict) \
+                or commit["tree"].get("sha") != tree_sha \
+                or commit.get("parents") != [{"sha": base}]:
+            raise ValueError("github_batch_commit_readback")
+
+        created_ref = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/git/refs",
+            {"ref": full_ref, "sha": commit_sha},
+        )
+        obj = created_ref.get("object") if isinstance(created_ref, dict) else None
+        if created_ref.get("ref") != full_ref or not isinstance(obj, dict) \
+                or obj.get("type") != "commit" or obj.get("sha") != commit_sha:
+            raise ValueError("github_batch_ref_readback")
+
+        pr = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/pulls",
+            {
+                "title": f"Knowledge batch {batch_id[:12]}",
+                "body": (
+                    "Automated, typed knowledge batch. "
+                    "Requires the ordinary repository validation and merge path."
+                ),
+                "head": branch,
+                "base": "master",
+                "draft": False,
+                "maintainer_can_modify": False,
+            },
+        )
+        number = pr.get("number") if isinstance(pr, dict) else None
+        head = pr.get("head") if isinstance(pr, dict) else None
+        head_repo = head.get("repo") if isinstance(head, dict) else None
+        base_info = pr.get("base") if isinstance(pr, dict) else None
+        if type(number) is not int or number <= 0 \
+                or pr.get("state") != "open" or pr.get("draft") is not False \
+                or not isinstance(head, dict) or head.get("ref") != branch \
+                or head.get("sha") != commit_sha \
+                or not isinstance(head_repo, dict) \
+                or head_repo.get("full_name") != REPOSITORY \
+                or not isinstance(base_info, dict) \
+                or base_info.get("ref") != "master" \
+                or base_info.get("sha") != base:
+            raise ValueError("github_batch_pr_readback")
+        return {
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": commit_sha,
+            "pr_number": number,
+            "expected_tree": expected_tree,
+            "files": normalized,
+        }
+
+    def _git_tree_entries(self, commit_sha):
+        self._checked_sha(commit_sha, "github_batch_tree_commit")
+        commit = self._request(
+            "GET", f"repos/{REPOSITORY}/git/commits/{commit_sha}",
+        )
+        commit_tree = commit.get("tree") if isinstance(commit, dict) else None
+        tree_sha = commit_tree.get("sha") if isinstance(commit_tree, dict) else None
+        self._checked_sha(tree_sha, "github_batch_commit_tree")
+        response = self._request(
+            "GET", f"repos/{REPOSITORY}/git/trees/{tree_sha}?recursive=1",
+        )
+        entries = response.get("tree") if isinstance(response, dict) else None
+        if not isinstance(entries, list) or response.get("truncated") is not False \
+                or len(entries) > 100_000:
+            raise ValueError("github_batch_tree_incomplete")
+        result = {}
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("github_batch_tree_entry")
+            path = entry.get("path")
+            if not isinstance(path, str) or not path or path.startswith("/") \
+                    or "\\" in path or "\x00" in path \
+                    or any(part in {"", ".", ".."} for part in path.split("/")):
+                raise ValueError("github_batch_tree_path")
+            kind, mode = entry.get("type"), entry.get("mode")
+            if kind == "tree":
+                if mode not in {"040000", "40000"}:
+                    raise ValueError("github_batch_tree_mode")
+                self._checked_sha(entry.get("sha"), "github_batch_tree_sha")
+                continue
+            if kind not in {"blob", "commit"} or mode not in {
+                "100644", "100755", "120000", "160000",
+            } or (mode == "160000") != (kind == "commit"):
+                raise ValueError("github_batch_tree_mode")
+            sha = self._checked_sha(
+                entry.get("sha"), "github_batch_tree_blob_sha",
+            )
+            if path in result:
+                raise ValueError("github_batch_tree_duplicate")
+            result[path] = (mode, kind, sha)
+        return result
+
+    def _git_blob_bytes(self, blob_sha):
+        self._checked_sha(blob_sha, "github_batch_blob_sha")
+        blob = self._request(
+            "GET", f"repos/{REPOSITORY}/git/blobs/{blob_sha}",
+        )
+        if not isinstance(blob, dict) or blob.get("sha") != blob_sha \
+                or blob.get("encoding") != "base64" \
+                or not isinstance(blob.get("content"), str):
+            raise ValueError("github_batch_blob")
+        try:
+            content = base64.b64decode(
+                blob["content"].replace("\n", "").replace("\r", ""),
+                validate=True,
+            )
+        except (ValueError, base64.binascii.Error):
+            raise ValueError("github_batch_blob_encoding") from None
+        if type(blob.get("size")) is not int or blob["size"] != len(content) \
+                or len(content) > knowledge_state.MAX_STATE_BYTES:
+            raise ValueError("github_batch_blob_size")
+        return content
+
+    def _pull_for_batch(self, batch_id):
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_batch_id")
+        branch = f"knowledge-batches/{batch_id}"
+        query = urlencode({
+            "state": "all",
+            "head": "yohi:" + branch,
+            "base": "master",
+            "per_page": 100,
+            "page": 1,
+        })
+        result = self._request(
+            "GET", f"repos/{REPOSITORY}/pulls?{query}",
+        )
+        if not isinstance(result, list) or len(result) > 100 \
+                or any(not isinstance(row, dict) for row in result):
+            raise ValueError("github_batch_pull_page")
+        if not result:
+            return None
+        if len(result) != 1:
+            raise ValueError("github_batch_pull_ambiguous")
+        pull = result[0]
+        head = pull.get("head")
+        head_repo = head.get("repo") if isinstance(head, dict) else None
+        base = pull.get("base")
+        base_repo = base.get("repo") if isinstance(base, dict) else None
+        if type(pull.get("number")) is not int or pull["number"] <= 0 \
+                or pull.get("state") != "open" or pull.get("draft") is not False \
+                or not isinstance(head, dict) \
+                or head.get("ref") != branch \
+                or not isinstance(head_repo, dict) \
+                or head_repo.get("full_name") != REPOSITORY \
+                or not isinstance(base, dict) or base.get("ref") != "master" \
+                or not isinstance(base_repo, dict) \
+                or base_repo.get("full_name") != REPOSITORY:
+            raise ValueError("github_batch_pull_identity")
+        self._checked_sha(head.get("sha"), "github_batch_pull_head")
+        self._checked_sha(base.get("sha"), "github_batch_pull_base")
+        return pull
+
+    def find_batch(self, batch_id):
+        """Return the unique open batch PR if present; never infer from a branch alone."""
+        return self.read_batch(batch_id)
+
+    def read_batch(self, batch_id):
+        """Reconstruct the exact allowlisted PR diff and validate its embedded receipt."""
+        pull = self._pull_for_batch(batch_id)
+        if pull is None:
+            return None
+        branch = f"knowledge-batches/{batch_id}"
+        base = pull["base"]["sha"]
+        head = pull["head"]["sha"]
+        base_tree = self._git_tree_entries(base)
+        head_tree = self._git_tree_entries(head)
+        changed_paths = {
+            path for path in set(base_tree) | set(head_tree)
+            if base_tree.get(path) != head_tree.get(path)
+        }
+        if not changed_paths or any(path not in head_tree for path in changed_paths):
+            raise ValueError("github_batch_tree_deletion")
+        files = {}
+        total = 0
+        for path in sorted(changed_paths):
+            mode, kind, blob_sha = head_tree[path]
+            if mode != "100644" or kind != "blob":
+                raise ValueError("github_batch_file_type")
+            body = self._git_blob_bytes(blob_sha)
+            total += len(body)
+            if total > knowledge_state.MAX_STATE_BYTES:
+                raise ValueError("github_batch_size")
+            try:
+                files[path] = body.decode("utf-8", errors="strict")
+            except UnicodeError:
+                raise ValueError("github_batch_file_encoding") from None
+        normalized = knowledge_batch._checked_files(files)
+        if normalized != files:
+            raise ValueError("github_batch_file_scope")
+        receipt_path = f"adoptions/{batch_id}.json"
+        receipt_text = normalized.get(receipt_path)
+        if not isinstance(receipt_text, str):
+            raise ValueError("github_batch_receipt_missing")
+        try:
+            receipt = json.loads(
+                receipt_text, object_pairs_hook=_strict_object,
+            )
+        except (json.JSONDecodeError, TypeError, ValueError):
+            raise ValueError("github_batch_receipt_json") from None
+        if not isinstance(receipt, dict) or receipt.get("base") != base:
+            raise ValueError("github_batch_receipt_base")
+        file_digests = {
+            path: hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for path, content in normalized.items()
+        }
+        expected_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        plan = {
+            "schema_version": 1,
+            "batch_id": batch_id,
+            "base": base,
+            "items": receipt.get("items"),
+            "files": normalized,
+            "file_digests": file_digests,
+            "record_digests": receipt.get("record_digests"),
+            "expected_tree": expected_tree,
+            "policy_identity": receipt.get("policy_identity"),
+            "control_epoch": receipt.get("control_epoch"),
+        }
+        try:
+            checked = knowledge_batch._validate_plan(plan)
+        except (TypeError, ValueError, KeyError):
+            raise ValueError("github_batch_receipt_invalid") from None
+        if receipt_text != canonical(receipt).decode("utf-8") + "\n":
+            raise ValueError("github_batch_receipt_canonical")
+        if self.current_ref(branch) != head:
+            raise ValueError("github_batch_head_changed")
+        return {
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": head,
+            "pr_number": pull["number"],
+            "expected_tree": checked["expected_tree"],
+            "files": checked["files"],
+        }
+
+    @staticmethod
+    def _pull_run_matches(run, pull, workflow_id, branch, head):
+        if not isinstance(run, dict) or run.get("workflow_id") != workflow_id \
+                or run.get("path") != ".github/workflows/validate.yml" \
+                or run.get("event") != "pull_request" \
+                or run.get("head_branch") != branch \
+                or run.get("head_sha") != head \
+                or run.get("status") != "completed" \
+                or run.get("conclusion") != "success" \
+                or not isinstance(run.get("repository"), dict) \
+                or run["repository"].get("full_name") != REPOSITORY \
+                or not isinstance(run.get("head_repository"), dict) \
+                or run["head_repository"].get("full_name") != REPOSITORY:
+            return False
+        pull_requests = run.get("pull_requests")
+        if not isinstance(pull_requests, list) or len(pull_requests) != 1 \
+                or not isinstance(pull_requests[0], dict):
+            return False
+        run_pull = pull_requests[0]
+        run_head = run_pull.get("head")
+        run_base = run_pull.get("base")
+        expected_head = pull.get("head")
+        expected_base = pull.get("base")
+        return (
+            isinstance(run_head, dict)
+            and isinstance(run_base, dict)
+            and run_head.get("ref") == branch
+            and run_head.get("sha") == head
+            and run_base.get("ref") == "master"
+            and run_base.get("sha") == expected_base.get("sha")
+            and expected_head.get("ref") == branch
+            and expected_head.get("sha") == head
+            and run_base.get("sha") == expected_base.get("sha")
+        )
+
+    def validation_authority(self, plan):
+        """Bind validation to the exact successful PR workflow run and attempt."""
+        if not isinstance(plan, dict):
+            return None
+        batch_id = plan.get("batch_id")
+        base = plan.get("base")
+        epoch = plan.get("control_epoch")
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id) \
+                or not isinstance(base, str) or not _GIT_SHA.fullmatch(base) \
+                or type(epoch) is not int or epoch < 1:
+            return None
+        try:
+            pull = self._pull_for_batch(batch_id)
+            if not isinstance(pull, dict):
+                return None
+            branch = f"knowledge-batches/{batch_id}"
+            head = pull.get("head", {}).get("sha")
+            base_info = pull.get("base")
+            number = pull.get("number")
+            if pull.get("state") != "open" or pull.get("draft") is not False \
+                    or pull.get("head", {}).get("ref") != branch \
+                    or pull.get("head", {}).get("repo", {}).get("full_name") != REPOSITORY \
+                    or not isinstance(base_info, dict) \
+                    or base_info.get("ref") != "master" \
+                    or base_info.get("sha") != base \
+                    or base_info.get("repo", {}).get("full_name") != REPOSITORY \
+                    or type(number) is not int or number <= 0 \
+                    or not isinstance(head, str) or not _GIT_SHA.fullmatch(head):
+                return None
+
+            workflow_path = ".github/workflows/validate.yml"
+            workflow = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/workflows/validate.yml",
+            )
+            workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
+            if type(workflow_id) is not int or workflow_id <= 0 \
+                    or workflow.get("path") != workflow_path:
+                return None
+            workflow_blob_sha = self._git_blob(base, workflow_path)
+            query = urlencode({
+                "event": "pull_request",
+                "branch": branch,
+                "head_sha": head,
+                "per_page": 100,
+                "page": 1,
+            })
+            runs_page = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}",
+            )
+            runs = runs_page.get("workflow_runs") \
+                if isinstance(runs_page, dict) else None
+            if not isinstance(runs, list) \
+                    or type(runs_page.get("total_count")) is not int \
+                    or runs_page["total_count"] != len(runs) \
+                    or len(runs) != 1 \
+                    or not self._pull_run_matches(
+                        runs[0], pull, workflow_id, branch, head,
+                    ):
+                return None
+            run_id = runs[0].get("id")
+            run_attempt = runs[0].get("run_attempt")
+            if type(run_id) is not int or run_id <= 0 \
+                    or type(run_attempt) is not int or run_attempt <= 0:
+                return None
+            run = self.get_run(run_id)
+            if run.get("run_attempt") != run_attempt \
+                    or not self._pull_run_matches(
+                        run, pull, workflow_id, branch, head,
+                    ):
+                return None
+            jobs = self.get_attempt_jobs(run_id, run_attempt)
+            selected_jobs = [
+                job for job in jobs["jobs"] if job.get("name") == "test"
+            ]
+            if jobs["total_count"] != 1 or len(selected_jobs) != 1 \
+                    or selected_jobs[0].get("status") != "completed" \
+                    or selected_jobs[0].get("conclusion") != "success":
+                return None
+            job_id = selected_jobs[0].get("id")
+            if type(job_id) is not int or job_id <= 0:
+                return None
+            if self.current_ref("master") != base \
+                    or self.current_ref(branch) != head:
+                return None
+
+            configured_receipt = self.receipt_authority()
+            if not isinstance(configured_receipt, dict):
+                return None
+            receipt = deepcopy(configured_receipt)
+            runtime = self._runtime_context
+            pipeline_blob = (
+                runtime.get("workflow_blob_sha")
+                if isinstance(runtime, dict)
+                and runtime.get("master_sha") == base
+                else self._git_blob(
+                    base, ".github/workflows/knowledge-pipeline.yml",
+                )
+            )
+            receipt.update({
+                "repository": REPOSITORY,
+                "master_sha": base,
+                "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+                "workflow_blob_sha": pipeline_blob,
+                "control_epoch": epoch,
+            })
+            knowledge_state.validate_receipt_authority(receipt)
+            authority = {
+                "receipt": receipt,
+                "validation": {
+                    "repository": REPOSITORY,
+                    "workflow_path": workflow_path,
+                    "workflow_blob_sha": workflow_blob_sha,
+                    "run_id": run_id,
+                    "run_attempt": run_attempt,
+                    "job_id": job_id,
+                    "control_epoch": epoch,
+                    "master_sha": base,
+                },
+            }
+            self._validation_authorities[batch_id] = deepcopy(authority)
+            return authority
+        except (KeyError, TypeError, ValueError, GitHubAPIError):
+            return None
+
+    def _required_check_results(self, head, protection):
+        required_status = protection.get("required_status_checks") \
+            if isinstance(protection, dict) else None
+        contexts = required_status.get("contexts") \
+            if isinstance(required_status, dict) else None
+        checks = required_status.get("checks") \
+            if isinstance(required_status, dict) else None
+        if not isinstance(contexts, list) or not isinstance(checks, list) \
+                or len(contexts) > 100 or len(checks) > 100:
+            raise ValueError("github_required_checks")
+        required = {}
+        for name in contexts:
+            if not isinstance(name, str) or not name:
+                raise ValueError("github_required_checks")
+            required[name] = None
+        for check in checks:
+            if not isinstance(check, dict):
+                raise ValueError("github_required_checks")
+            name = check.get("context")
+            app_id = check.get("app_id")
+            if not isinstance(name, str) or not name \
+                    or app_id is not None and (
+                        type(app_id) is not int or app_id <= 0
+                    ):
+                raise ValueError("github_required_checks")
+            if name in required and required[name] not in {None, app_id}:
+                raise ValueError("github_required_checks_ambiguous")
+            required[name] = app_id
+        if not required:
+            raise ValueError("github_required_checks_empty")
+
+        check_runs = []
+        total_count = None
+        for page in range(1, 11):
+            result = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/commits/{head}/check-runs"
+                f"?per_page=100&page={page}",
+            )
+            rows = result.get("check_runs") if isinstance(result, dict) else None
+            count = result.get("total_count") if isinstance(result, dict) else None
+            if not isinstance(rows, list) or type(count) is not int \
+                    or count < 0 or len(rows) > 100:
+                raise ValueError("github_check_runs_shape")
+            if total_count is None:
+                total_count = count
+                if total_count > 1000:
+                    raise ValueError("github_check_runs_limit")
+            elif total_count != count:
+                raise ValueError("github_check_runs_changed")
+            if any(not isinstance(row, dict) for row in rows):
+                raise ValueError("github_check_runs_shape")
+            check_runs.extend(rows)
+            if len(check_runs) > total_count:
+                raise ValueError("github_check_runs_count")
+            if len(check_runs) == total_count:
+                break
+            if not rows:
+                raise ValueError("github_check_runs_incomplete")
+        else:
+            raise ValueError("github_check_runs_incomplete")
+
+        status = self._request(
+            "GET", f"repos/{REPOSITORY}/commits/{head}/status",
+        )
+        statuses = status.get("statuses") if isinstance(status, dict) else None
+        if not isinstance(statuses, list) or status.get("sha") != head \
+                or type(status.get("total_count")) is not int \
+                or status["total_count"] != len(statuses) \
+                or any(not isinstance(row, dict) for row in statuses):
+            raise ValueError("github_status_shape")
+
+        runs = {}
+        for name, app_id in sorted(required.items()):
+            matching_runs = []
+            if app_id is not None or not any(
+                isinstance(row, dict) and row.get("context") == name
+                for row in statuses
+            ):
+                matching_runs = [
+                    row for row in check_runs
+                    if row.get("name") == name and row.get("head_sha") == head
+                    and (
+                        app_id is None
+                        or isinstance(row.get("app"), dict)
+                        and row["app"].get("id") == app_id
+                    )
+                ]
+            if matching_runs:
+                if len(matching_runs) != 1:
+                    raise ValueError("github_required_check_ambiguous")
+                check = matching_runs[0]
+                conclusion = check.get("conclusion")
+                if check.get("status") != "completed":
+                    conclusion = "pending"
+                runs[name] = {
+                    "head_sha": head,
+                    "conclusion": conclusion,
+                }
+                continue
+            matching_statuses = [
+                row for row in statuses
+                if row.get("context") == name and row.get("sha") == head
+            ]
+            if app_id is not None or len(matching_statuses) != 1:
+                raise ValueError("github_required_check_missing")
+            runs[name] = {
+                "head_sha": head,
+                "conclusion": (
+                    "success"
+                    if matching_statuses[0].get("state") == "success"
+                    else "pending"
+                ),
+            }
+        return {
+            "head_sha": head,
+            "required": sorted(required),
+            "runs": runs,
+        }
+
+    def validation_snapshot(self, batch_id, base, head, authority):
+        """Read and bind current PR checks, trusted context, and exact trees."""
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_validation_batch")
+        self._checked_sha(base, "github_validation_base")
+        self._checked_sha(head, "github_validation_head")
+        try:
+            receipt_authority, validation = knowledge_batch._validation_authority(
+                {
+                    "schema_version": 1,
+                    "batch_id": batch_id,
+                    "base": base,
+                    "policy_identity": authority["receipt"]["workflow_blob_sha"],
+                    "control_epoch": authority["validation"]["control_epoch"],
+                    "files": {
+                        f"adoptions/{batch_id}.json":
+                            canonical({"schema_version": 1}).decode("utf-8") + "\n",
+                    },
+                    "file_digests": {},
+                    "expected_tree": "0" * 64,
+                    "items": [],
+                    "record_digests": {},
+                },
+                base,
+                authority,
+            )
+        except (KeyError, TypeError, ValueError):
+            # Validate the authority's exact field contract independently of a
+            # candidate plan; the batch validator performs full plan binding.
+            if not isinstance(authority, dict) \
+                    or set(authority) != {"receipt", "validation"}:
+                raise ValueError("github_validation_authority") from None
+            receipt_authority = authority["receipt"]
+            validation = authority["validation"]
+            try:
+                knowledge_state.validate_receipt_authority(receipt_authority)
+            except (KeyError, TypeError, ValueError):
+                raise ValueError("github_validation_authority") from None
+            required_validation_fields = {
+                "repository", "workflow_path", "workflow_blob_sha", "run_id",
+                "run_attempt", "job_id", "control_epoch", "master_sha",
+            }
+            if not isinstance(validation, dict) \
+                    or set(validation) != required_validation_fields \
+                    or validation.get("repository") != REPOSITORY \
+                    or validation.get("workflow_path") \
+                    != ".github/workflows/validate.yml" \
+                    or validation.get("master_sha") != base \
+                    or type(validation.get("control_epoch")) is not int \
+                    or any(
+                        type(validation.get(name)) is not int
+                        or validation[name] <= 0
+                        for name in ("run_id", "run_attempt", "job_id")
+                    ):
+                raise ValueError("github_validation_authority") from None
+
+        if validation["master_sha"] != base \
+                or receipt_authority["master_sha"] != base \
+                or receipt_authority["control_epoch"] \
+                != validation["control_epoch"]:
+            raise ValueError("github_validation_authority_mismatch")
+        branch = f"knowledge-batches/{batch_id}"
+        if self.current_control_epoch() != validation["control_epoch"] \
+                or self.current_ref("master") != base \
+                or self.current_ref(branch) != head:
+            raise ValueError("github_validation_ref_changed")
+
+        prepared = self.read_batch(batch_id)
+        if not isinstance(prepared, dict) \
+                or prepared.get("batch_id") != batch_id \
+                or prepared.get("base") != base \
+                or prepared.get("head") != head \
+                or prepared.get("branch") != branch \
+                or type(prepared.get("pr_number")) is not int \
+                or not isinstance(prepared.get("files"), dict):
+            raise ValueError("github_validation_batch_changed")
+        try:
+            pull = self._request(
+                "GET", f"repos/{REPOSITORY}/pulls/{prepared['pr_number']}",
+            )
+        except Exception:
+            raise ValueError("github_validation_pull_unavailable") from None
+        pull_head = pull.get("head") if isinstance(pull, dict) else None
+        pull_base = pull.get("base") if isinstance(pull, dict) else None
+        if pull.get("number") != prepared["pr_number"] \
+                or pull.get("state") != "open" or pull.get("draft") is not False \
+                or not isinstance(pull_head, dict) \
+                or pull_head.get("ref") != branch or pull_head.get("sha") != head \
+                or not isinstance(pull_head.get("repo"), dict) \
+                or pull_head["repo"].get("full_name") != REPOSITORY \
+                or not isinstance(pull_base, dict) \
+                or pull_base.get("ref") != "master" or pull_base.get("sha") != base \
+                or not isinstance(pull_base.get("repo"), dict) \
+                or pull_base["repo"].get("full_name") != REPOSITORY:
+            raise ValueError("github_validation_pull_identity")
+
+        workflow_path = validation["workflow_path"]
+        workflow = self._request(
+            "GET",
+            f"repos/{REPOSITORY}/actions/workflows/validate.yml",
+        )
+        workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
+        if type(workflow_id) is not int or workflow_id <= 0 \
+                or workflow.get("path") != workflow_path \
+                or self._git_blob(base, workflow_path) \
+                != validation["workflow_blob_sha"]:
+            raise ValueError("github_validation_workflow_identity")
+        run = self.get_run(validation["run_id"])
+        if run.get("run_attempt") != validation["run_attempt"] \
+                or not self._pull_run_matches(
+                    run, pull, workflow_id, branch, head,
+                ):
+            raise ValueError("github_validation_run_identity")
+        jobs = self.get_attempt_jobs(
+            validation["run_id"], validation["run_attempt"],
+        )
+        selected_jobs = [
+            job for job in jobs["jobs"]
+            if job.get("name") == "test" and job.get("id") == validation["job_id"]
+        ]
+        if jobs["total_count"] != 1 or len(selected_jobs) != 1 \
+                or selected_jobs[0].get("status") != "completed" \
+                or selected_jobs[0].get("conclusion") != "success":
+            raise ValueError("github_validation_job_identity")
+
+        try:
+            protection = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/branches/master/protection",
+            )
+        except Exception:
+            raise ValueError("github_validation_branch_protection") from None
+        checks = self._required_check_results(head, protection)
+        tree = knowledge_batch._checked_files(prepared["files"])
+        if tree != prepared["files"]:
+            raise ValueError("github_validation_tree")
+        base_tree = self._git_tree_entries(base)
+        head_tree = self._git_tree_entries(head)
+
+        try:
+            state_head, state = self.store.load()
+            del state_head
+        except Exception:
+            raise ValueError("github_validation_state") from None
+        stored_batch = state.get("batches", {}).get(batch_id) \
+            if isinstance(state, dict) else None
+        pipeline_context = self._pipeline_context
+        if not isinstance(pipeline_context, dict) \
+                or not knowledge_batch.shared_context_complete(pipeline_context) \
+                or pipeline_context.get("master_sha") != base \
+                or pipeline_context.get("control_epoch") \
+                != validation["control_epoch"]:
+            raise ValueError("github_validation_context")
+        if not isinstance(stored_batch, dict) \
+                or stored_batch.get("status") not in {"BATCHED", "PREPARED"} \
+                or stored_batch.get("base") != base \
+                or stored_batch.get("head") != head \
+                or stored_batch.get("branch") != branch \
+                or stored_batch.get("pr_number") != prepared["pr_number"] \
+                or stored_batch.get("expected_tree") != prepared["expected_tree"] \
+                or stored_batch.get("policy_identity") \
+                != pipeline_context.get("policy_identity"):
+            raise ValueError("github_validation_state_identity")
+        receipt_path = f"adoptions/{batch_id}.json"
+        receipt_text = tree.get(receipt_path)
+        try:
+            receipt = json.loads(
+                receipt_text, object_pairs_hook=_strict_object,
+            )
+        except (TypeError, json.JSONDecodeError, ValueError):
+            raise ValueError("github_validation_receipt") from None
+        if receipt_text != canonical(receipt).decode("utf-8") + "\n" \
+                or receipt.get("kind") != "KNOWLEDGE_BATCH" \
+                or receipt.get("batch_id") != batch_id \
+                or receipt.get("base") != base \
+                or receipt.get("control_epoch") != validation["control_epoch"]:
+            raise ValueError("github_validation_receipt_identity")
+        items = receipt.get("items")
+        state_candidates = state.get("candidates")
+        candidate_contexts = pipeline_context.get("candidate_contexts")
+        if not isinstance(items, list) or not items \
+                or not isinstance(state_candidates, dict) \
+                or not isinstance(candidate_contexts, dict):
+            raise ValueError("github_validation_contexts")
+        contexts = {}
+        for item in items:
+            if not isinstance(item, dict) \
+                    or not isinstance(item.get("candidate_id"), str):
+                raise ValueError("github_validation_item")
+            candidate_id = item["candidate_id"]
+            candidate = item.get("candidate")
+            persisted = state_candidates.get(candidate_id)
+            binding = candidate_contexts.get(candidate_id)
+            if not isinstance(candidate, dict) or not isinstance(persisted, dict) \
+                    or persisted.get("state") != "BATCHED" \
+                    or revision_digest(persisted) != item.get("revision_digest") \
+                    or not isinstance(binding, dict):
+                raise ValueError("github_validation_candidate")
+            expected_bindings = {
+                "evidence_digest": item.get("evidence_digest"),
+                "context_digest": item.get("context_digest"),
+                "policy_identity": item.get("policy_identity"),
+                "master_sha": item.get("receipt_master_sha"),
+                "workflow_blob_sha": item.get("receipt_workflow_blob_sha"),
+                "control_epoch": validation["control_epoch"],
+            }
+            if any(binding.get(key) != value
+                   for key, value in expected_bindings.items()):
+                raise ValueError("github_validation_candidate_binding")
+            contexts[candidate_id] = {
+                **deepcopy(binding),
+                "candidate_state": "BATCHED",
+            }
+        shared_context = {
+            key: deepcopy(pipeline_context[key])
+            for key in knowledge_batch._SHARED_CONTEXT_FIELDS
+        }
+        if not knowledge_batch.shared_context_complete(shared_context) \
+                or shared_context.get("policy_identity") \
+                != receipt.get("policy_identity") \
+                or shared_context.get("master_sha") != base \
+                or shared_context.get("control_epoch") \
+                != validation["control_epoch"]:
+            raise ValueError("github_validation_shared_context")
+        if self.current_control_epoch() != validation["control_epoch"] \
+                or self.current_ref("master") != base \
+                or self.current_ref(branch) != head:
+            raise ValueError("github_validation_ref_changed")
+        return {
+            "master_sha": base,
+            "base": base,
+            "head": head,
+            "branch": branch,
+            "protected": True,
+            "checks": checks,
+            "run": {
+                "repository": validation["repository"],
+                "workflow_path": workflow_path,
+                "workflow_blob_sha": validation["workflow_blob_sha"],
+                "run_id": validation["run_id"],
+                "run_attempt": validation["run_attempt"],
+                "job_id": validation["job_id"],
+                "control_epoch": validation["control_epoch"],
+                "master_sha": base,
+                "event": "pull_request",
+                "branch": branch,
+                "status": "completed",
+                "conclusion": "success",
+            },
+            "tree": tree,
+            "base_tree": base_tree,
+            "head_tree": head_tree,
+            "shared_context": shared_context,
+            "contexts": contexts,
+        }
+
+    def merge_batch(self, batch_id, base, head, validated):
+        """Merge only the exact prepared head after rechecking trusted CI."""
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_merge_batch")
+        self._checked_sha(base, "github_merge_base")
+        self._checked_sha(head, "github_merge_head")
+        expected_branch = f"knowledge-batches/{batch_id}"
+        validation_fields = {
+            "valid", "status", "batch_id", "base", "head", "branch",
+            "expected_tree", "record_digests",
+        }
+        if not isinstance(validated, dict) \
+                or set(validated) != validation_fields \
+                or validated.get("valid") is not True \
+                or validated.get("status") != "VALIDATED" \
+                or validated.get("batch_id") != batch_id \
+                or validated.get("base") != base \
+                or validated.get("head") != head \
+                or validated.get("branch") != expected_branch \
+                or not isinstance(validated.get("expected_tree"), str) \
+                or not knowledge_state.SHA256_RE.fullmatch(
+                    validated["expected_tree"],
+                ) \
+                or not isinstance(validated.get("record_digests"), dict):
+            raise ValueError("github_merge_validation")
+
+        try:
+            _state_head, state = self.store.load()
+        except Exception:
+            raise ValueError("github_merge_state") from None
+        batches = state.get("batches") if isinstance(state, dict) else None
+        row = batches.get(batch_id) if isinstance(batches, dict) else None
+        if not isinstance(row, dict) \
+                or row.get("status") != "PREPARED" \
+                or row.get("base") != base \
+                or row.get("branch") != expected_branch \
+                or row.get("head") != head \
+                or type(row.get("pr_number")) is not int \
+                or row["pr_number"] <= 0 \
+                or row.get("expected_tree") != validated["expected_tree"] \
+                or row.get("record_digests") != validated["record_digests"] \
+                or type(row.get("control_epoch")) is not int \
+                or row["control_epoch"] < 1:
+            raise ValueError("github_merge_state_identity")
+
+        authority = self._validation_authorities.get(batch_id)
+        if not isinstance(authority, dict):
+            raise ValueError("github_merge_authority")
+        try:
+            receipt_authority = authority["receipt"]
+            validation_authority = authority["validation"]
+            knowledge_state.validate_receipt_authority(receipt_authority)
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("github_merge_authority") from None
+        if not isinstance(validation_authority, dict) \
+                or validation_authority.get("repository") != REPOSITORY \
+                or validation_authority.get("workflow_path") \
+                != ".github/workflows/validate.yml" \
+                or validation_authority.get("master_sha") != base \
+                or validation_authority.get("control_epoch") \
+                != row["control_epoch"] \
+                or receipt_authority.get("master_sha") != base \
+                or receipt_authority.get("control_epoch") \
+                != row["control_epoch"]:
+            raise ValueError("github_merge_authority_identity")
+
+        if self.current_control_epoch() != row["control_epoch"] \
+                or self.current_ref("master") != base \
+                or self.current_ref(expected_branch) != head:
+            raise ValueError("github_merge_ref_changed")
+        pull = self._pull_for_batch(batch_id)
+        if not isinstance(pull, dict) \
+                or pull.get("number") != row["pr_number"] \
+                or pull.get("state") != "open" \
+                or pull.get("draft") is not False \
+                or pull.get("head", {}).get("ref") != expected_branch \
+                or pull.get("head", {}).get("sha") != head \
+                or pull.get("base", {}).get("ref") != "master" \
+                or pull.get("base", {}).get("sha") != base:
+            raise ValueError("github_merge_pull_identity")
+        prepared = self.read_batch(batch_id)
+        if not isinstance(prepared, dict) \
+                or prepared.get("batch_id") != batch_id \
+                or prepared.get("base") != base \
+                or prepared.get("branch") != expected_branch \
+                or prepared.get("head") != head \
+                or prepared.get("pr_number") != row["pr_number"] \
+                or prepared.get("expected_tree") != row["expected_tree"]:
+            raise ValueError("github_merge_batch_changed")
+        snapshot = self.validation_snapshot(
+            batch_id, base, head, authority,
+        )
+        if not isinstance(snapshot, dict) \
+                or snapshot.get("protected") is not True \
+                or snapshot.get("base") != base \
+                or snapshot.get("head") != head \
+                or snapshot.get("branch") != expected_branch:
+            raise ValueError("github_merge_validation_stale")
+        if self.current_control_epoch() != row["control_epoch"] \
+                or self.current_ref("master") != base \
+                or self.current_ref(expected_branch) != head:
+            raise ValueError("github_merge_ref_changed")
+
+        result = self._request(
+            "PUT",
+            f"repos/{REPOSITORY}/pulls/{row['pr_number']}/merge",
+            {"sha": head, "merge_method": "merge"},
+        )
+        merge_sha = result.get("sha") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or result.get("merged") is not True \
+                or not isinstance(result.get("message"), str) \
+                or not result["message"] \
+                or not isinstance(merge_sha, str) \
+                or not _GIT_SHA.fullmatch(merge_sha):
+            raise ValueError("github_merge_response")
+        return {"merged": True, "merge_sha": merge_sha}
+
+    def canonical_merge(self, batch_id):
+        """Prove an exact merge in the current first-parent master history."""
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_canonical_batch")
+        try:
+            _state_head, state = self.store.load()
+        except Exception:
+            raise ValueError("github_canonical_state") from None
+        batches = state.get("batches") if isinstance(state, dict) else None
+        row = batches.get(batch_id) if isinstance(batches, dict) else None
+        if not isinstance(row, dict) \
+                or row.get("batch_id") != batch_id \
+                or row.get("status") not in {
+                    "BATCHED", "PREPARED", "MERGED", "PUBLISHED",
+                }:
+            raise ValueError("github_canonical_batch_state")
+        base = row.get("base")
+        head = row.get("head")
+        expected_tree = row.get("expected_tree")
+        branch = f"knowledge-batches/{batch_id}"
+        if not isinstance(base, str) or not _GIT_SHA.fullmatch(base) \
+                or not isinstance(head, str) or not _GIT_SHA.fullmatch(head) \
+                or row.get("branch") != branch \
+                or not isinstance(expected_tree, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(expected_tree):
+            raise ValueError("github_canonical_batch_identity")
+        file_digests = row.get("file_digests")
+        record_digests = row.get("record_digests")
+        receipt_path = f"adoptions/{batch_id}.json"
+        if not isinstance(file_digests, dict) or not file_digests \
+                or len(file_digests) > len(knowledge_batch._DATA_PATHS) + 1 \
+                or receipt_path not in file_digests \
+                or any(
+                    not isinstance(path, str)
+                    or path not in knowledge_batch._DATA_PATHS
+                    and not knowledge_batch._RECEIPT_PATH.fullmatch(path)
+                    or not isinstance(digest, str)
+                    or not knowledge_state.SHA256_RE.fullmatch(digest)
+                    for path, digest in file_digests.items()
+                ) \
+                or row.get("receipt_path") != receipt_path \
+                or not isinstance(record_digests, dict):
+            raise ValueError("github_canonical_batch_digests")
+        calculated_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        if calculated_tree != expected_tree:
+            raise ValueError("github_canonical_batch_tree_digest")
+
+        master = self.current_ref("master")
+        if not isinstance(master, str) or not _GIT_SHA.fullmatch(master):
+            raise ValueError("github_canonical_master")
+        if master == base:
+            return {"status": "NOT_MERGED"}
+        commit_sha = master
+        found_base = False
+        merge_sha = None
+        merge_tree_entries = None
+        for _ in range(1000):
+            commit = self._request(
+                "GET", f"repos/{REPOSITORY}/git/commits/{commit_sha}",
+            )
+            if not isinstance(commit, dict) or commit.get("sha") != commit_sha:
+                raise ValueError("github_canonical_commit")
+            parents = commit.get("parents")
+            tree_info = commit.get("tree")
+            if not isinstance(parents, list) or len(parents) > 2 \
+                    or not isinstance(tree_info, dict) \
+                    or not isinstance(tree_info.get("sha"), str) \
+                    or not _GIT_SHA.fullmatch(tree_info["sha"]):
+                raise ValueError("github_canonical_commit_shape")
+            parent_shas = []
+            for parent in parents:
+                if not isinstance(parent, dict) \
+                        or not isinstance(parent.get("sha"), str) \
+                        or not _GIT_SHA.fullmatch(parent["sha"]):
+                    raise ValueError("github_canonical_parent")
+                parent_shas.append(parent["sha"])
+            if commit_sha == base:
+                found_base = True
+                break
+            if head in parent_shas:
+                if parent_shas != [base, head]:
+                    return {"status": "RACE"}
+                merge_sha = commit_sha
+                merge_tree_entries = self._git_tree_entries(merge_sha)
+                break
+            if not parent_shas:
+                break
+            commit_sha = parent_shas[0]
+        else:
+            raise ValueError("github_canonical_history_limit")
+
+        if self.current_ref("master") != master:
+            return {"status": "RACE"}
+        if merge_sha is None:
+            return {"status": "NOT_MERGED"} if found_base else {"status": "RACE"}
+
+        base_tree = self._git_tree_entries(base)
+        expected_entries = dict(base_tree)
+        for path, expected_digest in file_digests.items():
+            entry = merge_tree_entries.get(path)
+            if not isinstance(entry, (tuple, list)) or len(entry) != 3 \
+                    or entry[0:2] != ("100644", "blob"):
+                return {"status": "RACE"}
+            content = self._git_blob_bytes(entry[2])
+            if hashlib.sha256(content).hexdigest() != expected_digest:
+                return {"status": "RACE"}
+            expected_entries[path] = tuple(entry)
+        if expected_entries != merge_tree_entries:
+            return {"status": "RACE"}
+
+        receipt_blob = merge_tree_entries[receipt_path][2]
+        receipt_bytes = self._git_blob_bytes(receipt_blob)
+        receipt_digest = hashlib.sha256(receipt_bytes).hexdigest()
+        if receipt_digest != file_digests[receipt_path]:
+            return {"status": "RACE"}
+        try:
+            receipt_text = receipt_bytes.decode("utf-8", errors="strict")
+            receipt = json.loads(
+                receipt_text, object_pairs_hook=_strict_object,
+            )
+        except (UnicodeError, json.JSONDecodeError, TypeError, ValueError):
+            return {"status": "RACE"}
+        receipt_fields = {
+            "schema_version", "kind", "batch_id", "base", "policy_identity",
+            "control_epoch", "items", "file_digests", "record_digests",
+        }
+        expected_payload_digests = {
+            path: digest for path, digest in file_digests.items()
+            if path != receipt_path
+        }
+        if receipt_text != canonical(receipt).decode("utf-8") + "\n" \
+                or not isinstance(receipt, dict) \
+                or set(receipt) != receipt_fields \
+                or type(receipt.get("schema_version")) is not int \
+                or receipt.get("schema_version") != 1 \
+                or receipt.get("kind") != "KNOWLEDGE_BATCH" \
+                or receipt.get("batch_id") != batch_id \
+                or receipt.get("base") != base \
+                or receipt.get("file_digests") != expected_payload_digests \
+                or receipt.get("record_digests") != record_digests \
+                or not isinstance(receipt.get("items"), list) \
+                or not isinstance(receipt.get("policy_identity"), str) \
+                or not knowledge_state.SHA256_RE.fullmatch(
+                    receipt["policy_identity"],
+                ) \
+                or type(receipt.get("control_epoch")) is not int \
+                or receipt["control_epoch"] < 1:
+            return {"status": "RACE"}
+        identity = {
+            "base": base,
+            "policy_identity": receipt["policy_identity"],
+            "control_epoch": receipt["control_epoch"],
+            "items": receipt["items"],
+            "file_digests": expected_payload_digests,
+            "record_digests": receipt["record_digests"],
+        }
+        if hashlib.sha256(canonical(identity)).hexdigest() != batch_id \
+                or receipt["policy_identity"] != row.get("policy_identity") \
+                or receipt["control_epoch"] != row.get("control_epoch"):
+            return {"status": "RACE"}
+        return {
+            "status": "MERGED",
+            "ancestor": True,
+            "base": base,
+            "batch_id": batch_id,
+            "tree_digest": expected_tree,
+            "receipt_digest": receipt_digest,
+            "record_digests": record_digests,
+            "merge_sha": merge_sha,
+        }
+
+    def _publication_row(self, batch_id, merge_sha):
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_publication_batch")
+        self._checked_sha(merge_sha, "github_publication_merge_sha")
+        try:
+            _state_head, state = self.store.load()
+        except Exception:
+            raise ValueError("github_publication_state") from None
+        batches = state.get("batches") if isinstance(state, dict) else None
+        row = batches.get(batch_id) if isinstance(batches, dict) else None
+        if not isinstance(row, dict) \
+                or row.get("batch_id") != batch_id \
+                or row.get("status") not in {"MERGED", "PUBLISHED"} \
+                or row.get("merge_sha") != merge_sha:
+            raise ValueError("github_publication_batch_identity")
+        proof = self.canonical_merge(batch_id)
+        if not isinstance(proof, dict) \
+                or set(proof) != {
+                    "status", "ancestor", "base", "batch_id", "tree_digest",
+                    "receipt_digest", "record_digests", "merge_sha",
+                } \
+                or proof.get("status") != "MERGED" \
+                or proof.get("ancestor") is not True \
+                or proof.get("batch_id") != batch_id \
+                or proof.get("base") != row.get("base") \
+                or proof.get("tree_digest") != row.get("expected_tree") \
+                or proof.get("merge_sha") != merge_sha \
+                or proof.get("record_digests") != row.get("record_digests") \
+                or proof.get("receipt_digest") \
+                != row.get("file_digests", {}).get(
+                    f"adoptions/{batch_id}.json",
+                ):
+            raise ValueError("github_publication_merge_identity")
+        return row
+
+    def _pages_workflow_info(self, merge_sha):
+        self._checked_sha(merge_sha, "github_pages_merge_sha")
+        workflow_path = ".github/workflows/pages.yml"
+        workflow = self._request(
+            "GET", f"repos/{REPOSITORY}/actions/workflows/pages.yml",
+        )
+        workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
+        if type(workflow_id) is not int or workflow_id <= 0 \
+                or workflow.get("path") != workflow_path:
+            raise ValueError("github_pages_workflow")
+        content = self._request(
+            "GET",
+            f"repos/{REPOSITORY}/contents/{workflow_path}?ref={merge_sha}",
+        )
+        blob_sha = content.get("sha") if isinstance(content, dict) else None
+        if not isinstance(content, dict) or content.get("type") != "file" \
+                or content.get("path") != workflow_path \
+                or not isinstance(blob_sha, str) \
+                or not _GIT_SHA.fullmatch(blob_sha):
+            raise ValueError("github_pages_workflow_blob")
+        return {"workflow_id": workflow_id, "workflow_blob_sha": blob_sha}
+
+    @staticmethod
+    def _parse_pages_created_at(value):
+        if not isinstance(value, str):
+            raise ValueError("github_pages_run_created_at")
+        try:
+            created = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            raise ValueError("github_pages_run_created_at") from None
+        if created.tzinfo is None:
+            raise ValueError("github_pages_run_created_at")
+        return created.astimezone(timezone.utc).date().isoformat()
+
+    def _pages_workflow_runs(self, workflow_id, merge_sha):
+        self._positive_id(workflow_id, "github_pages_workflow_id")
+        self._checked_sha(merge_sha, "github_pages_merge_sha")
+        runs = []
+        total_count = None
+        for page in range(1, 11):
+            query = urlencode({
+                "branch": "master",
+                "head_sha": merge_sha,
+                "per_page": 100,
+                "page": page,
+            })
+            result = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}",
+            )
+            page_runs = (
+                result.get("workflow_runs")
+                if isinstance(result, dict) else None
+            )
+            count = (
+                result.get("total_count")
+                if isinstance(result, dict) else None
+            )
+            if not isinstance(page_runs, list) or type(count) is not int \
+                    or count < 0 or len(page_runs) > 100 \
+                    or any(not isinstance(run, dict) for run in page_runs):
+                raise ValueError("github_pages_runs_shape")
+            if total_count is None:
+                total_count = count
+                if count > 1000:
+                    raise ValueError("github_pages_runs_limit")
+            elif count != total_count:
+                raise ValueError("github_pages_runs_changed")
+            runs.extend(page_runs)
+            if len(runs) > total_count:
+                raise ValueError("github_pages_runs_count")
+            if len(runs) == total_count:
+                break
+            if not page_runs:
+                raise ValueError("github_pages_runs_incomplete")
+        else:
+            raise ValueError("github_pages_runs_incomplete")
+
+        matching = []
+        seen_ids = set()
+        for run in runs:
+            if run.get("event") not in {"push", "workflow_dispatch"}:
+                continue
+            run_id = run.get("id")
+            attempt = run.get("run_attempt")
+            repository = run.get("repository")
+            head_repository = run.get("head_repository")
+            if type(run_id) is not int or run_id <= 0 or run_id in seen_ids \
+                    or type(attempt) is not int or attempt <= 0 \
+                    or run.get("workflow_id") != workflow_id \
+                    or run.get("path") != ".github/workflows/pages.yml" \
+                    or run.get("head_branch") != "master" \
+                    or run.get("head_sha") != merge_sha \
+                    or not isinstance(repository, dict) \
+                    or repository.get("full_name") != REPOSITORY \
+                    or not isinstance(head_repository, dict) \
+                    or head_repository.get("full_name") != REPOSITORY:
+                raise ValueError("github_pages_run_identity")
+            self._parse_pages_created_at(run.get("created_at"))
+            if run.get("status") not in {
+                "queued", "waiting", "requested", "pending", "in_progress",
+                "completed",
+            }:
+                raise ValueError("github_pages_run_status")
+            seen_ids.add(run_id)
+            matching.append(run)
+        return sorted(matching, key=lambda run: run["id"])
+
+    def _latest_pages_run(self, merge_sha):
+        details = self._pages_workflow_info(merge_sha)
+        runs = self._pages_workflow_runs(
+            details["workflow_id"], merge_sha,
+        )
+        return details, (runs[-1] if runs else None)
+
+    def _pages_run_status(self, merge_sha):
+        details, selected = self._latest_pages_run(merge_sha)
+        if selected is None:
+            return {"status": "NOT_FOUND"}
+        run_id = selected["id"]
+        attempt = selected["run_attempt"]
+        run = self.get_run(run_id)
+        repository = run.get("repository")
+        head_repository = run.get("head_repository")
+        if run.get("run_attempt") != attempt \
+                or run.get("workflow_id") != details["workflow_id"] \
+                or run.get("path") != ".github/workflows/pages.yml" \
+                or run.get("head_branch") != "master" \
+                or run.get("head_sha") != merge_sha \
+                or run.get("event") not in {"push", "workflow_dispatch"} \
+                or not isinstance(repository, dict) \
+                or repository.get("full_name") != REPOSITORY \
+                or not isinstance(head_repository, dict) \
+                or head_repository.get("full_name") != REPOSITORY:
+            raise ValueError("github_pages_run_changed")
+        if run.get("status") != "completed":
+            return {"status": "IN_PROGRESS", "run_id": run_id}
+        if run.get("conclusion") != "success":
+            return {"status": "FAILED", "run_id": run_id}
+        jobs = self.get_attempt_jobs(run_id, attempt)
+        required_jobs = {}
+        for job in jobs["jobs"]:
+            name = job.get("name")
+            if name in {"build", "deploy"}:
+                required_jobs.setdefault(name, []).append(job)
+        if any(len(required_jobs.get(name, [])) != 1 for name in ("build", "deploy")):
+            return {"status": "FAILED", "run_id": run_id}
+        if any(
+            required_jobs[name][0].get("status") != "completed"
+            or required_jobs[name][0].get("conclusion") != "success"
+            for name in ("build", "deploy")
+        ):
+            return {"status": "FAILED", "run_id": run_id}
+        return {
+            "status": "SUCCESS",
+            "run_id": run_id,
+            "run_attempt": attempt,
+        }
+
+    def _build_publication_manifest(self, merge_sha, build_date):
+        """Build the expected manifest from the exact fetched commit tree."""
+        self._checked_sha(merge_sha, "github_publication_merge_sha")
+        try:
+            datetime.strptime(build_date, "%Y-%m-%d")
+        except (TypeError, ValueError):
+            raise ValueError("github_publication_build_date") from None
+        repo_url = f"https://github.com/{REPOSITORY}.git"
+        worktree = None
+        try:
+            subprocess.run(
+                [
+                    "git", "-C", str(self.root), "fetch", "--quiet",
+                    "--no-tags", repo_url, "refs/heads/master",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=120,
+                shell=False,
+            )
+            with tempfile.TemporaryDirectory(
+                prefix="agent-compass-publication-",
+            ) as temporary:
+                worktree = Path(temporary) / "source"
+                output = Path(temporary) / "site"
+                subprocess.run(
+                    [
+                        "git", "-C", str(self.root), "worktree", "add",
+                        "--quiet", "--detach", str(worktree), merge_sha,
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=60,
+                    shell=False,
+                )
+                script = (
+                    "import build_site,sys;"
+                    "build_site.build(sys.argv[1],today_utc=sys.argv[2],"
+                    "strict_history=True)"
+                )
+                subprocess.run(
+                    [sys.executable, "-c", script, str(output), build_date],
+                    cwd=worktree,
+                    check=True,
+                    capture_output=True,
+                    timeout=600,
+                    shell=False,
+                )
+                manifest_bytes = (output / "api/v1/manifest.json").read_bytes()
+                data = json.loads((output / "data.json").read_bytes())
+                manifest = json.loads(manifest_bytes)
+                if data.get("source_commit") != merge_sha \
+                        or manifest.get("schema_version") != 1 \
+                        or manifest.get("base_url") \
+                        != "https://yohi.github.io/agent-compass/" \
+                        or manifest.get("registry_sha256") \
+                        != data.get("registry_sha256") \
+                        or not isinstance(manifest.get("files"), dict):
+                    raise ValueError("github_publication_build_identity")
+                return manifest_bytes
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            raise ValueError("github_publication_build_failed") from None
+        finally:
+            if worktree is not None:
+                subprocess.run(
+                    [
+                        "git", "-C", str(self.root), "worktree", "remove",
+                        "--force", str(worktree),
+                    ],
+                    capture_output=True,
+                    timeout=60,
+                    shell=False,
+                )
+
+    def expected_publication_manifest(self, batch_id, merge_sha):
+        """Return SHA-256 of the exact deterministic manifest for a merge."""
+        row = self._publication_row(batch_id, merge_sha)
+        details, latest_run = self._latest_pages_run(merge_sha)
+        if latest_run is None:
+            build_date = datetime.now(timezone.utc).date().isoformat()
+            run_id = None
+        else:
+            build_date = self._parse_pages_created_at(
+                latest_run.get("created_at"),
+            )
+            run_id = latest_run["id"]
+        cache_key = (batch_id, merge_sha)
+        cached = self._publication_manifests.get(cache_key)
+        if not isinstance(cached, dict) or cached.get("build_date") != build_date \
+                or cached.get("run_id") != run_id:
+            builder = self._publication_builder or self._build_publication_manifest
+            manifest_bytes = builder(merge_sha, build_date)
+            if not isinstance(manifest_bytes, bytes) \
+                    or not manifest_bytes or len(manifest_bytes) > 16 * 1024 * 1024:
+                raise ValueError("github_publication_manifest_size")
+            try:
+                manifest = json.loads(
+                    manifest_bytes.decode("utf-8", errors="strict"),
+                )
+            except (UnicodeError, json.JSONDecodeError, TypeError):
+                raise ValueError("github_publication_manifest_json") from None
+            if not isinstance(manifest, dict) \
+                    or type(manifest.get("schema_version")) is not int \
+                    or manifest.get("schema_version") != 1 \
+                    or manifest.get("base_url") \
+                    != "https://yohi.github.io/agent-compass/" \
+                    or not isinstance(manifest.get("files"), dict):
+                raise ValueError("github_publication_manifest_shape")
+            self._publication_manifests[cache_key] = {
+                "bytes": manifest_bytes,
+                "build_date": build_date,
+                "run_id": run_id,
+            }
+        return hashlib.sha256(
+            self._publication_manifests[cache_key]["bytes"],
+        ).hexdigest()
+
+    def verify_publication(self, batch_id):
+        """Verify Pages workflow success and exact public manifest/exports."""
+        try:
+            _state_head, state = self.store.load()
+        except Exception:
+            raise ValueError("github_publication_state") from None
+        batches = state.get("batches") if isinstance(state, dict) else None
+        row = batches.get(batch_id) if isinstance(batches, dict) else None
+        merge_sha = row.get("merge_sha") if isinstance(row, dict) else None
+        if not isinstance(row, dict) or row.get("status") not in {
+            "MERGED", "PUBLISHED",
+        }:
+            raise ValueError("github_publication_batch_state")
+        expected_sha = self.expected_publication_manifest(batch_id, merge_sha)
+        pages = self._pages_run_status(merge_sha)
+        if pages.get("status") != "SUCCESS":
+            return {"status": pages.get("status", "FAILED")}
+        cache_key = (batch_id, merge_sha)
+        cached = self._publication_manifests.get(cache_key)
+        if not isinstance(cached, dict) or cached.get("run_id") != pages.get("run_id"):
+            expected_sha = self.expected_publication_manifest(
+                batch_id, merge_sha,
+            )
+            cached = self._publication_manifests.get(cache_key)
+        if not isinstance(cached, dict) \
+                or cached.get("run_id") != pages.get("run_id") \
+                or hashlib.sha256(cached.get("bytes", b"")).hexdigest() \
+                != expected_sha:
+            return {"status": "OUTDATED"}
+        try:
+            if self._portal_verifier is not None:
+                verified = self._portal_verifier(cached["bytes"])
+                if verified is not True:
+                    return {"status": "OUTDATED"}
+            else:
+                import check_portal
+                check_portal.verify(expected=cached["bytes"])
+        except Exception:
+            return {"status": "OUTDATED"}
+        return {"manifest_sha256": expected_sha}
+
+    def dispatch_pages(self, batch_id):
+        """Dispatch the existing Pages workflow only for the current merge."""
+        if not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            raise ValueError("github_pages_batch")
+        try:
+            _state_head, state = self.store.load()
+        except Exception:
+            raise ValueError("github_pages_state") from None
+        batches = state.get("batches") if isinstance(state, dict) else None
+        row = batches.get(batch_id) if isinstance(batches, dict) else None
+        if not isinstance(row, dict) or row.get("status") != "MERGED" \
+                or row.get("batch_id") != batch_id:
+            raise ValueError("github_pages_batch_state")
+        merge_sha = row.get("merge_sha")
+        self._checked_sha(merge_sha, "github_pages_merge_sha")
+        if self.current_control_epoch() != row.get("control_epoch"):
+            raise ValueError("github_pages_control_changed")
+        if self.current_ref("master") != merge_sha:
+            raise ValueError("github_pages_master_changed")
+        self._publication_row(batch_id, merge_sha)
+        self.expected_publication_manifest(batch_id, merge_sha)
+        pages = self._pages_run_status(merge_sha)
+        if pages.get("status") == "IN_PROGRESS":
+            return True
+        if pages.get("status") == "SUCCESS":
+            verified = self.verify_publication(batch_id)
+            if verified.get("manifest_sha256") == hashlib.sha256(
+                self._publication_manifests[(batch_id, merge_sha)]["bytes"],
+            ).hexdigest():
+                return True
+        details = self._pages_workflow_info(merge_sha)
+        if self.current_control_epoch() != row["control_epoch"] \
+                or self.current_ref("master") != merge_sha:
+            raise ValueError("github_pages_master_changed")
+        result = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/actions/workflows/"
+            f"{details['workflow_id']}/dispatches",
+            {"ref": "master"},
+        )
+        if result is not None:
+            raise ValueError("github_pages_dispatch_response")
+        return True
+
+    def get_ref(self, ref):
+        branch = self._branch_path(ref)
+        try:
+            result = self._request(
+                "GET", f"repos/{REPOSITORY}/git/ref/heads/{branch}",
+            )
+        except GitHubAPIError as exc:
+            if exc.status == 404:
+                return None
+            raise
+        if not isinstance(result, dict) or result.get("ref") != ref \
+                or not isinstance(result.get("object"), dict) \
+                or result["object"].get("type") != "commit":
+            raise ValueError("github_ref_shape")
+        return self._checked_sha(result["object"].get("sha"), "github_ref_sha")
+
+    def current_ref(self, ref):
+        if ref == "master":
+            full_ref = knowledge_pipeline.MASTER_REF
+        elif isinstance(ref, str) and ref.startswith("knowledge-batches/"):
+            full_ref = "refs/heads/" + ref
+        elif isinstance(ref, str) and ref.startswith("refs/heads/"):
+            full_ref = ref
+        else:
+            raise ValueError("github_ref")
+        return self.get_ref(full_ref)
+
+    def get_tree(self, commit):
+        self._checked_sha(commit, "github_tree_commit")
+        commit_data = self._request(
+            "GET", f"repos/{REPOSITORY}/git/commits/{commit}",
+        )
+        tree = commit_data.get("tree") if isinstance(commit_data, dict) else None
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        self._checked_sha(tree_sha, "github_tree_sha")
+        result = self._request(
+            "GET", f"repos/{REPOSITORY}/git/trees/{tree_sha}?recursive=1",
+        )
+        entries = result.get("tree") if isinstance(result, dict) else None
+        if not isinstance(entries, list) or result.get("truncated") is not False:
+            raise ValueError("github_state_tree_incomplete")
+        if len(entries) > knowledge_state.MAX_STATE_ITEMS * 3 + 1:
+            raise ValueError("github_state_tree_items")
+        files = {}
+        total = 0
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError("github_state_tree_entry")
+            path = entry.get("path")
+            if entry.get("type") == "tree":
+                if path not in _STATE_DIRECTORIES \
+                        or entry.get("mode") not in {"040000", "40000"}:
+                    raise ValueError("github_state_tree_path")
+                self._checked_sha(entry.get("sha"), "github_state_directory_sha")
+                continue
+            if not isinstance(path, str) or not _STATE_PATH.fullmatch(path) \
+                    or entry.get("type") != "blob" \
+                    or entry.get("mode") != "100644":
+                raise ValueError("github_state_tree_path")
+            blob_sha = self._checked_sha(entry.get("sha"), "github_state_blob_sha")
+            blob = self._request(
+                "GET", f"repos/{REPOSITORY}/git/blobs/{blob_sha}",
+            )
+            if not isinstance(blob, dict) or blob.get("sha") != blob_sha \
+                    or blob.get("encoding") != "base64" \
+                    or not isinstance(blob.get("content"), str):
+                raise ValueError("github_state_blob")
+            try:
+                content = base64.b64decode(
+                    blob["content"].replace("\n", "").replace("\r", ""),
+                    validate=True,
+                )
+            except (ValueError, base64.binascii.Error):
+                raise ValueError("github_state_blob_encoding") from None
+            if type(blob.get("size")) is not int or blob["size"] != len(content):
+                raise ValueError("github_state_blob_size")
+            total += len(content)
+            if total > knowledge_state.MAX_STATE_BYTES:
+                raise ValueError("github_state_tree_size")
+            if path in files:
+                raise ValueError("github_state_tree_duplicate")
+            files[path] = content
+        return files
+
+    def create_commit(self, parent, files):
+        self._checked_sha(parent, "github_state_parent")
+        if not isinstance(files, dict) or not files \
+                or any(
+                    not isinstance(path, str) or not _STATE_PATH.fullmatch(path)
+                    or not isinstance(content, bytes)
+                    for path, content in files.items()
+                ):
+            raise ValueError("github_state_files")
+        parent_data = self._request(
+            "GET", f"repos/{REPOSITORY}/git/commits/{parent}",
+        )
+        parent_tree = parent_data.get("tree") if isinstance(parent_data, dict) else None
+        base_tree = parent_tree.get("sha") if isinstance(parent_tree, dict) else None
+        self._checked_sha(base_tree, "github_state_parent_tree")
+        entries = []
+        for path, content in sorted(files.items()):
+            try:
+                text = content.decode("utf-8", errors="strict")
+            except UnicodeError:
+                raise ValueError("github_state_file_encoding") from None
+            entries.append({
+                "path": path,
+                "mode": "100644",
+                "type": "blob",
+                "content": text,
+            })
+        tree = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/git/trees",
+            {"base_tree": base_tree, "tree": entries},
+        )
+        tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+        self._checked_sha(tree_sha, "github_state_new_tree")
+        commit = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/git/commits",
+            {
+                "message": "Update knowledge pipeline state",
+                "tree": tree_sha,
+                "parents": [parent],
+            },
+        )
+        sha = commit.get("sha") if isinstance(commit, dict) else None
+        self._checked_sha(sha, "github_state_new_commit")
+        if not isinstance(commit.get("tree"), dict) \
+                or commit["tree"].get("sha") != tree_sha \
+                or commit.get("parents") != [{"sha": parent}]:
+            raise ValueError("github_state_commit_readback")
+        return sha
+
+    @staticmethod
+    def _positive_id(value, code):
+        if type(value) is not int or value <= 0:
+            raise ValueError(code)
+        return value
+
+    @staticmethod
+    def _issue_api_url(issue_number):
+        return f"https://api.github.com/repos/{REPOSITORY}/issues/{issue_number}"
+
+    @staticmethod
+    def _repository_from_api_url(value):
+        expected = f"https://api.github.com/repos/{REPOSITORY}"
+        if value != expected:
+            raise ValueError("github_issue_repository")
+        return REPOSITORY
+
+    def get_issue(self, issue_number):
+        self._positive_id(issue_number, "github_issue_number")
+        issue = self._request("GET", f"repos/{REPOSITORY}/issues/{issue_number}")
+        if not isinstance(issue, dict) or issue.get("number") != issue_number:
+            raise ValueError("github_issue_shape")
+        repository = self._repository_from_api_url(issue.get("repository_url"))
+        if issue.get("url") != self._issue_api_url(issue_number):
+            raise ValueError("github_issue_url")
+        return {
+            "number": issue_number,
+            "repository": repository,
+            "url": issue["url"],
+        }
+
+    def create_comment(self, issue_number, body):
+        self._positive_id(issue_number, "github_issue_number")
+        if not isinstance(body, str) or not body or len(body.encode("utf-8")) > 65536:
+            raise ValueError("github_comment_body")
+        result = self._request(
+            "POST",
+            f"repos/{REPOSITORY}/issues/{issue_number}/comments",
+            {"body": body},
+        )
+        if not isinstance(result, dict):
+            raise ValueError("github_comment_shape")
+        self._positive_id(result.get("id"), "github_comment_id")
+        if result.get("issue_url") != self._issue_api_url(issue_number):
+            raise ValueError("github_comment_issue")
+        return result
+
+    def get_comment(self, issue_number, comment_id):
+        self._positive_id(issue_number, "github_issue_number")
+        self._positive_id(comment_id, "github_comment_id")
+        result = self._request(
+            "GET", f"repos/{REPOSITORY}/issues/comments/{comment_id}",
+        )
+        if not isinstance(result, dict) \
+                or result.get("issue_url") != self._issue_api_url(issue_number):
+            raise ValueError("github_comment_issue")
+        return result
+
+    def find_comments(self, issue_number, marker, per_page, page):
+        self._positive_id(issue_number, "github_issue_number")
+        if marker != _RECEIPT_MARKER or type(per_page) is not int \
+                or not 1 <= per_page <= knowledge_state.MAX_RECEIPT_LOOKUP \
+                or type(page) is not int \
+                or not 1 <= page <= knowledge_state.MAX_RECEIPT_LOOKUP_PAGES:
+            raise ValueError("github_comment_query")
+        result = self._request(
+            "GET",
+            f"repos/{REPOSITORY}/issues/{issue_number}/comments"
+            f"?per_page={per_page}&page={page}",
+        )
+        if not isinstance(result, list) or len(result) > per_page \
+                or any(
+                    not isinstance(comment, dict)
+                    or comment.get("issue_url") != self._issue_api_url(issue_number)
+                    for comment in result
+                ):
+            raise ValueError("github_comment_page")
+        return [
+            comment for comment in result
+            if isinstance(comment.get("body"), str) and marker in comment["body"]
+        ]
+
+    def attest_receipt(self, receipt, pointer):
+        if not isinstance(receipt, dict) or receipt.get("kind") not in {
+            "CURATOR", "MAINTENANCE",
+        } or not isinstance(pointer, dict) or set(pointer) != {
+            "issue_number", "comment_id", "receipt_sha256",
+        }:
+            raise ValueError("github_attestation_input")
+        issue_number = _positive_env_int(
+            self.env, "KNOWLEDGE_RECEIPT_ISSUE_NUMBER",
+        )
+        if type(pointer.get("issue_number")) is not int \
+                or pointer["issue_number"] != issue_number:
+            raise ValueError("github_attestation_issue")
+        self._positive_id(pointer.get("comment_id"), "github_attestation_comment")
+        digest = hashlib.sha256(knowledge_state._canonical_bytes(receipt)).hexdigest()
+        if pointer.get("receipt_sha256") != digest:
+            raise ValueError("github_attestation_digest")
+        expected_step = (
+            knowledge_state.DECISION_STEP if receipt["kind"] == "CURATOR"
+            else knowledge_state.MAINTENANCE_STEP
+        )
+        if self.env.get("KNOWLEDGE_ATTESTATION_STEP") != expected_step:
+            raise ValueError("github_attestation_step")
+        try:
+            line = knowledge_state._expected_attestation(
+                receipt, pointer["comment_id"],
+            )
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("github_attestation_receipt") from None
+        print(line, file=self.stdout, flush=True)
+
+    def update_ref(self, ref, expected_sha, new_sha, *, force=False):
+        if force is not False:
+            raise ValueError("github_state_force_update_denied")
+        branch = self._branch_path(ref)
+        self._checked_sha(expected_sha, "github_state_expected_head")
+        self._checked_sha(new_sha, "github_state_new_head")
+        if self.get_ref(ref) != expected_sha:
+            return False
+        result = self._request(
+            "PATCH",
+            f"repos/{REPOSITORY}/git/refs/heads/{branch}",
+            {"sha": new_sha, "force": False},
+        )
+        obj = result.get("object") if isinstance(result, dict) else None
+        return isinstance(obj, dict) and obj.get("sha") == new_sha
+
+    def receipt_authority(self):
+        issue_number = _positive_env_int(
+            self.env, "KNOWLEDGE_RECEIPT_ISSUE_NUMBER",
+        )
+        workflow_id = _positive_env_int(
+            self.env, "KNOWLEDGE_PIPELINE_WORKFLOW_ID",
+        )
+        if issue_number is None or workflow_id is None:
+            return None
+        try:
+            workflow = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/workflows/{workflow_id}",
+            )
+        except Exception:
+            return None
+        if not isinstance(workflow, dict) \
+                or workflow.get("id") != workflow_id \
+                or workflow.get("path") != ".github/workflows/knowledge-pipeline.yml":
+            return None
+        try:
+            issue = self.get_issue(issue_number)
+        except Exception:
+            return None
+        if issue.get("number") != issue_number:
+            return None
+        return {
+            "repository": REPOSITORY,
+            "issue_number": issue_number,
+            "workflow_id": workflow_id,
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "job_name": "curate",
+            "owner_login": "yohi",
+            "bot_login": _BOT_LOGIN,
+            "bot_id": _BOT_ID,
+            "github_app_id": _GITHUB_APP_ID,
+            "github_app_slug": _GITHUB_APP_SLUG,
+        }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--stage",
+        choices=("maintenance", "curate"),
+        required=True,
+    )
+    args = parser.parse_args(argv)
+    mode = os.environ.get("KNOWLEDGE_PIPELINE_MODE", "manual")
+    if mode not in {"assisted", "autonomous"}:
+        print(json.dumps({"status": "DISABLED"}, sort_keys=True))
+        return 0
+    environment = dict(os.environ)
+    endpoint = GitHubPipelineEndpoint(env=environment)
+    try:
+        endpoint.stage = args.stage
+        endpoint.candidate_handoff_path = _candidate_handoff_path(
+            environment, endpoint.root,
+        )
+        runtime = endpoint.runtime_context()
+        if not isinstance(runtime, dict) or not runtime:
+            print(json.dumps({"status": "DENIED"}, sort_keys=True))
+            return 1
+        store = knowledge_state.GitStateBackend(endpoint)
+        endpoint.store = store
+        providers = build_providers(endpoint, env=environment)
+        result = knowledge_pipeline.run(
+            mode,
+            store,
+            providers,
+            endpoint,
+            lambda: datetime.now(timezone.utc),
+            stage=args.stage,
+        )
+        if not isinstance(result, dict):
+            raise ValueError("pipeline_result")
+        if args.stage == "maintenance":
+            if result.get("status") in {
+                "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
+                "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
+            }:
+                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                return 1
+            _, state = store.load()
+            context = endpoint._pipeline_context
+            if not isinstance(context, dict):
+                raise ValueError("pipeline_context_unavailable")
+            candidate_contexts = context.get("candidate_contexts", {})
+            candidates = state.get("candidates") if isinstance(state, dict) else None
+            if not isinstance(candidate_contexts, dict) \
+                    or not isinstance(candidates, dict):
+                raise ValueError("pipeline_handoff_context")
+            selected_contexts = {}
+            for candidate_id, candidate in candidates.items():
+                binding = candidate_contexts.get(candidate_id)
+                if not isinstance(candidate, dict) \
+                        or candidate.get("candidate_id") != candidate_id \
+                        or candidate.get("operation_kind") != "SEMANTIC" \
+                        or not isinstance(binding, dict) \
+                        or binding.get("verified_evidence") != candidate.get("evidence") \
+                        or binding.get("evidence_digest") != hashlib.sha256(
+                            canonical(candidate["evidence"]),
+                        ).hexdigest() \
+                        or not isinstance(binding.get("source_context"), list):
+                    continue
+                selected_contexts[candidate_id] = deepcopy(binding)
+            payload = {
+                "schema_version": 1,
+                "repository": REPOSITORY,
+                "run_id": runtime["run_id"],
+                "run_attempt": runtime["run_attempt"],
+                "master_sha": context["master_sha"],
+                "workflow_blob_sha": context["workflow_blob_sha"],
+                "control_epoch": context["control_epoch"],
+                "context_digest": context["context_digest"],
+                "policy_identity": context["policy_identity"],
+                "candidate_contexts": selected_contexts,
+            }
+            _write_candidate_handoff(
+                endpoint.candidate_handoff_path, payload,
+            )
+            _read_candidate_handoff(
+                endpoint.candidate_handoff_path, context, runtime,
+            )
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        if args.stage == "curate":
+            try:
+                endpoint.candidate_handoff_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return 0
+    except Exception:
+        print(json.dumps({"status": "ADAPTER_UNAVAILABLE"}, sort_keys=True))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

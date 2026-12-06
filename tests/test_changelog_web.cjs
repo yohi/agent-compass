@@ -128,12 +128,16 @@ if (hasScript) {
     for (const child of node.children) collect(child, tag, result);
     return result;
   }
-  async function until(predicate) {
-    for (let i = 0; i < 100; i++) {
+  async function until(predicate, description = "the expected state", timeoutMs = 5000) {
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
       if (predicate()) return;
-      await new Promise(resolve => setImmediate(resolve));
+      if (Date.now() >= deadline) {
+        assert.fail(`changelog page did not reach ${description} within ${timeoutMs}ms`);
+      }
+      // Poll the observed state; the timeout bounds stalled fetch/WebCrypto work in CI.
+      await new Promise(resolve => setTimeout(resolve, 10));
     }
-    assert.fail("changelog page did not reach the expected state");
   }
 
   function harness({tamper = false, historySource = null, defer = false} = {}) {
@@ -182,12 +186,26 @@ if (hasScript) {
       fetch,
       crypto: webcrypto,
     };
-    function cleanup() {
-      delete require.cache[appPath];
-      if (previousModule !== undefined) require.cache[appPath] = previousModule;
-      for (const [key, descriptor] of previous) {
-        if (descriptor === undefined) delete globalThis[key];
-        else Object.defineProperty(globalThis, key, descriptor);
+    async function cleanup() {
+      try {
+        if (deferred !== null) {
+          const resolve = deferred;
+          deferred = null;
+          resolve(binary(raw));
+        }
+        await until(
+          () => !/[Vv]erifying|確認しています/.test(
+            nodes.get("changelog-status").textContent,
+          ),
+          "a terminal verification status during cleanup",
+        );
+      } finally {
+        delete require.cache[appPath];
+        if (previousModule !== undefined) require.cache[appPath] = previousModule;
+        for (const [key, descriptor] of previous) {
+          if (descriptor === undefined) delete globalThis[key];
+          else Object.defineProperty(globalThis, key, descriptor);
+        }
       }
     }
     try {
@@ -240,7 +258,7 @@ if (hasScript) {
       h.nodes.get("language").click();
       assert.match(list.textContent, /オフライン変更履歴/);
     } finally {
-      h.cleanup();
+      await h.cleanup();
     }
   });
 
@@ -253,7 +271,7 @@ if (hasScript) {
       assert.equal(h.nodes.get("changelog-list").children.length, 0);
       assert.match(h.nodes.get("changelog-status").textContent, /unavailable|取得できません/i);
     } finally {
-      h.cleanup();
+      await h.cleanup();
     }
   });
 
@@ -269,7 +287,7 @@ if (hasScript) {
       assert.match(list.textContent, /Offline changelog/);
       assert.ok(!countTag(list, "SCRIPT"));
     } finally {
-      h.cleanup();
+      await h.cleanup();
     }
   });
 
@@ -284,7 +302,7 @@ if (hasScript) {
       complete.nodes.get("language").click();
       assert.equal(complete.nodes.get("changelog-status").textContent, "");
     } finally {
-      complete.cleanup();
+      await complete.cleanup();
     }
 
     // Incomplete history: the bounded-preview warning follows the language
@@ -302,7 +320,7 @@ if (hasScript) {
       // Entries keep rendering across the redraws too.
       assert.equal(incomplete.nodes.get("changelog-list").children.length, 3);
     } finally {
-      incomplete.cleanup();
+      await incomplete.cleanup();
     }
 
     // While a load is in flight the page reports verification in progress.
@@ -316,7 +334,7 @@ if (hasScript) {
       await until(() => pending.nodes.get("changelog-list").children.length === 3);
       assert.equal(pending.nodes.get("changelog-status").textContent, "");
     } finally {
-      pending.cleanup();
+      await pending.cleanup();
     }
 
     // A failed verification stays labeled after redraws.
@@ -327,7 +345,58 @@ if (hasScript) {
       failed.nodes.get("language").click();
       await until(() => status.textContent.includes("変更履歴を検証できません"));
     } finally {
-      failed.cleanup();
+      await failed.cleanup();
+    }
+  });
+
+  test("delayed changelog verification waits for the terminal history state", async () => {
+    const incomplete = harness({
+      historySource: {...history, history_complete: false},
+      defer: true,
+    });
+    try {
+      const status = incomplete.nodes.get("changelog-status");
+      await until(() => incomplete.ready());
+
+      let turns = 0;
+      const release = new Promise(resolve => {
+        function advance() {
+          turns += 1;
+          if (turns === 150) {
+            incomplete.resolve();
+            resolve();
+          } else {
+            setImmediate(advance);
+          }
+        }
+        setImmediate(advance);
+      });
+      const reached = await until(
+        () => /Git history is incomplete/i.test(status.textContent),
+      ).then(() => true, () => false);
+      await release;
+      await until(() => !/[Vv]erifying|確認しています/.test(status.textContent));
+      assert.equal(
+        reached,
+        true,
+        "verification should not time out after an arbitrary number of event-loop turns",
+      );
+    } finally {
+      await incomplete.cleanup();
+    }
+  });
+
+  test("cleanup settles deferred changelog work before restoring page globals", async () => {
+    const pending = harness({defer: true});
+    let cleaned = false;
+    try {
+      await until(() => pending.ready());
+      const status = pending.nodes.get("changelog-status");
+      await pending.cleanup();
+      cleaned = true;
+      assert.doesNotMatch(status.textContent, /[Vv]erifying|確認しています/);
+    } finally {
+      if (!cleaned) await pending.cleanup();
     }
   });
 }

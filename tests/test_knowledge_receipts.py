@@ -260,6 +260,20 @@ class KnowledgeReceiptTests(unittest.TestCase):
         )
         return result, endpoint, pointer
 
+    def test_publish_receipt_emits_optional_attestation_after_exact_readback(self):
+        endpoint = ReceiptEndpoint()
+        calls = []
+        endpoint.attest_receipt = lambda receipt, pointer: calls.append(
+            (copy.deepcopy(receipt), copy.deepcopy(pointer), endpoint.post_count)
+        )
+
+        pointer = publish_receipt(self.receipt, endpoint, self.authority)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], self.receipt)
+        self.assertEqual(calls[0][1], pointer)
+        self.assertEqual(calls[0][2], 1)
+
     def test_forged_state_adopt(self):
         endpoint = ReceiptEndpoint()
         forged = {

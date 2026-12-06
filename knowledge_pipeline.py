@@ -1039,6 +1039,101 @@ def _maintenance_candidate_context(
     return result
 
 
+def _observed_candidate_context(candidate, context, source, fetched, today):
+    """Bind a newly observed semantic candidate to its exact current excerpts."""
+    try:
+        value = validate_candidate(candidate)
+        content = fetched.get("normalized_content") if isinstance(fetched, dict) else None
+        source_hash = fetched.get("sha256") if isinstance(fetched, dict) else None
+        if not isinstance(content, str) or fetched.get("complete") is not True \
+                or fetched.get("final_url") != source.get("url") \
+                or not isinstance(source_hash, str) \
+                or hashlib.sha256(content.encode("utf-8")).hexdigest() != source_hash:
+            return None
+        snapshots = context.setdefault("source_snapshots", {})
+        snapshots[source["id"]] = {
+            "final_url": source["url"],
+            "normalized_content": content,
+            "complete": True,
+            "sha256": source_hash,
+        }
+        source_context = []
+        for evidence in value["evidence"]:
+            evidence_source_id = evidence["source_id"]
+            snapshot = snapshots.get(evidence_source_id)
+            if not isinstance(snapshot, dict) \
+                    or snapshot.get("complete") is not True \
+                    or snapshot.get("sha256") != evidence["source_sha256"]:
+                return None
+            evidence_content = snapshot.get("normalized_content")
+            locator = evidence["locator"]
+            start, end = locator["start"], locator["end"]
+            if not isinstance(evidence_content, str) or end > len(evidence_content):
+                return None
+            excerpt = evidence_content[start:end]
+            if hashlib.sha256(excerpt.encode("utf-8")).hexdigest() \
+                    != locator["excerpt_sha256"]:
+                return None
+            source_row = context.get("sources", {}).get(evidence_source_id)
+            if not isinstance(source_row, dict):
+                source_row = source if evidence_source_id == source["id"] else None
+            if not isinstance(source_row, dict) \
+                    or snapshot.get("final_url") != source_row.get("url"):
+                return None
+            source_context.append({
+                "source_id": evidence_source_id,
+                "url": source_row["url"],
+                "publisher": source_row.get("publisher"),
+                "source_sha256": evidence["source_sha256"],
+                "complete": True,
+                "excerpt": excerpt[:2000],
+                "preceding_context": evidence_content[max(0, start - 240):start],
+                "following_context": evidence_content[end:min(len(evidence_content), end + 240)],
+                "excerpt_truncated": len(excerpt) > 2000,
+            })
+        if not source_context or len(canonical(source_context)) > 10_000:
+            return None
+        targets = context.get("targets", {})
+        practices = context.get("practices", {})
+        return {
+            "verified_evidence": deepcopy(value["evidence"]),
+            "evidence_digest": hashlib.sha256(
+                canonical(value["evidence"]),
+            ).hexdigest(),
+            "context_digest": context.get("context_digest"),
+            "policy_identity": context.get("policy_identity"),
+            "master_sha": context.get("master_sha"),
+            "workflow_blob_sha": context.get("workflow_blob_sha"),
+            "control_epoch": context.get("control_epoch"),
+            "today_utc": today,
+            "source_context": source_context,
+            "current_records": {
+                "target": deepcopy(targets.get(value["target"]))
+                if isinstance(targets, dict) else None,
+                "practices": [
+                    deepcopy(row) for row in practices.values()
+                    if isinstance(row, dict) and row.get("target") == value["target"]
+                ][:25] if isinstance(practices, dict) else [],
+            },
+            "omissions": [],
+            "conflicts": deepcopy(context.get("conflicts", [])),
+            "evidence_qualifiers": [
+                {
+                    "source_id": row["source_id"],
+                    "preceding": row["preceding_context"],
+                    "following": row["following_context"],
+                }
+                for row in source_context
+            ],
+            "source_snapshots": deepcopy(snapshots),
+            "sources": deepcopy(context.get("sources", {})),
+            "targets": deepcopy(targets),
+            "practices": deepcopy(practices),
+        }
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        return None
+
+
 def _candidate_result(candidate, result, context, runtime, endpoint, authority):
     try:
         value = validate_candidate(candidate)
@@ -1232,6 +1327,20 @@ def _receipt_authority(providers, endpoint, control, runtime):
     return authority
 
 
+def _receipt_authority_ready(providers, endpoint, control, runtime):
+    authority = _receipt_authority(providers, endpoint, control, runtime)
+    if not isinstance(authority, dict):
+        return False
+    try:
+        knowledge_state.validate_receipt_authority(authority)
+    except (KeyError, TypeError, ValueError):
+        return False
+    return all(
+        type(authority.get(field)) is int and authority[field] > 0
+        for field in ("run_id", "run_attempt", "job_id")
+    )
+
+
 def _batch_context(context, curated_results):
     result = deepcopy(context)
     receipts = result.get("receipts", {})
@@ -1350,7 +1459,7 @@ def _due_carry(sources, evidence, observations, today, selected):
     return sorted(remaining)
 
 
-def run(mode, store, providers, endpoint, clock):
+def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 
     Provider callback contracts (positional arguments in call order):
@@ -1373,6 +1482,7 @@ def run(mode, store, providers, endpoint, clock):
     if mode == "manual":
         return _summary("DISABLED")
     if mode not in {"offline", "assisted", "autonomous"} \
+            or stage not in {"all", "maintenance", "curate"} \
             or not isinstance(providers, dict):
         return _summary("DENIED")
     try:
@@ -1382,6 +1492,10 @@ def run(mode, store, providers, endpoint, clock):
     runtime = _runtime(endpoint, providers, mode)
     if not authorize_mutation(control, control["epoch"], "pipeline", runtime):
         return _summary("DENIED")
+    if mode in {"assisted", "autonomous"} and not _receipt_authority_ready(
+        providers, endpoint, control, runtime,
+    ):
+        return _summary("RECEIPT_AUTHORITY_UNAVAILABLE")
     if mode in {"assisted", "autonomous"}:
         try:
             state_head, state = store.load()
@@ -1415,6 +1529,10 @@ def run(mode, store, providers, endpoint, clock):
         )
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
+    if stage == "curate":
+        # The preceding successful maintenance step owns this run's source
+        # observations. Re-fetching here would violate the one-fetch budget.
+        due = []
     carry = _due_carry(sources, evidence, observations, today, due)
     result = _summary(
         "OFFLINE" if mode == "offline" else "RUNNING",
@@ -1454,7 +1572,10 @@ def run(mode, store, providers, endpoint, clock):
             deepcopy(candidate)
             for candidate in state["candidates"].values()
             if isinstance(candidate, dict) and (
-                candidate.get("state") in {"RECOVERABLE", "CURATED", "READY"}
+                candidate.get("state") in {
+                    "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                    "CURATED", "READY",
+                }
                 or candidate.get("state") == "BATCHED"
                 and candidate.get("candidate_id") in (
                     batched_candidate_ids | unlinked_batched_candidate_ids
@@ -1468,7 +1589,9 @@ def run(mode, store, providers, endpoint, clock):
     }
     ready_resume_source_ids = {
         candidate.get("source_id") for candidate in work
-        if isinstance(candidate, dict) and candidate.get("state") == "READY"
+        if isinstance(candidate, dict)
+        and candidate.get("state") in {"RECOVERABLE", "READY"}
+        and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         and isinstance(candidate.get("source_id"), str)
     }
     curated_results = {}
@@ -1503,6 +1626,16 @@ def run(mode, store, providers, endpoint, clock):
             })
             result["held_candidate_ids"].append(selected["source_id"])
             continue
+        if isinstance(fetched, dict) and fetched.get("complete") is True \
+                and isinstance(fetched.get("normalized_content"), str) \
+                and isinstance(fetched.get("sha256"), str) \
+                and fetched.get("final_url") == source_row.get("url"):
+            context.setdefault("source_snapshots", {})[source_row["id"]] = {
+                "final_url": fetched["final_url"],
+                "normalized_content": fetched["normalized_content"],
+                "complete": True,
+                "sha256": fetched["sha256"],
+            }
         for item in items:
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids:
@@ -1530,6 +1663,43 @@ def run(mode, store, providers, endpoint, clock):
                     )
                 except Exception:
                     maintenance_result = None
+                if stage == "maintenance":
+                    try:
+                        pending_candidate = validate_candidate(
+                            maintenance_result["candidate"],
+                        )
+                        pointer = maintenance_result["pointer"]
+                        if revision_digest(pending_candidate) != revision_digest(candidate) \
+                                or not isinstance(pointer, dict) \
+                                or set(pointer) != {
+                                    "issue_number", "comment_id", "receipt_sha256",
+                                } \
+                                or type(pointer.get("issue_number")) is not int \
+                                or pointer["issue_number"] != authority["issue_number"] \
+                                or type(pointer.get("comment_id")) is not int \
+                                or pointer["comment_id"] <= 0 \
+                                or not isinstance(pointer.get("receipt_sha256"), str) \
+                                or SHA256.fullmatch(pointer["receipt_sha256"]) is None:
+                            raise ValueError("maintenance_attestation_pending")
+                        pending_candidate["state"] = "RECOVERABLE"
+                        head, updated = store.load()
+                        existing = updated["candidates"].get(
+                            pending_candidate["candidate_id"],
+                        )
+                        if existing is not None and revision_digest(existing) \
+                                != revision_digest(pending_candidate):
+                            raise ValueError("maintenance_candidate_revision_conflict")
+                        updated["candidates"][pending_candidate["candidate_id"]] = \
+                            pending_candidate
+                        _FencedStore(
+                            store, endpoint, control["epoch"], runtime,
+                        ).commit(head, updated)
+                        result.setdefault(
+                            "attestation_pending_candidate_ids", [],
+                        ).append(pending_candidate["candidate_id"])
+                    except Exception:
+                        result["held_candidate_ids"].append(candidate["candidate_id"])
+                    continue
                 verified_maintenance = _maintenance_receipt(
                     candidate,
                     maintenance_result,
@@ -1578,13 +1748,22 @@ def run(mode, store, providers, endpoint, clock):
                 else:
                     result["held_candidate_ids"].append(candidate["candidate_id"])
             else:
+                observed_context = _observed_candidate_context(
+                    candidate, context, source_row, fetched, today,
+                )
+                if observed_context is not None:
+                    candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
 
     maintenance_authority = _receipt_authority(
         providers, endpoint, control, runtime,
     )
     for candidate in work:
-        if not isinstance(candidate, dict) or candidate.get("state") != "READY":
+        if not isinstance(candidate, dict) \
+                or candidate.get("state") not in {"RECOVERABLE", "READY"} \
+                or candidate.get("operation_kind") not in {
+                    "SUPPRESS", "REFRESH", "RESTORE",
+                }:
             continue
         ident = candidate.get("candidate_id")
         if not isinstance(ident, str):
@@ -1601,6 +1780,23 @@ def run(mode, store, providers, endpoint, clock):
             result["held_candidate_ids"].append(ident)
             continue
         maintenance_result, observation, maintenance_context = recovered
+        ready_candidate = deepcopy(candidate)
+        ready_candidate["state"] = "READY"
+        if candidate.get("state") != "READY":
+            try:
+                head, updated = store.load()
+                existing = updated["candidates"].get(ident)
+                if not isinstance(existing, dict) \
+                        or revision_digest(existing) != revision_digest(candidate):
+                    raise ValueError("maintenance_candidate_revision_conflict")
+                updated["candidates"][ident] = ready_candidate
+                _FencedStore(
+                    store, endpoint, control["epoch"], runtime,
+                ).commit(head, updated)
+            except Exception:
+                result["held_candidate_ids"].append(ident)
+                continue
+        maintenance_result["candidate"] = ready_candidate
         curated_results[ident] = maintenance_result
         maintenance_observations[ident] = deepcopy(observation)
         candidate_contexts[ident] = deepcopy(maintenance_context)
@@ -1610,16 +1806,76 @@ def run(mode, store, providers, endpoint, clock):
         result["ready_candidate_ids"].append(ident)
 
     discover = providers.get("discover_candidates")
-    if not quota_unknown and callable(discover):
+    if stage != "curate" and not quota_unknown and callable(discover):
         try:
             discovered = discover(snapshot, today)
             if isinstance(discovered, list):
                 result["discovered"] = len(discovered)
-                work.extend(discovered)
+                for candidate in discovered:
+                    if not isinstance(candidate, dict):
+                        continue
+                    try:
+                        checked = validate_candidate(candidate)
+                    except (TypeError, ValueError, KeyError):
+                        result["exceptions"].append({
+                            "reason": "discovery_candidate_invalid",
+                        })
+                        continue
+                    if checked["candidate_id"] in persisted_work_ids:
+                        continue
+                    work.append(checked)
         except Exception:
             result["exceptions"].append({"reason": "discovery_failed"})
 
+    discovered_contexts = context.get("candidate_contexts")
+    if isinstance(discovered_contexts, dict):
+        candidate_contexts.update({
+            ident: deepcopy(bindings)
+            for ident, bindings in discovered_contexts.items()
+            if isinstance(ident, str) and isinstance(bindings, dict)
+        })
     context["candidate_contexts"] = candidate_contexts
+
+    if stage == "maintenance":
+        # This stage deliberately records only typed candidate cache rows.
+        # Receipt authentication and all semantic effects wait until a later
+        # completed run can prove the exact job/step log.
+        staged = []
+        for candidate in work:
+            try:
+                checked = validate_candidate(candidate)
+                if checked["state"] not in {
+                    "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                }:
+                    continue
+                head, updated = store.load()
+                existing = updated["candidates"].get(checked["candidate_id"])
+                if existing is not None:
+                    if revision_digest(existing) != revision_digest(checked):
+                        raise ValueError("staged_candidate_revision_conflict")
+                    continue
+                updated["candidates"][checked["candidate_id"]] = checked
+                _FencedStore(
+                    store, endpoint, control["epoch"], runtime,
+                ).commit(head, updated)
+                staged.append(checked["candidate_id"])
+            except Exception:
+                result["held_candidate_ids"].append(
+                    candidate.get("candidate_id", "unknown")
+                    if isinstance(candidate, dict) else "unknown",
+                )
+        result["staged_candidate_ids"] = sorted(staged)
+        result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
+        result["status"] = (
+            "MAINTENANCE_STAGED" if staged or result.get(
+                "attestation_pending_candidate_ids",
+            ) or result["suppressed"]
+            or result["refreshed"] else
+            "HELD" if result["held_candidate_ids"] or result["exceptions"]
+            else "MAINTENANCE_COMPLETE"
+        )
+        return result
+
     context["maintenance_observations"] = maintenance_observations
     curator = providers.get("curate")
     seen = set(curated_results)
@@ -1628,6 +1884,11 @@ def run(mode, store, providers, endpoint, clock):
         if not isinstance(ident, str) or ident in seen:
             continue
         seen.add(ident)
+        if candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}:
+            # Maintenance is authorized by its own receipt kind and must never
+            # fall through to semantic inference while that receipt is pending.
+            result["held_candidate_ids"].append(ident)
+            continue
         if candidate.get("state") == "BATCHED" \
                 and ident not in batched_candidate_ids:
             result["held_candidate_ids"].append(ident)
@@ -1987,6 +2248,10 @@ def resume(batch, endpoint, store, runtime=None):
         try:
             observed = verify(batch_id)
         except Exception:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if isinstance(observed, dict) and observed.get("status") in {
+            "NOT_FOUND", "IN_PROGRESS",
+        }:
             return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
         if not isinstance(observed, dict) \
                 or observed.get("manifest_sha256") != expected_manifest:

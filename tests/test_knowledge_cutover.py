@@ -1252,8 +1252,35 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertIn("inputs.mode", text)
         self.assertIn("name: Maintain and attest evidence", text)
         self.assertIn("name: Curate and attest decision", text)
-        self.assertIn("actions: read", text)
+        self.assertIn("actions: write", text)
         self.assertIn("issues: write", text)
+        self.assertIn("contents: write", text)
+        self.assertIn("pull-requests: write", text)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+        self.assertIn(
+            "KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}",
+            text,
+        )
+        self.assertIn(
+            "python knowledge_github.py --stage maintenance", text,
+        )
+        self.assertIn(
+            "python knowledge_github.py --stage curate", text,
+        )
+
+    def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+        curate = text.split("  curate:", 1)[1]
+        self.assertRegex(
+            curate,
+            r"(?m)^    permissions:\n"
+            r"      actions: write\n"
+            r"      checks: read\n",
+        )
+        offline = text.split("  curate:", 1)[0]
+        self.assertNotIn("actions: write", offline)
 
     def test_owner_can_dispatch_offline_pipeline_tests_without_live_mode_opt_in(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
@@ -1275,6 +1302,20 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v",
             text,
         )
+
+    def test_batch_validator_is_the_existing_pull_request_ci_workflow(self):
+        workflow_path = ".github/workflows/validate.yml"
+        for filename in ("knowledge_batch.py", "knowledge_github.py"):
+            with self.subTest(adapter=filename):
+                text = (ROOT / filename).read_text(encoding="utf-8")
+                self.assertIn(workflow_path, text)
+
+        workflow = (ROOT / workflow_path).read_text(encoding="utf-8")
+        self.assertIn("  pull_request:", workflow)
+        self.assertIn("  test:", workflow)
+        self.assertIn("python -m unittest discover -s tests -v", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("contents: write", workflow)
 
 
 if __name__ == "__main__":

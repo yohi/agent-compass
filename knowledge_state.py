@@ -1129,6 +1129,9 @@ def publish_receipt(receipt: dict, endpoint: object, authority: dict) -> Receipt
         "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
     }
     _validate_pointer(pointer)
+    attest = getattr(endpoint, "attest_receipt", None)
+    if callable(attest):
+        attest(deepcopy(receipt), deepcopy(pointer))
     return pointer
 
 
