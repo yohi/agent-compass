@@ -69,7 +69,7 @@ def verify_upstream_advisory(endpoint, env):
     require(isinstance(head_sha, str) and adoption.commit_sha(head_sha),
             "upstream_run_identity")
     try:
-        run = gh(f"{endpoint}/actions/runs/{run_id}")
+        run = gh(f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}")
     except Exception:
         raise ValueError("upstream_run_unavailable") from None
     owner = REPO.split("/", 1)[0]
@@ -78,7 +78,6 @@ def verify_upstream_advisory(endpoint, env):
         "workflow_id": workflow_id,
         "name": "Independent adoption advisory",
         "path": ".github/workflows/advisory.yml",
-        "run_attempt": attempt,
         "event": env.get("UPSTREAM_EVENT"),
         "status": "completed",
         "conclusion": "success",
@@ -87,6 +86,10 @@ def verify_upstream_advisory(endpoint, env):
     }
     require(isinstance(run, dict)
             and all(run.get(field) == value for field, value in expected.items())
+            # The attempt-specific endpoint pins the attempt; GitHub may omit
+            # the optional `run_attempt` field. A present value must still
+            # equal the attempt.
+            and run.get("run_attempt", attempt) == attempt
             and run.get("event") in {"schedule", "workflow_dispatch"}
             and env.get("UPSTREAM_BRANCH") == "master"
             and env.get("UPSTREAM_CONCLUSION") == "success"
@@ -122,7 +125,10 @@ def verify_upstream_advisory(endpoint, env):
     steps = job.get("steps")
     require(
         job.get("run_id") == run_id
-        and job.get("run_attempt") == attempt
+        # Same attempt-specific tolerance: absent or null `run_attempt` is
+        # acceptable here because the endpoint path pins the attempt; a
+        # present value must still equal the attempt.
+        and (job.get("run_attempt") is None or job.get("run_attempt") == attempt)
         and job.get("head_sha") == head_sha
         and job.get("status") == "completed"
         and job.get("conclusion") == "success"

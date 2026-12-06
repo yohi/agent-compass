@@ -128,21 +128,21 @@ git commit -m "fix: master進行後も公開済みマージをmanifest一致でr
 - Consumes: GitHub REST attempt-specific paths `actions/runs/{run_id}/attempts/{attempt}` and `actions/runs/{run_id}/attempts/{attempt}/jobs`; `_upstream_number` env parsing stays strict.
 - Produces: run and job objects whose optional `run_attempt` field is absent pass verification (the endpoint path pins the attempt), while any present-but-mismatched value remains a hard `ValueError("upstream_run_identity"/"upstream_evaluator_job")`.
 
-- [ ] **Step 1: Update the happy-path test and add the omission test.** In `test_workflow_run_verifies_exact_advisory_run_attempt_and_evaluator_job`, expect the run fetch URL `f"{self.endpoint}/actions/runs/900/attempts/2"` second in the call order. Add `test_workflow_run_accepts_omitted_optional_run_attempt_fields` with the same fixture where `run.pop("run_attempt")` and `jobs["jobs"][0].pop("run_attempt")`; assert `a.run(...) == 0` and the attempt-specific URLs are called.
-- [ ] **Step 2: Run the focused module to verify RED.**
+- [x] **Step 1: Update the happy-path test and add the omission test.** In `test_workflow_run_verifies_exact_advisory_run_attempt_and_evaluator_job`, expect the run fetch URL `f"{self.endpoint}/actions/runs/900/attempts/2"` second in the call order. Add `test_workflow_run_accepts_omitted_optional_run_attempt_fields` with the same fixture where `run.pop("run_attempt")` and `jobs["jobs"][0].pop("run_attempt")`; assert `a.run(...) == 0` and the attempt-specific URLs are called.
+- [x] **Step 2: Run the focused module to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_auto_adoption.py' -v`
 
 Expected: the omission test FAILS (`upstream_evaluator_job`/`upstream_run_identity` because the field is required today) and the happy-path test FAILS on the unexpected run URL.
 
-- [ ] **Step 3: Implement the smallest verification change.** Fetch the run from `f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}"`; accept a missing `run_attempt` on the run object (present value must still equal `attempt`); for the evaluator job keep every equality requirement except `run_attempt`, which must equal `attempt` only when the field is not `None`/absent. Keep `workflow_id`, `event`, actors, repository, conclusion, and step checks strict.
-- [ ] **Step 4: Run the focused module to verify GREEN.**
+- [x] **Step 3: Implement the smallest verification change.** Fetch the run from `f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}"`; accept a missing `run_attempt` on the run object (present value must still equal `attempt`); for the evaluator job keep every equality requirement except `run_attempt`, which must equal `attempt` only when the field is not `None`/absent. Keep `workflow_id`, `event`, actors, repository, conclusion, and step checks strict.
+- [x] **Step 4: Run the focused module to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_auto_adoption.py' -v`
 
 Expected: all auto-adoption tests pass, including the mismatch rejection cases (`run_attempt` mutated to `1` still raises).
 
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
 
 ```bash
 git add auto_adoption.py tests/test_auto_adoption.py
