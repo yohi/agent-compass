@@ -97,21 +97,21 @@ git commit -m "test: locatorなし取得失敗の試行時刻とlast-good保持�
 - Consumes: `expected_publication_manifest(batch_id, merge_sha)` and `verify_publication(batch_id)` from the fixture endpoint; `canonical_merge(batch_id)` returning `status == "MERGED"` with `ancestor true`.
 - Produces: `_verify_published_read_only` accepts a row whose `publication_manifest_sha256` is absent (if present it must equal the expected manifest) and returns `{"status": "PUBLISHED", "read_only": True}` only when the observed manifest matches the expected manifest derived from the exact verified merge SHA; `resume` falls back to this read-only check when the only mismatch is that live control's `master_sha` has advanced beyond the canonical merge SHA, without writing state or dispatching.
 
-- [ ] **Step 1: Rewrite the unmarked-publication test to the new contract.** Rename `test_unmarked_publication_holds_after_master_advances_without_redispatch` to `test_unmarked_published_manifest_reconciles_read_only_after_master_advances`. Keep the setup (rewind `status` to `"MERGED"`, `pop("publication_manifest_sha256")`, persist, advance `current_master`/`control["commit_sha"]` to `"d" * 40`, zero the counters). Assert `resume` returns `status == "PUBLISHED"`, `read_only is True`, `manifest_sha256 == endpoint.verified_manifest`, `merge_calls == 0`, `dispatch_calls == 0`, and the persisted row is still `"MERGED"` without a `publication_manifest_sha256` (no state write against advanced master). Then set `endpoint.observed_manifest = "0" * 64` → `resume` returns `PUBLICATION_PENDING` with `dispatch_calls == 0`; and `endpoint.canonical_merge_result = {"status": "RACE"}` → `ALERT`/`master_advanced_race` with `dispatch_calls == 0`.
-- [ ] **Step 2: Run the focused module to verify RED.**
+- [x] **Step 1: Rewrite the unmarked-publication test to the new contract.** Rename `test_unmarked_publication_holds_after_master_advances_without_redispatch` to `test_unmarked_published_manifest_reconciles_read_only_after_master_advances`. Keep the setup (rewind `status` to `"MERGED"`, `pop("publication_manifest_sha256")`, persist, advance `current_master`/`control["commit_sha"]` to `"d" * 40`, zero the counters). Assert `resume` returns `status == "PUBLISHED"`, `read_only is True`, `manifest_sha256 == endpoint.verified_manifest`, `merge_calls == 0`, `dispatch_calls == 0`, and the persisted row is still `"MERGED"` without a `publication_manifest_sha256` (no state write against advanced master). Then set `endpoint.observed_manifest = "0" * 64` → `resume` returns `PUBLICATION_PENDING` with `dispatch_calls == 0`; and `endpoint.canonical_merge_result = {"status": "RACE"}` → `ALERT`/`master_advanced_race` with `dispatch_calls == 0`.
+- [x] **Step 2: Run the focused module to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v`
 
 Expected: the rewritten test FAILS with `HOLD merge_master_identity_mismatch` against current code; the marked-path test `test_published_batch_reconciles_read_only_after_master_advances` still passes.
 
-- [ ] **Step 3: Implement the minimal reconciliation change.** In `_verify_published_read_only`, treat the stored manifest field as optional: keep the exact-match requirement when present, proceed to `verify(batch_id)` when absent, and return `PUBLICATION_PENDING` on mismatch/unavailable proof (marker-present mismatch stays `HOLD`) — never write state. In `resume`'s canonical-`MERGED` branch, when every identity condition (`merge_sha` shape, `batch_id`, `base`, `ancestor`) holds and `runtime.get("master_sha") in {base, merge_sha}` but `control.get("master_sha") != merge_sha`, return `_verify_published_read_only(endpoint, batch_id, current, canonical_merge)` instead of `HOLD merge_master_identity_mismatch`. Do not relax the exact-attempt checks or any other `HOLD` reason.
-- [ ] **Step 4: Run the focused module to verify GREEN.**
+- [x] **Step 3: Implement the minimal reconciliation change.** In `_verify_published_read_only`, treat the stored manifest field as optional: keep the exact-match requirement when present, proceed to `verify(batch_id)` when absent, and return `PUBLICATION_PENDING` on mismatch/unavailable proof (marker-present mismatch stays `HOLD`) — never write state. In `resume`'s canonical-`MERGED` branch, when every identity condition (`merge_sha` shape, `batch_id`, `base`, `ancestor`) holds and `runtime.get("master_sha") in {base, merge_sha}` but `control.get("master_sha") != merge_sha`, return `_verify_published_read_only(endpoint, batch_id, current, canonical_merge)` instead of `HOLD merge_master_identity_mismatch`. Do not relax the exact-attempt checks or any other `HOLD` reason.
+- [x] **Step 4: Run the focused module to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v`
 
 Expected: all pipeline tests pass including `test_exact_manifest_mismatch_never_marks_batch_published` and the marked-path read-only test.
 
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
 
 ```bash
 git add knowledge_pipeline.py tests/test_knowledge_pipeline.py

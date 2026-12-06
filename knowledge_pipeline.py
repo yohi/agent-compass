@@ -1582,8 +1582,11 @@ def _verify_published_read_only(endpoint, batch_id, row, canonical_merge):
         expected_manifest = expected_getter(batch_id, canonical_merge["merge_sha"])
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
-    if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest) \
-            or expected_manifest != row.get("publication_manifest_sha256"):
+    if not isinstance(expected_manifest, str) \
+            or not SHA256.fullmatch(expected_manifest):
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    recorded_manifest = row.get("publication_manifest_sha256")
+    if recorded_manifest is not None and recorded_manifest != expected_manifest:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     try:
         observed = verify(batch_id)
@@ -1661,9 +1664,16 @@ def resume(batch, endpoint, store, runtime=None):
                 or canonical_merge.get("batch_id") != batch_id \
                 or canonical_merge.get("base") != current.get("base") \
                 or canonical_merge.get("ancestor") is not True \
-                or control.get("master_sha") != merge_sha \
                 or runtime.get("master_sha") not in {current.get("base"), merge_sha}:
             return {"status": "HOLD", "reason": "merge_master_identity_mismatch"}
+        if control.get("master_sha") != merge_sha:
+            # Master already advanced past this verified merge before the
+            # PUBLISHED marker could be persisted. Reconciling the live
+            # publication read-only is the only safe outcome; never re-dispatch
+            # Pages for the old SHA or write state against the new master.
+            return _verify_published_read_only(
+                endpoint, batch_id, current, canonical_merge,
+            )
         # The ordinary merge is the only permitted master-SHA transition for
         # this batch. Rebase subsequent fenced publication/state effects to the
         # exact verified current merge commit, never to an arbitrary new HEAD.

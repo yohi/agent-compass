@@ -1198,7 +1198,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(alert["reason"], "master_advanced_race")
         self.assertEqual(endpoint.dispatch_calls, 0)
 
-    def test_unmarked_publication_holds_after_master_advances_without_redispatch(self):
+    def test_unmarked_published_manifest_reconciles_read_only_after_master_advances(self):
         result, store, endpoint = self._run_autonomous_flow()
         self.assertEqual(result["status"], "PUBLISHED")
         batch_id = endpoint.plan["batch_id"]
@@ -1213,17 +1213,35 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.merge_calls = 0
         endpoint.dispatch_calls = 0
 
-        resumed = knowledge_pipeline.resume(
+        reconciled = knowledge_pipeline.resume(
             batch, endpoint, store, runtime=authorized,
         )
 
-        self.assertEqual(resumed["status"], "HOLD")
-        self.assertEqual(resumed["reason"], "merge_master_identity_mismatch")
+        self.assertEqual(reconciled["status"], "PUBLISHED", reconciled)
+        self.assertIs(reconciled.get("read_only"), True)
+        self.assertEqual(reconciled["manifest_sha256"], endpoint.verified_manifest)
         self.assertEqual(endpoint.merge_calls, 0)
         self.assertEqual(endpoint.dispatch_calls, 0)
         persisted = store.load()[1]["batches"][batch_id]
         self.assertEqual(persisted["status"], "MERGED")
         self.assertNotIn("publication_manifest_sha256", persisted)
+
+        endpoint.observed_manifest = "0" * 64
+        pending = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+        self.assertEqual(pending["status"], "PUBLICATION_PENDING", pending)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+        endpoint.canonical_merge_result = {"status": "RACE"}
+        alert = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+        self.assertEqual(alert["status"], "ALERT", alert)
+        self.assertEqual(alert["reason"], "master_advanced_race")
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
 
     def test_exact_manifest_mismatch_never_marks_batch_published(self):
         result, store, endpoint = self._run_autonomous_flow(
