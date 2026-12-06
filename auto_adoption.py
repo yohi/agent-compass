@@ -41,14 +41,117 @@ def require(ok, code):
         raise ValueError(code)
 
 
-def gh(*args, payload=None):
-    return compass.gh(*args, payload=payload)
+def gh(*args, payload=None, merge_transition=None):
+    return compass.gh(*args, payload=payload, merge_transition=merge_transition)
 
 
 def mode_value(env):
     mode = env.get("KNOWLEDGE_ADOPTION_MODE", "") or "manual"
     require(mode in MODES, "unsupported_adoption_mode")
     return mode
+
+
+def _upstream_number(env, name):
+    value = env.get(name)
+    require(
+        isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,18}", value),
+        "upstream_run_identity",
+    )
+    return int(value)
+
+
+def verify_upstream_advisory(endpoint, env):
+    """Verify the exact advisory workflow attempt and its successful evaluator job."""
+    run_id = _upstream_number(env, "UPSTREAM_RUN_ID")
+    attempt = _upstream_number(env, "UPSTREAM_RUN_ATTEMPT")
+    workflow_id = _upstream_number(env, "UPSTREAM_WORKFLOW_ID")
+    head_sha = env.get("UPSTREAM_HEAD_SHA")
+    require(isinstance(head_sha, str) and adoption.commit_sha(head_sha),
+            "upstream_run_identity")
+    try:
+        run = gh(f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}")
+    except Exception:
+        raise ValueError("upstream_run_unavailable") from None
+    owner = REPO.split("/", 1)[0]
+    expected = {
+        "id": run_id,
+        "workflow_id": workflow_id,
+        "name": "Independent adoption advisory",
+        "path": ".github/workflows/advisory.yml",
+        "event": env.get("UPSTREAM_EVENT"),
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "master",
+        "head_sha": head_sha,
+    }
+    require(isinstance(run, dict)
+            and all(run.get(field) == value for field, value in expected.items())
+            # The attempt-specific endpoint pins the attempt; GitHub may omit
+            # the optional `run_attempt` field. A present value must still
+            # equal the attempt.
+            and run.get("run_attempt", attempt) == attempt
+            and run.get("event") in {"schedule", "workflow_dispatch"}
+            and env.get("UPSTREAM_BRANCH") == "master"
+            and env.get("UPSTREAM_CONCLUSION") == "success"
+            and isinstance(run.get("repository"), dict)
+            and run["repository"].get("full_name") == env.get("UPSTREAM_REPOSITORY") == REPO
+            and isinstance(run.get("head_repository"), dict)
+            and run["head_repository"].get("full_name") == env.get("UPSTREAM_REPO") == REPO
+            and isinstance(run.get("actor"), dict)
+            and run["actor"].get("login") == owner
+            and isinstance(run.get("triggering_actor"), dict)
+            and run["triggering_actor"].get("login") == owner,
+            "upstream_run_identity")
+    try:
+        jobs_page = gh(
+            f"{endpoint}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        )
+    except Exception:
+        raise ValueError("upstream_job_unavailable") from None
+    jobs = jobs_page.get("jobs") if isinstance(jobs_page, dict) else None
+    require(
+        isinstance(jobs_page, dict)
+        and type(jobs_page.get("total_count")) is int
+        and isinstance(jobs, list)
+        and jobs_page["total_count"] == len(jobs),
+        "upstream_jobs_shape",
+    )
+    evaluator_jobs = [
+        job for job in jobs
+        if isinstance(job, dict) and job.get("name") == "advisory"
+    ]
+    require(len(evaluator_jobs) == 1, "upstream_evaluator_job")
+    job = evaluator_jobs[0]
+    steps = job.get("steps")
+    require(
+        job.get("run_id") == run_id
+        # Same attempt-specific tolerance: absent or null `run_attempt` is
+        # acceptable here because the endpoint path pins the attempt; a
+        # present value must still equal the attempt.
+        and (job.get("run_attempt") is None or job.get("run_attempt") == attempt)
+        and job.get("head_sha") == head_sha
+        and job.get("status") == "completed"
+        and job.get("conclusion") == "success"
+        and isinstance(steps, list),
+        "upstream_evaluator_job",
+    )
+    evaluator_steps = [
+        step for step in steps
+        if isinstance(step, dict)
+        and step.get("name") == "Evaluate public candidate PRs"
+    ]
+    require(
+        len(evaluator_steps) == 1
+        and evaluator_steps[0].get("status") == "completed"
+        and evaluator_steps[0].get("conclusion") == "success",
+        "upstream_evaluator_step",
+    )
+    return {
+        "run_id": run_id,
+        "run_attempt": attempt,
+        "workflow_id": workflow_id,
+        "head_sha": head_sha,
+    }
 
 
 def policy():
@@ -532,6 +635,53 @@ def verify_merge_inputs(endpoint, master, head, branch, expected_tree):
     print("AUTO_ADOPTION_MERGE_INPUTS_VERIFIED", master, head, flush=True)
 
 
+def canonical_merged_master(endpoint, master, head, expected_tree, live):
+    """Read-only canonical check that ``live`` is an exact merge of ``head``.
+
+    The commit at ``live`` must carry the expected tree and the exact
+    ``[master, head]`` parents, and the live master ref must still point at
+    ``live``. Used by both the fenced merge-transition proof and the response
+    -lost reconciliation so acceptance is one identical canonical contract.
+    Raises on any mismatch and returns the verified merge SHA.
+    """
+    actual = gh(f"{endpoint}/git/commits/{live}")
+    if not isinstance(actual, dict) or not isinstance(actual.get("tree"), dict):
+        raise ValueError("merged_tree_or_base_changed")
+    if isinstance(expected_tree, dict):
+        tree_matches = tree_files(endpoint, live) == expected_tree
+    else:
+        tree_matches = actual["tree"].get("sha") == expected_tree
+    parents = (
+        [row.get("sha") for row in actual["parents"]]
+        if isinstance(actual.get("parents"), list) else None
+    )
+    require(tree_matches and parents == [master, head], "merged_tree_or_base_changed")
+    require(adoption.current_ref(endpoint, "master") == live,
+            "master_advanced_after_merge")
+    return live
+
+
+def reconcile_merge_landing(endpoint, master, head, expected_tree, number):
+    """Read-only reconcile of a merge whose response was lost or refused.
+
+    The live master ref decides: unchanged means the merge did not land and the
+    run stays uncertain; an exact verified merge commit is remembered as a
+    verified transition; anything else fails closed. No merge API retry.
+    """
+    live = adoption.current_ref(endpoint, "master")
+    if live == master:
+        print("AUTO_ADOPTION_MERGE_RESPONSE_LOST", number, flush=True)
+        raise ValueError("merge_reconcile_required") from None
+    try:
+        canonical_merged_master(endpoint, master, head, expected_tree, live)
+    except ValueError:
+        print("AUTO_ADOPTION_MERGE_RECONCILE_MISMATCH", number, live, flush=True)
+        raise ValueError("merge_reconcile_required") from None
+    import knowledge_pipeline
+    knowledge_pipeline.record_legacy_transition("legacy_auto_adoption", master, live)
+    return live
+
+
 def merge_and_publish(endpoint, master, prepared, env, sleep=time.sleep):
     number, head, expected_tree, receipt_path = prepared
     require(adoption.current_ref(endpoint, "master") == master, "master_changed_before_merge")
@@ -559,19 +709,43 @@ def merge_and_publish(endpoint, master, prepared, env, sleep=time.sleep):
         return "PENDING"
     verify_merge_inputs(endpoint, master, head, pr["head"]["ref"], expected_tree)
     # GitHub's REST merge SHA guards the HEAD, not an atomic expected-base SHA.
-    # Check the resulting commit/tree before requesting deployment.
-    merged = gh("--method", "PUT", f"{endpoint}/pulls/{number}/merge",
-                payload={"sha": head, "merge_method": "merge",
-                         "commit_title": f"Adopt policy-selected knowledge (#{number})"})
-    require(merged.get("merged") is True and adoption.commit_sha(merged.get("sha")), "merge_rejected")
-    sha = merged["sha"]
+    # The merge is fenced; a legitimate merge advances the master ref, so the
+    # transition must be canonically verified before any later effect reuses it.
+    fence_verified = []
+
+    def verified_transition(live):
+        sha = canonical_merged_master(
+            endpoint, master, head, expected_tree, live["master_sha"])
+        fence_verified.append(sha)
+        return sha
+    try:
+        merged = gh("--method", "PUT", f"{endpoint}/pulls/{number}/merge",
+                    payload={"sha": head, "merge_method": "merge",
+                             "commit_title": f"Adopt policy-selected knowledge (#{number})"},
+                    merge_transition=verified_transition)
+        require(merged.get("merged") is True and adoption.commit_sha(merged.get("sha")),
+                "merge_rejected")
+        sha = merged["sha"]
+        verified = False
+    except subprocess.CalledProcessError:
+        # The merge PUT response was lost, so the merge may or may not have
+        # landed. Do not retry: a retry could double-apply or merge onto an
+        # unrelated master. Reconcile against the live master ref instead.
+        sha = reconcile_merge_landing(endpoint, master, head, expected_tree, number)
+        verified = True
+    except ValueError as error:
+        if str(error) != "legacy_control_reconcile_required":
+            raise
+        # The fence refused to bless the observed master change: an unrelated
+        # update raced the merge, or the result did not match the prepared
+        # identity. Reconcile read-only with the same canonical checks.
+        sha = reconcile_merge_landing(endpoint, master, head, expected_tree, number)
+        verified = True
+    if not verified and not fence_verified:
+        # Canonical commit/tree and live ref verification before deployment
+        # whenever the fenced transition proof has not already verified it.
+        sha = canonical_merged_master(endpoint, master, head, expected_tree, sha)
     print("AUTO_ADOPTION_MERGED", number, sha, flush=True)
-    actual = gh(f"{endpoint}/git/commits/{sha}")
-    tree_matches = (tree_files(endpoint, sha) == expected_tree if isinstance(expected_tree, dict)
-                    else actual["tree"]["sha"] == expected_tree)
-    require(tree_matches and [v["sha"] for v in actual["parents"]] == [master, head],
-            "merged_tree_or_base_changed")
-    require(adoption.current_ref(endpoint, "master") == sha, "master_advanced_after_merge")
     # GITHUB_TOKEN merges do not trigger ordinary push workflows. Explicit dispatch
     # is supported; existing portal-health workflow verifies the published snapshot.
     gh("--method", "POST", f"{endpoint}/actions/workflows/pages.yml/dispatches", payload={"ref": "master"})
@@ -592,6 +766,9 @@ def run(repo, master, env, event):
     if event == "workflow_run":
         require(env.get("UPSTREAM_BRANCH") == "master" and env.get("UPSTREAM_REPO") == REPO
                 and env.get("UPSTREAM_CONCLUSION") == "success", "upstream_scope")
+        env["KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED"] = "false"
+        verify_upstream_advisory(endpoint=f"repos/{repo}", env=env)
+        env["KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED"] = "true"
     p = policy()
     endpoint = f"repos/{repo}"
     require(adoption.current_ref(endpoint, "master") == master, "master_changed")

@@ -24,8 +24,8 @@ TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9]*(?:[-.][A-Za-z0-9]+)+
 KEY = re.compile(r"[0-9a-f]{24}\Z")
 
 
-def load_indexes(targets):
-    rows = compass.index(compass.read_json(compass.ROOT / "registry/discovery.json"))
+def load_indexes(targets, root=compass.ROOT):
+    rows = compass.index(compass.read_json(root / "registry/discovery.json"))
     for key, row in rows.items():
         compass.require(compass.ID.fullmatch(key) and row["target"] in targets, "invalid discovery target")
         host = urlsplit(row["url"]).hostname

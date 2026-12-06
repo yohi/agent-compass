@@ -1,19 +1,20 @@
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build_site
 import compass
 import generator
 
-
 class SiteTests(unittest.TestCase):
     def test_public_build_and_generator_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "site"
-            metadata = build_site.build(dest)
+            metadata = build_site.build(dest, strict_history=False)
             s, t, p = compass.load_registry()
             g = generator.load_generation(t, p)
             self.assertEqual(len(metadata["practices"]), len(p))
@@ -22,8 +23,9 @@ class SiteTests(unittest.TestCase):
             self.assertEqual(len(metadata["profiles"]), count)
             self.assertEqual(set(x.name for x in dest.iterdir()),
                              {"index.html", "style.css", "app.js", "audit.js",
-                              "bundles", "data.json", ".nojekyll", "knowledge", "api", "skills",
-                              "llms.txt", "llms.ja.txt", "llms-full.txt", "llms-full.ja.txt"})
+                               "bundles", "data.json", ".nojekyll", "knowledge", "api", "skills",
+                               "llms.txt", "llms.ja.txt", "llms-full.txt", "llms-full.ja.txt",
+                               "changelog.html", "changelog.js"})
             for item in metadata["profiles"].values():
                 raw = (dest / item["path"]).read_bytes()
                 self.assertEqual(hashlib.sha256(raw).hexdigest(), item["sha256"])
@@ -35,11 +37,158 @@ class SiteTests(unittest.TestCase):
                 self.assertEqual(bundle, generator.generate(s, t, p, g, "opencode",
                                                             "kimi-k3", "superpowers", lang))
             with self.assertRaises(FileExistsError):
-                build_site.build(dest)
+                build_site.build(dest, strict_history=False)
+
+    def test_history_dependent_workflows_fetch_complete_git_history(self):
+        workflows = (
+            "validate.yml",
+            "monitor.yml",
+            "maintenance.yml",
+            "advisory.yml",
+            "pilot.yml",
+            "portal-health.yml",
+            "adopt.yml",
+            "auto-adopt.yml",
+            "register.yml",
+            "validate-adoption.yml",
+        )
+        for name in workflows:
+            with self.subTest(workflow=name):
+                text = (build_site.ROOT / ".github/workflows" / name).read_text(
+                    encoding="utf-8",
+                )
+                self.assertIn("      - uses: actions/checkout@", text)
+                checkout_step = text.split(
+                    "      - uses: actions/checkout@", 1,
+                )[1].split("\n      - ", 1)[0]
+                self.assertRegex(checkout_step, r"(?m)^\s+fetch-depth:\s*0$")
+
+    def test_changelog_metadata_manifest_and_full_pages_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "site"
+            metadata = build_site.build(dest, strict_history=False)
+            manifest = json.loads((dest / "api/v1/manifest.json").read_text())
+            self.assertTrue((dest / "api/v1/changelog.json").is_file())
+            changelog = json.loads((dest / "api/v1/changelog.json").read_text())
+            changelog_html = (dest / "changelog.html").read_text()
+            index = (dest / "index.html").read_text()
+            expected_head = subprocess.run(
+                ["git", "-C", str(build_site.ROOT), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+
+        if metadata["source_commit"] is None:
+            self.assertFalse(metadata["knowledge_history_complete"])
+        else:
+            self.assertEqual(metadata["source_commit"], expected_head)
+        self.assertEqual(metadata["model_selection_sha256"],
+                         metadata["model_selection"]["selection_sha256"])
+        self.assertIn("last_knowledge_update", metadata)
+        self.assertIn("latest_change_summary", metadata)
+        self.assertNotIn("portal_published_at", metadata)
+        self.assertEqual(changelog["schema_version"], 1)
+        self.assertIn("history_complete", changelog)
+        self.assertEqual(
+            metadata["knowledge_history_complete"],
+            changelog["history_complete"],
+        )
+        self.assertIn("latest_knowledge_update", changelog)
+        self.assertIn("api/v1/changelog.json", manifest["files"])
+        self.assertIn("changelog.html", manifest["files"])
+        self.assertIn('id="changelog-list"', changelog_html)
+        for element_id in (
+            "knowledge-updated", "latest-change-summary", "software-version",
+            "registry-digest", "selection-digest", "source-commit",
+        ):
+            self.assertIn(f'id="{element_id}"', index)
+        self.assertTrue(any(
+            entry.get("timeline") == "software"
+            and entry.get("release_label") == "Unreleased"
+            for entry in changelog["entries"]
+        ))
+        workflow = (build_site.ROOT / ".github/workflows/pages.yml").read_text()
+        self.assertIn("fetch-depth: 0", workflow)
+        self.assertIn("ref: ${{ github.sha }}", workflow)
 
     def test_invalid_profile_path(self):
         with self.assertRaises(ValueError):
             build_site.bundle_name("../bad", None, None, "ja")
+
+    def test_source_commit_refuses_a_dirty_registry_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "registry").mkdir(parents=True)
+            for args in (["init", "-q"], ["config", "user.email", "t@invalid"],
+                         ["config", "user.name", "T"]):
+                subprocess.run(["git", "-C", str(repo), *args], check=True)
+            (repo / "registry" / "sources.json").write_text("[]\n")
+            subprocess.run(["git", "-C", str(repo), "add", "registry/sources.json"],
+                           check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"],
+                           env={"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@invalid",
+                                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@invalid"},
+                           cwd=repo, check=True)
+            clean = build_site.attribution_commit(repo)
+            self.assertIsNotNone(clean)
+            (repo / "registry" / "sources.json").write_text("[{}]\n")
+            # A modified registry file is no longer the committed tree.
+            self.assertIsNone(build_site.attribution_commit(repo))
+
+    def test_strict_build_refuses_dirty_registry_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(build_site, "attribution_commit", return_value=None):
+                with self.assertRaises(ValueError):
+                    build_site.build(Path(tmp) / "strict")
+            dest = Path(tmp) / "preview"
+            with patch.object(build_site, "attribution_commit", return_value=None):
+                metadata = build_site.build(dest, strict_history=False)
+            published = json.loads((dest / "data.json").read_text(encoding="utf-8"))
+            # The preview publishes without claiming any commit identity.
+            self.assertIsNone(metadata["source_commit"])
+            self.assertIsNone(published["source_commit"])
+            self.assertFalse(metadata["knowledge_history_complete"])
+
+    def test_strict_build_rejects_registry_head_change_during_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = "a" * 40
+            second = "b" * 40
+            with patch.object(
+                build_site,
+                "attribution_commit",
+                side_effect=[first, second],
+            ), patch.object(build_site, "registry_snapshot", return_value=build_site.ROOT):
+                with self.assertRaisesRegex(ValueError, "changed during"):
+                    build_site.build(Path(tmp) / "raced")
+
+    def test_registry_snapshot_reads_the_pinned_commit_not_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "registry").mkdir(parents=True)
+            for relative in build_site.REGISTRY_INPUTS:
+                path = repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('[{"id":"committed"}]\n')
+            for args in (["init", "-q"], ["config", "user.email", "t@invalid"],
+                         ["config", "user.name", "T"]):
+                subprocess.run(["git", "-C", str(repo), *args], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "registry"],
+                           check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"],
+                           cwd=repo, check=True)
+            commit = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            (repo / "registry" / "practices.json").write_text('[{"id":"worktree"}]\n')
+
+            snapshot = build_site.registry_snapshot(repo, commit, Path(tmp) / "snapshot")
+
+            self.assertEqual(
+                (snapshot / "registry" / "practices.json").read_text(),
+                '[{"id":"committed"}]\n',
+            )
 
 
 if __name__ == "__main__":

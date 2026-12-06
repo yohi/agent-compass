@@ -15,7 +15,7 @@ class AgentExportsTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.site = Path(cls.tmp.name) / "site"
-        cls.metadata = build_site.build(cls.site)
+        cls.metadata = build_site.build(cls.site, strict_history=False)
         cls.manifest = cls.read("api/v1/manifest.json")
 
     @classmethod
@@ -24,6 +24,8 @@ class AgentExportsTests(unittest.TestCase):
 
     def test_manifest_and_file_identities(self):
         m = self.manifest
+        self.assertIn("api/v1/changelog.json", m["files"])
+        self.assertIn("changelog.html", m["files"])
         self.assertEqual(m["registry_sha256"], self.metadata["registry_sha256"])
         self.assertEqual(m["counts"]["targets"], len(self.metadata["targets"]))
         for path, record in m["files"].items():
@@ -94,7 +96,7 @@ class AgentExportsTests(unittest.TestCase):
             for name in agent_exports.SKILL_PACKAGES:
                 self.assertIn(f"skills/{name}/SKILL.md", index)
         other = Path(self.tmp.name) / "repeat"
-        build_site.build(other)
+        build_site.build(other, strict_history=False)
         self.assertEqual((self.site / "api/v1/manifest.json").read_bytes(),
                          (other / "api/v1/manifest.json").read_bytes())
 

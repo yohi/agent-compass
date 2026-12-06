@@ -1,0 +1,662 @@
+import copy
+import hashlib
+import json
+import unittest
+
+import compass
+import discovery
+import knowledge_batch
+import knowledge_domains
+from knowledge_policy import assess
+from knowledge_types import canonical
+from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
+
+
+INDEX_ID = "google-models"
+MODEL = "gemini-fixture-999"
+LINK = "https://aistudio.google.com/docs/models/gemini-fixture-999"
+GUIDE_LINK = "https://aistudio.google.com/docs/guides/fixture-guide"
+TEXT = (
+    f"{MODEL} is listed in model documentation at {LINK}. "
+    f"An unrelated synthetic guide is linked at {GUIDE_LINK}. "
+    "This is synthetic official-index evidence for offline registration tests."
+)
+TEXT_SHA = hashlib.sha256(TEXT.encode("utf-8")).hexdigest()
+QUOTE = f"{MODEL} is listed in preview documentation"
+
+
+def index_observation(index, *, text=TEXT, final_url=None, sha256=None):
+    return {
+        "id": index["id"],
+        "event": "discovered",
+        "candidates": [
+            ("link", GUIDE_LINK),
+            ("link", LINK),
+            ("model-mention", MODEL),
+        ],
+        "final_url": final_url or index["url"],
+        "complete": True,
+        "sha256": sha256 or hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "normalized_content": text,
+        "checked_at": "2026-12-04T00:00:00Z",
+    }
+
+
+def registry_context():
+    sources, targets, practices = compass.load_registry()
+    return {
+        "sources": copy.deepcopy(sources),
+        "targets": copy.deepcopy(targets),
+        "practices": copy.deepcopy(practices),
+    }
+
+
+def registration_context(candidate, index, observed, registry=None):
+    text = observed["normalized_content"]
+    registry = copy.deepcopy(registry or registry_context())
+    sources = registry["sources"]
+    source = {
+        "id": index["id"],
+        "publisher": index["publisher"],
+        "url": index["url"],
+        "target": index["target"],
+        "kind": "official-index",
+        "checked": "2026-12-04",
+        "format": index["format"],
+    }
+    sources[index["id"]] = source
+    return {
+        "verified_evidence": copy.deepcopy(candidate["evidence"]),
+        "evidence_digest": hashlib.sha256(canonical(candidate["evidence"])).hexdigest(),
+        "context_digest": "c" * 64,
+        "policy_identity": "d" * 64,
+        "master_sha": "e" * 40,
+        "workflow_blob_sha": "f" * 40,
+        "control_epoch": 7,
+        "sources": sources,
+        "targets": registry["targets"],
+        "practices": registry["practices"],
+        "source_snapshots": {
+            index["id"]: {
+                "sha256": observed["sha256"],
+                "normalized_content": text,
+                "complete": True,
+                "final_url": index["url"],
+            },
+        },
+        "discovery_indexes": {index["id"]: index},
+        "registration_snapshots": {
+            candidate["proposed"]["source_url"]: {
+                "final_url": candidate["proposed"]["source_url"],
+                "normalized_content": text,
+                "complete": True,
+                "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "format": index["format"],
+            },
+        },
+        "observed_candidates": {
+            index["id"]: {
+                discovery.identity(kind, value): (kind, value)
+                for kind, value in observed["candidates"]
+            },
+        },
+        "today_utc": "2026-12-04",
+    }
+
+
+def registration_plan_context(candidates, index, observed, registry=None):
+    candidate_contexts = {}
+    receipts = {}
+    for candidate in candidates:
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        current = registration_context(candidate, index, observed, registry)
+        candidate_contexts[candidate["candidate_id"]] = current
+        receipts[candidate["candidate_id"]] = make_curator_result(candidate, current)
+    base = copy.deepcopy(registry or registry_context())
+    base["sources"][index["id"]] = candidate_contexts[
+        candidates[0]["candidate_id"]
+    ]["sources"][index["id"]]
+    return {
+        **make_shared_context(
+            sources=base["sources"],
+            targets=base["targets"],
+            practices=base["practices"],
+            source_snapshots={
+                index["id"]: {
+                    "sha256": observed["sha256"],
+                    "normalized_content": observed["normalized_content"],
+                    "complete": observed["complete"],
+                    "final_url": observed["final_url"],
+                },
+            },
+            today_utc="2026-12-04",
+        ),
+        "registration_group": copy.deepcopy(candidates),
+        "candidate_contexts": candidate_contexts,
+        "receipts": receipts,
+    }
+
+
+class KnowledgeRegistrationTests(unittest.TestCase):
+    def setUp(self):
+        self.canonical = registry_context()
+        self.indexes = discovery.load_indexes(self.canonical["targets"])
+        self.index = self.indexes[INDEX_ID]
+        self.indexes = {INDEX_ID: self.index}
+
+    def test_discovery_rejects_non_string_observation_index_id(self):
+        observed = index_observation(self.index)
+        observed["id"] = []
+
+        with self.assertRaisesRegex(ValueError, "registration_observation_index"):
+            knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+
+    def test_discovery_builds_stable_untrusted_source_and_model_candidates(self):
+        observed = [index_observation(self.index)]
+
+        first = knowledge_domains.discover_candidates(
+            self.indexes, observed, self.canonical,
+        )
+        repeated = knowledge_domains.discover_candidates(
+            self.indexes, observed, self.canonical,
+        )
+
+        self.assertEqual(
+            {item["type"] for item in first},
+            {"SOURCE_REGISTER", "MODEL_REGISTER"},
+        )
+        self.assertEqual(
+            {item["candidate_id"] for item in first},
+            {item["candidate_id"] for item in repeated},
+        )
+        self.assertTrue(all(item["state"] == "DISCOVERED" for item in first))
+        self.assertTrue(all(item["source_id"] == INDEX_ID for item in first))
+        self.assertTrue(all(item["source_sha256"] == TEXT_SHA for item in first))
+        self.assertTrue(all(
+            item["evidence"][0]["source_id"] == INDEX_ID
+            and item["evidence"][0]["source_sha256"] == TEXT_SHA
+            for item in first
+        ))
+        source = next(
+            item for item in first
+            if item["type"] == "SOURCE_REGISTER"
+            and item["proposed"]["candidate_value"] == LINK
+        )
+        model = next(item for item in first if item["type"] == "MODEL_REGISTER")
+        self.assertEqual(source["proposed"]["candidate_value"], LINK)
+        self.assertEqual(model["proposed"]["candidate_value"], MODEL)
+        self.assertEqual(model["proposed"]["source_url"], LINK)
+        self.assertEqual(model["proposed"]["lifecycle"], "unknown")
+        self.assertIn(source["candidate_id"], model["dependencies"])
+
+    def test_json_list_candidates_match_tuple_observations(self):
+        observed = index_observation(self.index)
+        json_observed = copy.deepcopy(observed)
+        json_observed["candidates"] = [
+            list(item) for item in json_observed["candidates"]
+        ]
+
+        tuple_candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+        json_candidates = knowledge_domains.discover_candidates(
+            self.indexes, [json_observed], self.canonical,
+        )
+
+        self.assertEqual(json_candidates, tuple_candidates)
+
+    def test_trusted_official_link_and_model_mention_need_authenticated_adopt(self):
+        observed = index_observation(self.index)
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+
+        for candidate in candidates:
+            with self.subTest(candidate_type=candidate["type"]):
+                candidate["state"] = "CURATED"
+                candidate["attempts"]["curation"] = 1
+                context = registration_context(candidate, self.index, observed)
+                receipt = make_curator_result(candidate, context)
+
+                result = assess(candidate, receipt, context)
+
+                self.assertEqual(result["disposition"], "READY")
+                self.assertEqual(result["reason"], "authenticated_adopt")
+
+    def test_related_conflict_holds_registration_but_unrelated_conflict_does_not(self):
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        context = registration_context(candidate, self.index, observed)
+        context["conflicts"] = [{
+            "source_id": INDEX_ID,
+            "reason": "Contradictory trusted source.",
+        }]
+        receipt = make_curator_result(candidate, context)
+
+        conflicted = assess(candidate, receipt, context)
+
+        self.assertEqual(conflicted["disposition"], "OWNER_REQUIRED")
+        self.assertEqual(conflicted["reason"], "unresolved_conflict")
+
+        context["conflicts"] = [{"source_id": "unrelated-index"}]
+        receipt = make_curator_result(candidate, context)
+        unrelated = assess(candidate, receipt, context)
+
+        self.assertEqual(unrelated["disposition"], "READY")
+
+    def test_redirected_registration_source_is_not_admissible(self):
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        context = registration_context(candidate, self.index, observed)
+        context["registration_snapshots"][LINK]["final_url"] = (
+            "https://aistudio.google.com/docs/models/redirected-model"
+        )
+        receipt = make_curator_result(candidate, context)
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
+
+    def test_linked_source_snapshot_requires_its_own_verified_format(self):
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        context = registration_context(candidate, self.index, observed)
+        context["registration_snapshots"][LINK].pop("format")
+        receipt = make_curator_result(candidate, context)
+
+        result = assess(candidate, receipt, context)
+
+        self.assertNotEqual(result["disposition"], "READY")
+
+    def test_evidence_excerpt_binds_to_index_snapshot_and_not_a_linked_page_copy(self):
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        context = registration_context(candidate, self.index, observed)
+        receipt = make_curator_result(candidate, context)
+
+        pristine = assess(candidate, receipt, context)
+
+        self.assertEqual(pristine["disposition"], "READY")
+        self.assertEqual(pristine["reason"], "authenticated_adopt")
+
+        # The linked page body is not a required second copy of the excerpt:
+        # registration only requires the linked snapshot to be self-consistent,
+        # while the excerpt is authenticated against the cited index snapshot.
+        linked_page = context["registration_snapshots"][LINK]
+        linked_text = "Deliberately divergent live page body for fixture tests."
+        linked_page["normalized_content"] = linked_text
+        linked_page["sha256"] = hashlib.sha256(
+            linked_text.encode("utf-8")
+        ).hexdigest()
+        diverged = assess(candidate, receipt, context)
+
+        self.assertEqual(diverged["disposition"], "READY", diverged)
+        self.assertEqual(diverged["reason"], "authenticated_adopt")
+
+        # Flipping the cited index snapshot hash invalidates the excerpt.
+        context["source_snapshots"][INDEX_ID]["sha256"] = "0" * 64
+        flipped = assess(candidate, receipt, context)
+
+        self.assertEqual(flipped["disposition"], "RECOVERABLE", flipped)
+        self.assertEqual(flipped["reason"], "evidence_snapshot_changed")
+
+    def test_related_source_and_model_materialize_together_as_allowlisted_bytes(self):
+        observed = index_observation(self.index)
+        candidates = [
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+            or (
+                item["type"] == "SOURCE_REGISTER"
+                and item["proposed"]["candidate_value"] == LINK
+            )
+        ]
+        context = registration_plan_context(candidates, self.index, observed)
+        before = copy.deepcopy((context["sources"], context["targets"]))
+
+        files = knowledge_domains.plan_registration(
+            next(item for item in candidates if item["type"] == "MODEL_REGISTER"),
+            context,
+        )
+
+        self.assertEqual(set(files), {
+            "registry/sources.json",
+            "registry/targets.json",
+            "docs/BEST_PRACTICES.md",
+        })
+        self.assertTrue(all(isinstance(value, bytes) for value in files.values()))
+        sources = compass.index(json.loads(files["registry/sources.json"]))
+        targets = compass.index(json.loads(files["registry/targets.json"]))
+        source_id = next(
+            item["proposed"]["source_id"] for item in candidates
+            if item["type"] == "MODEL_REGISTER"
+        )
+        self.assertEqual(sources[source_id]["publisher"], self.index["publisher"])
+        self.assertEqual(sources[source_id]["url"], LINK)
+        self.assertEqual(targets[MODEL]["kind"], "model")
+        self.assertEqual(targets[MODEL]["lifecycle"]["status"], "unknown")
+        self.assertEqual((context["sources"], context["targets"]), before)
+
+    def test_batch_plans_authenticated_registration_component(self):
+        observed = index_observation(self.index)
+        candidates = [
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+            or (
+                item["type"] == "SOURCE_REGISTER"
+                and item["proposed"]["candidate_value"] == LINK
+            )
+        ]
+        context = registration_plan_context(candidates, self.index, observed)
+        context.update({
+            "master_sha": "e" * 40,
+            "policy_identity": "d" * 64,
+            "control_epoch": 7,
+        })
+
+        plan = knowledge_batch.plan_batch(candidates, context)
+
+        self.assertIsInstance(plan.get("batch_id"), str)
+        self.assertEqual(
+            set(plan["files"]) - {f"adoptions/{plan['batch_id']}.json"},
+            {
+                "registry/sources.json",
+                "registry/targets.json",
+                "docs/BEST_PRACTICES.md",
+            },
+        )
+        sources = compass.index(json.loads(plan["files"]["registry/sources.json"]))
+        targets = compass.index(json.loads(plan["files"]["registry/targets.json"]))
+        self.assertIn(
+            next(item["proposed"]["source_id"] for item in candidates
+                 if item["type"] == "MODEL_REGISTER"),
+            sources,
+        )
+        self.assertIn(MODEL, targets)
+
+    def test_failed_related_registration_is_atomic_while_unrelated_source_progresses(self):
+        observed = index_observation(self.index)
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+        model = next(item for item in candidates if item["type"] == "MODEL_REGISTER")
+        model["proposed"]["source_url"] = "https://evil.example.test/model"
+        context = registration_plan_context(candidates, self.index, observed)
+        before = copy.deepcopy((context["sources"], context["targets"]))
+
+        with self.assertRaises(ValueError):
+            knowledge_domains.plan_registration(model, context)
+
+        self.assertEqual((context["sources"], context["targets"]), before)
+        source = next(
+            item for item in candidates
+            if item["type"] == "SOURCE_REGISTER"
+            and item["proposed"]["candidate_value"] == GUIDE_LINK
+        )
+        files = knowledge_domains.plan_registration(source, context)
+        self.assertIn("registry/sources.json", files)
+        self.assertNotIn(
+            MODEL, compass.index(json.loads(files["registry/targets.json"])),
+        )
+
+    def test_stale_redirected_or_unlisted_index_observations_are_held(self):
+        stale = index_observation(self.index, sha256="0" * 64)
+        redirected = index_observation(
+            self.index, final_url="https://evil.example.test/llms.txt",
+        )
+        other_index = {**self.index, "url": "https://evil.example.test/llms.txt"}
+
+        for indexes, observation in (
+            (self.indexes, stale),
+            (self.indexes, redirected),
+            ({INDEX_ID: other_index}, index_observation(self.index)),
+        ):
+            with self.subTest(observation=observation, indexes=indexes):
+                with self.assertRaises(ValueError):
+                    knowledge_domains.discover_candidates(
+                        indexes, [observation], self.canonical,
+                    )
+
+    def test_discovery_rejects_out_of_scope_and_cross_publisher_links(self):
+        escaped_url = "https://aistudio.google.com/account/settings"
+        escaped = index_observation(
+            self.index, text=f"An escaped path is linked here: {escaped_url}",
+        )
+        escaped["candidates"] = [
+            ("link", escaped_url),
+        ]
+        cross_publisher_url = "https://evil.example.test/docs/models/gemini-fixture-999"
+        cross_publisher = index_observation(
+            self.index, text=f"A cross-publisher link appears here: {cross_publisher_url}",
+        )
+        cross_publisher["candidates"] = [
+            ("link", cross_publisher_url),
+        ]
+
+        for observation in (escaped, cross_publisher):
+            with self.subTest(observation=observation):
+                result = knowledge_domains.discover_candidates(
+                    self.indexes, [observation], self.canonical,
+                )
+                self.assertEqual(result, [])
+
+        in_scope = index_observation(
+            self.index, text=f"The official model page is linked here: {LINK}",
+        )
+        in_scope["candidates"] = [("link", LINK)]
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [in_scope], self.canonical,
+        )
+        self.assertEqual(
+            [item["proposed"]["source_url"] for item in candidates
+             if item["type"] == "SOURCE_REGISTER"],
+            [LINK],
+        )
+
+    def test_verified_href_survives_when_normalized_text_omits_url(self):
+        text = (
+            f"{MODEL} appears in the official model catalog. "
+            "Its documentation page is linked from this verified index."
+        )
+        observed = index_observation(self.index, text=text)
+        observed["candidates"] = [("link", LINK)]
+
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+
+        source = next(
+            item for item in candidates if item["type"] == "SOURCE_REGISTER"
+        )
+        self.assertEqual(source["proposed"]["source_url"], LINK)
+        locator = source["evidence"][0]["locator"]
+        excerpt = text[locator["start"]:locator["end"]]
+        self.assertTrue(excerpt)
+        self.assertNotIn(LINK, excerpt)
+
+    def test_dotted_model_id_keeps_its_explicit_lifecycle(self):
+        model_id = "gemini-2.5-pro"
+        self.canonical["targets"][model_id] = {
+            "id": model_id,
+            "kind": "model",
+            "name": "Gemini 2.5 Pro",
+        }
+        indexes = discovery.load_indexes(self.canonical["targets"])
+        text = f"{model_id} is generally available in this official catalog."
+        observed = index_observation(indexes[INDEX_ID], text=text)
+        observed["candidates"] = [("model-mention", model_id)]
+
+        candidates = knowledge_domains.discover_candidates(
+            {INDEX_ID: indexes[INDEX_ID]}, [observed], self.canonical,
+        )
+
+        lifecycle = next(
+            item for item in candidates
+            if item["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        self.assertEqual(lifecycle["proposed"]["lifecycle"], "generally-available")
+
+    def test_explicit_scoped_lifecycle_becomes_candidate_only_for_known_model(self):
+        self.canonical["targets"][MODEL] = {
+            "id": MODEL,
+            "kind": "model",
+            "name": "Gemini Fixture 999",
+        }
+        indexes = discovery.load_indexes(self.canonical["targets"])
+        lifecycle_text = TEXT.replace(
+            "is listed in model documentation", "is currently in preview",
+        )
+        observation = index_observation(indexes[INDEX_ID], text=lifecycle_text)
+
+        candidates = knowledge_domains.discover_candidates(
+            {INDEX_ID: indexes[INDEX_ID]}, [observation], self.canonical,
+        )
+
+        self.assertEqual(
+            {item["type"] for item in candidates},
+            {"SOURCE_REGISTER", "MODEL_LIFECYCLE_UPDATE"},
+        )
+        lifecycle = next(
+            item for item in candidates if item["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        self.assertEqual(lifecycle["proposed"]["target_id"], MODEL)
+        self.assertEqual(lifecycle["proposed"]["lifecycle"], "preview")
+        self.assertEqual(
+            lifecycle["expected_record_digest"],
+            hashlib.sha256(canonical(self.canonical["targets"][MODEL])).hexdigest(),
+        )
+
+    def test_explicit_ga_deprecated_and_retired_language_is_typed_not_guessed(self):
+        for wording, expected in (
+            ("is generally available", "generally-available"),
+            ("is deprecated", "deprecated"),
+            ("is retired", "retired"),
+        ):
+            with self.subTest(wording=wording):
+                text = TEXT.replace("is listed in model documentation", wording)
+                observation = index_observation(self.index, text=text)
+                candidates = knowledge_domains.discover_candidates(
+                    self.indexes, [observation], self.canonical,
+                )
+                model = next(
+                    item for item in candidates if item["type"] == "MODEL_REGISTER"
+                )
+                self.assertEqual(model["proposed"]["lifecycle"], expected)
+
+    def test_duplicate_url_and_target_are_not_registered_twice(self):
+        existing_id = "fixture-existing-guide"
+        self.canonical["sources"][existing_id] = {
+            "id": existing_id,
+            "publisher": self.index["publisher"],
+            "url": GUIDE_LINK,
+            "target": self.index["target"],
+            "kind": "official-guide",
+            "checked": "2026-11-20",
+            "format": "html",
+        }
+        observation = index_observation(self.index)
+        observation["candidates"] = [("link", GUIDE_LINK)]
+
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observation], self.canonical,
+        )
+
+        self.assertEqual(candidates, [])
+
+    def test_conflicting_index_observations_for_same_snapshot_are_rejected(self):
+        first = index_observation(self.index)
+        conflict = copy.deepcopy(first)
+        conflict["candidates"] = [("link", GUIDE_LINK)]
+
+        with self.assertRaisesRegex(ValueError, "registration_observation_conflict"):
+            knowledge_domains.discover_candidates(
+                self.indexes, [first, conflict], self.canonical,
+            )
+
+    def test_unknown_lifecycle_update_preserves_existing_verified_lifecycle(self):
+        registry = registry_context()
+        source_id = "fixture-existing-model-card"
+        source = {
+            "id": source_id,
+            "publisher": "Google",
+            "url": "https://aistudio.google.com/docs/models/gemini-fixture-999",
+            "target": MODEL,
+            "kind": "official-docs",
+            "checked": "2026-11-20",
+            "format": "text",
+        }
+        old_lifecycle = {
+            "status": "preview",
+            "checked": "2026-11-20",
+            "source_id": source_id,
+            "source_sha256": "1" * 64,
+            "quote_sha256": "2" * 64,
+            "quote_length": 12,
+            "char_offset": 0,
+            "normalized_line": 1,
+        }
+        registry["sources"][source_id] = source
+        registry["targets"][MODEL] = {
+            "id": MODEL,
+            "kind": "model",
+            "name": "Gemini Fixture 999",
+            "lifecycle": old_lifecycle,
+        }
+        indexes = discovery.load_indexes(registry["targets"])
+        lifecycle_text = TEXT.replace(
+            "is listed in model documentation", "is generally available",
+        )
+        observed = index_observation(indexes[INDEX_ID], text=lifecycle_text)
+        candidates = knowledge_domains.discover_candidates(
+            {INDEX_ID: indexes[INDEX_ID]}, [observed], registry,
+        )
+        lifecycle = next(
+            item for item in candidates if item["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        lifecycle["proposed"]["lifecycle"] = "unknown"
+        context = registration_plan_context(
+            candidates, indexes[INDEX_ID], observed, registry,
+        )
+
+        files = knowledge_domains.plan_registration(lifecycle, context)
+
+        updated_targets = compass.index(json.loads(files["registry/targets.json"]))
+        self.assertEqual(updated_targets[MODEL]["lifecycle"], old_lifecycle)
+
+
+if __name__ == "__main__":
+    unittest.main()

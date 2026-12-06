@@ -1,0 +1,138 @@
+# Knowledge pipeline and operator cutover
+
+## Current state: offline only
+
+The checked-in `registry/knowledge-control.json` is `stopped/manual`, epoch 1.
+This is the default deny state. The Task 9 implementation did not activate any
+writer, change repository settings or Actions Variables, create candidate state,
+call an inference provider, merge, or deploy Pages.
+
+The owner-dispatched `offline` mode in
+[knowledge-pipeline.yml](../.github/workflows/knowledge-pipeline.yml) runs
+validation and mocked pipeline/cutover tests on `master`. It performs no
+inference or writes. The assisted/autonomous workflow steps are placeholders
+until separate live-acceptance authorization; do not set
+`KNOWLEDGE_PIPELINE_MODE` or dispatch those modes as part of this offline
+implementation.
+
+Legacy writer workflows are also fenced by the live control. Their existing
+provider/free-tier and Owner/evidence checks remain necessary, but are not
+sufficient: every legacy GitHub write and inference re-reads the control from
+the exact live `master` commit before and after the effect. Missing, malformed,
+stale, unreadable, or changed control denies the effect or requires
+reconciliation. Changing an Actions Variable alone cannot activate or restore
+legacy writers.
+
+## Authority matrix
+
+The control file has exactly these fields:
+
+```json
+{
+  "schema_version": 1,
+  "epoch": 1,
+  "writer_authority": "stopped",
+  "pipeline_mode": "manual"
+}
+```
+
+Only the following authority/mode pairs are valid:
+
+| `writer_authority` | `pipeline_mode` | Effect |
+| --- | --- | --- |
+| `stopped` | `manual` | No legacy or pipeline inference/writes. Monitoring and publication of already committed master content continue. |
+| `legacy` | `manual` | Existing maintenance, advisory, controlled adoption, registration and Owner-selected adoption may run only with their original independent gates. |
+| `pipeline` | `assisted` | New pipeline may prepare a validated draft batch; it never merges. |
+| `pipeline` | `autonomous` | New pipeline may prepare, validate and ordinarily merge policy-bounded batches, then reconcile publication. |
+
+`KNOWLEDGE_ADOPTION_MODE`, free-tier confirmations and
+`KNOWLEDGE_PIPELINE_MODE` are additional opt-ins, not authority. The pipeline
+mode variable must exactly match the live control. Manual/unset values do not
+automatically restore legacy authority.
+
+Every control transition is an ordinary Owner-reviewed change to the canonical
+file and increments `epoch`. The live guard reads `master` and the control
+blob pinned to that commit using read-only Contents access. It rechecks after
+each protected effect. A control change during an in-flight request is not an
+atomic cancellation: the post-check detects it and leaves the operation for
+reconciliation rather than repeating it.
+
+## Stop, drain, and reconcile
+
+For a separately authorized operational stop:
+
+1. Commit `stopped/manual` with a higher epoch. Do not use an Actions Variable
+   change as the stop authority.
+2. In Actions, cancel active **and queued** knowledge-writer runs. Inspect all
+   legacy writer workflow names as well as the shared
+   `agent-compass-knowledge-writer` group; runs created before the shared group
+   was deployed may use older groups.
+   The Python `drain_writer_runs()` helper is not wired to a workflow or CLI;
+   this documented Actions procedure is an operator action, not an invocation
+   of that helper.
+3. Wait until each run is terminal. Reconcile ambiguous issue/comment writes,
+   inference reservations, candidate PR/ref writes, merges and publication
+   dispatches against their actual GitHub state. A successful API response is
+   not proof that later steps completed.
+4. Preserve reservation counts, provider blocks, deduplication identities,
+   candidate dispositions and receipts. Unknown quota totals or ambiguous
+   effects hold affected inference; never reset or infer unused quota.
+
+The shared writer group serializes maintenance, advisory, auto-adoption,
+registration, adoption and the new pipeline, without cancelling an active
+writer. Read-only validation, monitoring, portal health and Pages publication
+are intentionally independent. Actual provider request starts are serialized
+within the process and across writer runs by the shared non-canceling
+`agent-compass-knowledge-writer` concurrency group, so the 15-second spacing
+contract holds without an additional distributed lock.
+
+## Separately authorized activation and rollback
+
+The following is operational guidance, **not authorization to perform these
+steps now**. Live acceptance remains Task 10 and requires separate explicit
+Owner approval.
+
+- Retaining the old writers after deploying the gates requires an explicit
+  `legacy/manual` control commit plus each old workflow's existing variable,
+  free-tier, Owner and evidence checks.
+- Assisted activation requires a separate `pipeline/assisted` epoch and matching
+  `KNOWLEDGE_PIPELINE_MODE`, quota reconciliation, confirmed-free routes and
+  trusted receipt/workflow identity setup. Assisted mode does not merge.
+- Autonomous mode requires a further explicit Owner decision and
+  `pipeline/autonomous` control epoch; it is not implied by assisted success.
+- Rollback remains `stopped/manual` until all active/queued runs are drained,
+  external effects reconciled, and new reservations/dispositions are safely
+  represented in the legacy ledgers. Only then may the Owner explicitly choose
+  a new `legacy/manual` epoch. If transfer or deduplication is uncertain, keep
+  affected inference stopped until a verified quota boundary.
+
+Do not change GitHub repository settings or Variables, initialize a state
+branch, issue receipts, activate a mode, merge, push, or deploy Pages under the
+offline Task 9 authorization.
+
+## Run summaries and recovery
+
+Pipeline summaries contain bounded identifiers and fixed reason codes, not
+source bodies, prompts, provider responses, secrets or arbitrary exceptions.
+Review due/carry source IDs, fetch/suppression/refresh counts, held and ready
+candidate IDs, authenticated receipt identities (candidate, kind, issue/comment
+IDs, and receipt digest), quota reconciliation status, batch/publication status,
+manifest digest and source commit together. `PUBLISHED` requires the exact
+expected manifest digest after the committed merge; otherwise treat publication
+as pending or held and reconcile without repeating inference or merge. If master
+has advanced while a batch is still recorded as `MERGED`, verify the live
+publication read-only against the exact verified merge: report `PUBLISHED`
+only when the observed manifest matches the expected manifest of that merge,
+and never redispatch the older merge or write state against the new master.
+
+Offline verification:
+
+```sh
+python compass.py validate
+python -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v
+python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v
+```
+
+Passing offline tests establish only the mocked contract. They do not establish
+live GitHub permissions, provider billing/free-tier access, receipt-log
+visibility, branch protection, deployment, or public HTTP reachability.

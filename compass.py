@@ -4,6 +4,7 @@ from collections import Counter
 import hashlib
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -54,9 +55,9 @@ def safe_url(url, hosts):
     return url
 
 
-def load_registry():
+def load_registry(root=ROOT):
     sources, targets, practices = (
-        index(read_json(ROOT / "registry" / (name + ".json")))
+        index(read_json(Path(root) / "registry" / (name + ".json")))
         for name in ("sources", "targets", "practices")
     )
     for key, target in targets.items():
@@ -275,13 +276,82 @@ def render(sources, targets, practices):
     return "\n".join(out) + "\n"
 
 
-def gh(*args, payload=None):
-    cmd = ["gh", "api", *args]
-    if payload is not None:
-        cmd += ["--input", "-"]
-    proc = subprocess.run(cmd, input=None if payload is None else json.dumps(payload),
-                          text=True, capture_output=True, check=True, timeout=60)
-    return json.loads(proc.stdout) if proc.stdout.strip() else None
+def _monitor_issue_write_allowed(args, method, payload):
+    from knowledge_pipeline import REPOSITORY
+
+    endpoint = next(
+        (argument for argument in args
+         if isinstance(argument, str) and argument.startswith("repos/")),
+        None,
+    )
+    issue_root = f"repos/{REPOSITORY}/issues"
+    if not isinstance(payload, dict):
+        return False
+    if endpoint == issue_root and method == "POST":
+        return set(payload) == {"title", "body"} \
+            and payload.get("title") in {
+                "Agent Compass — source monitor state",
+                "Agent Compass — discovery state",
+            } \
+            and isinstance(payload.get("body"), str) and len(payload["body"]) < 60000
+    if re.fullmatch(re.escape(issue_root) + r"/[1-9][0-9]*/comments", endpoint or "") \
+            and method == "POST":
+        return set(payload) == {"body"} and isinstance(payload.get("body"), str) \
+            and len(payload["body"]) < 60000
+    if re.fullmatch(re.escape(issue_root) + r"/[1-9][0-9]*", endpoint or "") \
+            and method == "PATCH":
+        return set(payload) == {"body"} and isinstance(payload.get("body"), str) \
+            and len(payload["body"]) < 60000
+    return False
+
+
+def gh(*args, payload=None, merge_transition=None):
+    def request():
+        cmd = ["gh", "api", *args]
+        if payload is not None:
+            cmd += ["--input", "-"]
+        proc = subprocess.run(
+            cmd,
+            input=None if payload is None else json.dumps(payload),
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        return json.loads(proc.stdout) if proc.stdout.strip() else None
+
+    operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
+    method = None
+    for index, argument in enumerate(args):
+        if argument == "--method" and index + 1 < len(args):
+            method = str(args[index + 1]).upper()
+            break
+        if argument.startswith("--method="):
+            method = argument.split("=", 1)[1].upper()
+            break
+    if method is None:
+        method = "POST" if payload is not None else "GET"
+    if args and args[0] == "graphql" and isinstance(payload, dict):
+        query = payload.get("query")
+        if isinstance(query, str) and query.lstrip().startswith("query"):
+            method = "GET"
+    if method in {"POST", "PATCH", "PUT", "DELETE"}:
+        import knowledge_pipeline
+        if merge_transition is not None \
+                and operation not in knowledge_pipeline.LEGACY_OPERATIONS:
+            # A claimed merge transition outside a fenced legacy operation is
+            # not a recognized authority to advance the master ref.
+            raise ValueError("legacy_control_denied")
+        if operation in knowledge_pipeline.LEGACY_OPERATIONS:
+            return knowledge_pipeline.guard_legacy_effect(
+                operation, request, merge_transition=merge_transition,
+            )
+        if operation == "monitor":
+            if not _monitor_issue_write_allowed(args, method, payload):
+                raise ValueError("monitor_write_scope")
+            return knowledge_pipeline.guard_monitor_effect(request)
+        raise ValueError("legacy_control_denied")
+    return request()
 
 
 def issue_state(body):

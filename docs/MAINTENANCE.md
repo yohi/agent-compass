@@ -1,5 +1,16 @@
 # Autonomous knowledge maintenance / ナレッジ更新支援
 
+## Knowledge writer control
+
+The legacy maintenance workflow is one of several serialized knowledge
+writers. In addition to the free-tier/key checks below, each GitHub write and
+Gemini inference is fenced by the exact live `registry/knowledge-control.json`
+on master, with pre/post checks. The checked-in control is `stopped/manual`
+(epoch 1), so the current gated implementation denies maintenance effects.
+Changing `GEMINI_FREE_TIER_CONFIRMED` or another Actions Variable alone cannot
+enable or restore a writer. Do not enable or activate live operations as part
+of Task 9. See [the cutover runbook](KNOWLEDGE_PIPELINE.md).
+
 ## Enablement (owner only)
 
 1. Use a dedicated **unbilled Free Tier** Google AI Studio project. Never enable

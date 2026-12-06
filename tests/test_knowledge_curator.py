@@ -1,0 +1,1292 @@
+import copy
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+import knowledge_curator
+from knowledge_curator import (
+    CuratorProvider,
+    advance_state,
+    build_curator_prompt,
+    curate,
+    curator_payload_for,
+    parse_decisions,
+)
+from knowledge_state import (
+    InMemoryStore,
+    empty_state,
+    recover_receipt_with_pointer,
+    reserve,
+)
+from knowledge_types import canonical, revision_digest, validate_candidate
+from knowledge_pipeline_fixtures import typed_candidate
+
+
+def candidate():
+    return typed_candidate(extraction=1, scope="Synthetic fixture only.")
+
+
+def decision_for(value, verdict="ADOPT", semantic_risk="LOW", risk_reason="根拠は限定され、範囲が明確です。",
+                 reason="確認できた範囲内です。", revision_or_null=None, evidence_requests=None):
+    return {
+        "candidate_id": value["candidate_id"],
+        "revision_digest": revision_digest(value),
+        "verdict": verdict,
+        "semantic_risk": semantic_risk,
+        "risk_reason": risk_reason,
+        "reason": reason,
+        "revision_or_null": revision_or_null,
+        "evidence_requests": evidence_requests or [],
+    }
+
+
+def raw_envelope(*decisions):
+    return json.dumps({"items": list(decisions)}, ensure_ascii=False, separators=(",", ":"))
+
+
+class KnowledgeCuratorTests(unittest.TestCase):
+    def setUp(self):
+        with knowledge_curator._provider_request_lock:
+            knowledge_curator._last_provider_request_at = None
+        self._fake_monotonic = [1000.0]
+        self._monotonic_patch = patch(
+            "knowledge_curator.time.monotonic",
+            side_effect=lambda: self._fake_monotonic[0],
+        )
+        self._sleep_patch = patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: self._fake_monotonic.__setitem__(
+                0, self._fake_monotonic[0] + seconds,
+            ),
+        )
+        self._monotonic_patch.start()
+        self._sleep_patch.start()
+        self.candidate = candidate()
+        self.endpoint = ReceiptEndpoint()
+        self.provider = MockProvider(self.endpoint)
+        state = empty_state()
+        state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(self.candidate)
+        self.store = InMemoryStore(state)
+        self.clock = TestClock()
+        self.authority = trusted_authority()
+        self.context = context_for(self.candidate)
+        self.fetch_calls = []
+
+    def tearDown(self):
+        self._sleep_patch.stop()
+        self._monotonic_patch.stop()
+
+    def run_curate(self, value=None, context=None, fetch=None, run_id=900):
+        return curate(
+            self.candidate if value is None else value,
+            self.context if context is None else context,
+            self.store,
+            self.provider,
+            self.fetch_evidence if fetch is None else fetch,
+            self.clock,
+            {**self.authority, "run_id": run_id, "run_attempt": 1, "job_id": run_id + 1},
+        )
+
+    def test_slow_reservation_commit_waits_before_provider_send(self):
+        ticks = [100.0]
+        sends = []
+        class FixedClock:
+            instant = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+            def __call__(inner_self):
+                return inner_self.instant
+
+        fixed_clock = FixedClock()
+        self.clock = fixed_clock
+        original_answer = self.provider.answer_items
+
+        def answer(route, prompt):
+            sends.append(ticks[0])
+            return original_answer(route, prompt)
+
+        self.provider.answer_items = answer
+
+        class SlowStore(InMemoryStore):
+            def commit(inner_self, *args):
+                ticks[0] += 10
+                fixed_clock.instant += timedelta(seconds=10)
+                return super().commit(*args)
+
+        self.store = SlowStore(self.store.load()[1])
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        with patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: ticks.__setitem__(0, ticks[0] + seconds),
+        ):
+            self.run_curate()
+
+        self.assertEqual(len(sends), 1)
+        self.assertGreaterEqual(sends[0], 115.0)
+
+    def test_concurrent_curator_requests_are_spaced_from_actual_send(self):
+        fake_time = [0.0]
+        send_times = []
+        active = [0]
+        max_active = [0]
+        guard = threading.Lock()
+        failures = []
+
+        def answer(route, prompt):
+            with guard:
+                active[0] += 1
+                max_active[0] = max(max_active[0], active[0])
+                send_times.append(fake_time[0])
+            threading.Event().wait(0.05)
+            with guard:
+                active[0] -= 1
+            return raw_envelope(decision_for(self.candidate))
+
+        self.provider.answer_items = answer
+        stores = [
+            InMemoryStore({
+                **empty_state(),
+                "candidates": {self.candidate["candidate_id"]: copy.deepcopy(self.candidate)},
+            })
+            for _ in range(2)
+        ]
+
+        def run(store, run_id):
+            try:
+                curate(
+                    self.candidate,
+                    self.context,
+                    store,
+                    self.provider,
+                    self.fetch_evidence,
+                    TestClock(),
+                    {
+                        **self.authority,
+                        "run_id": run_id,
+                        "run_attempt": 1,
+                        "job_id": run_id + 1,
+                    },
+                )
+            except Exception as exc:
+                failures.append(exc)
+
+        threads = [
+            threading.Thread(target=run, args=(stores[0], 1100)),
+            threading.Thread(target=run, args=(stores[1], 1200)),
+        ]
+        with patch(
+            "knowledge_curator.time.monotonic", side_effect=lambda: fake_time[0],
+        ), patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: fake_time.__setitem__(
+                0, fake_time[0] + seconds,
+            ),
+        ):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=2)
+
+        self.assertEqual(failures, [])
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(send_times), 2)
+        self.assertEqual(max_active[0], 1)
+        self.assertGreaterEqual(send_times[1] - send_times[0], 15.0)
+
+    def test_batched_candidate_without_receipt_is_held_without_inference(self):
+        batched = copy.deepcopy(self.candidate)
+        batched["state"] = "BATCHED"
+        state = empty_state()
+        state["candidates"][batched["candidate_id"]] = batched
+        self.store = InMemoryStore(state)
+
+        result = self.run_curate(batched)
+
+        self.assertEqual(result["state"], "BATCHED")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(
+            self.store.load()[1]["candidates"][batched["candidate_id"]]["state"],
+            "BATCHED",
+        )
+
+    def fetch_evidence(self, value, requests):
+        self.fetch_calls.append((copy.deepcopy(value), list(requests)))
+        return {
+            "evidence": copy.deepcopy(value["evidence"]),
+            "context": context_for(value),
+            "source_context": [{"text": "Verified fixture evidence."}],
+        }
+
+    def attest(self, result):
+        self.endpoint.attest(result["receipt"], result["pointer"])
+
+    def parse_one(self, decision):
+        return parse_decisions(raw_envelope(decision), [self.candidate])[0]
+
+    def test_missing_or_invalid_risk(self):
+        valid = decision_for(self.candidate)
+        cases = []
+        for field in ("semantic_risk", "risk_reason"):
+            missing = copy.deepcopy(valid)
+            del missing[field]
+            cases.append(missing)
+        cases.extend((
+            {**valid, "semantic_risk": "UNKNOWN"},
+            {**valid, "semantic_risk": ["LOW"]},
+            {**valid, "risk_reason": ""},
+            {**valid, "risk_reason": "x" * 10_000},
+            {**valid, "reason": ""},
+            {**valid, "reason": "x" * 10_000},
+        ))
+        for value in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.parse_one(value)
+
+    def test_adopt_high_preserves_risk(self):
+        result = self.parse_one(decision_for(
+            self.candidate, semantic_risk="HIGH", risk_reason="権限境界に影響するため慎重な確認が必要です。"))
+        self.assertEqual(result["verdict"], "ADOPT")
+        self.assertEqual(result["semantic_risk"], "HIGH")
+        self.assertEqual(result["risk_reason"], "権限境界に影響するため慎重な確認が必要です。")
+
+    def test_verdict_payload_contract(self):
+        adopted_with_revision = decision_for(self.candidate)
+        adopted_with_revision["revision_or_null"] = copy.deepcopy(self.candidate)
+        adopted_with_request = decision_for(self.candidate, evidence_requests=["もっと確認してください。"])
+        revise_without_payload = decision_for(self.candidate, verdict="REVISE")
+        revised_candidate = copy.deepcopy(self.candidate)
+        revised_candidate["revision"] = 2
+        revised_candidate["proposed"]["en"] = "Revised fixture guidance."
+        revised_candidate["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        revise_valid = decision_for(self.candidate, verdict="REVISE", revision_or_null=revised_candidate)
+        evidence_without_request = decision_for(self.candidate, verdict="NEED_EVIDENCE")
+        evidence_valid = decision_for(
+            self.candidate, verdict="NEED_EVIDENCE", evidence_requests=["確認済みの同一ソースで前後の条件を取得してください。"])
+        invalid_request = decision_for(self.candidate, verdict="NEED_EVIDENCE", evidence_requests=[""])
+        invalid_verdict = decision_for(self.candidate)
+        invalid_verdict["verdict"] = ["ADOPT"]
+        for value in (adopted_with_revision, adopted_with_request, revise_without_payload,
+                      evidence_without_request, invalid_request, invalid_verdict):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.parse_one(value)
+        self.assertEqual(self.parse_one(revise_valid)["revision_or_null"]["revision"], 2)
+        self.assertEqual(len(self.parse_one(evidence_valid)["evidence_requests"]), 1)
+
+    def test_rejects_unknown_fields_wrong_identity_and_exact_item_count_mismatch(self):
+        valid = decision_for(self.candidate)
+        unknown = {**valid, "path": "registry/attacker.json"}
+        wrong_id = {**valid, "candidate_id": "f" * 64}
+        wrong_digest = {**valid, "revision_digest": "e" * 64}
+        for raw in (raw_envelope(unknown), raw_envelope(wrong_id), raw_envelope(wrong_digest),
+                    raw_envelope(), raw_envelope(valid, valid)):
+            with self.subTest(raw=raw[:80]), self.assertRaises(ValueError):
+                parse_decisions(raw, [self.candidate])
+
+    def test_rejects_duplicate_requested_identity_and_duplicate_json_keys(self):
+        valid = decision_for(self.candidate)
+        with self.assertRaises(ValueError):
+            parse_decisions(raw_envelope(valid), [self.candidate, copy.deepcopy(self.candidate)])
+        self.assertEqual(parse_decisions(raw_envelope(valid), [self.candidate])[0]["candidate_id"],
+                         self.candidate["candidate_id"])
+        valid_json = raw_envelope(valid)
+        encoded_id = json.dumps(self.candidate["candidate_id"])
+        duplicate_key = valid_json.replace(
+            '"candidate_id":' + encoded_id,
+            '"candidate_id":' + encoded_id + ',"candidate_id":' + encoded_id,
+            1,
+        )
+        with self.assertRaises(ValueError):
+            parse_decisions(duplicate_key, [self.candidate])
+
+    def test_curation_progress_defaults_is_mutable_and_does_not_change_revision_identity(self):
+        legacy = validate_candidate(self.candidate)
+        self.assertEqual(legacy["curation_progress"], {
+            "pending_operation": None,
+            "next_purpose": None,
+            "receipt_reservation_id": None,
+        })
+        progressed = copy.deepcopy(legacy)
+        progressed["curation_progress"] = {
+            "pending_operation": "REVISE",
+            "next_purpose": "confirmation",
+            "receipt_reservation_id": "b" * 64,
+        }
+        validated = validate_candidate(progressed)
+        self.assertEqual(revision_digest(validated), revision_digest(legacy))
+        invalid = copy.deepcopy(progressed)
+        invalid["curation_progress"]["next_purpose"] = "technical"
+        with self.assertRaisesRegex(ValueError, "candidate_curation_progress"):
+            validate_candidate(invalid)
+
+    def test_revise_payload_must_be_typed_and_cannot_select_path_or_command(self):
+        valid = decision_for(self.candidate, verdict="REVISE")
+        unsafe_path = copy.deepcopy(self.candidate)
+        unsafe_path["revision"] = 2
+        unsafe_path["proposed"]["path"] = "../outside"
+        unsafe_command = copy.deepcopy(self.candidate)
+        unsafe_command["revision"] = 2
+        unsafe_command["proposed"]["command"] = "run-me"
+        wrong_candidate = copy.deepcopy(self.candidate)
+        wrong_candidate["candidate_id"] = "f" * 64
+        wrong_candidate["revision"] = 2
+        for revised in (unsafe_path, unsafe_command, wrong_candidate):
+            invalid = {**valid, "revision_or_null": revised}
+            with self.subTest(revised=revised), self.assertRaises(ValueError):
+                self.parse_one(invalid)
+
+    def test_single_call_contains_risk(self):
+        prompt = build_curator_prompt([self.candidate])
+        payload = curator_payload_for(
+            {"provider": "groq", "model": "fixture", "max_tokens": 1234}, prompt
+        )
+        combined_prompt = payload["messages"][0]["content"] + payload["messages"][1]["content"]
+        self.assertIn("semantic_risk", combined_prompt)
+        self.assertIn("risk_reason", combined_prompt)
+        self.assertIn("in the same decision", combined_prompt)
+        self.assertIn(self.candidate["candidate_id"], combined_prompt)
+        self.assertEqual(len(payload["messages"]), 2)
+
+    def test_prompt_budget_is_separate_from_response_budget(self):
+        large = copy.deepcopy(self.candidate)
+        large["proposed"]["en"] = "x" * 9_000
+        large["proposed"]["ja"] = "y" * 9_000
+        large["proposed"]["scope"] = "z" * 9_000
+        prompt = build_curator_prompt([large])
+        self.assertGreater(len(prompt.encode("utf-8")), 24 * 1024)
+
+    def test_structured_output_is_only_requested_for_supported_provider(self):
+        groq = curator_payload_for({"provider": "groq", "model": "fixture", "max_tokens": 1234}, "fixture")
+        nvidia = curator_payload_for({"provider": "nvidia", "model": "fixture", "max_tokens": 1234}, "fixture")
+        openrouter = curator_payload_for(
+            {"provider": "openrouter", "model": "vendor/model:free", "max_tokens": 1234},
+            "fixture",
+        )
+        self.assertEqual(groq["response_format"], {"type": "json_object"})
+        self.assertNotIn("response_format", nvidia)
+        self.assertEqual(groq["messages"][0]["role"], "system")
+        self.assertFalse(openrouter["provider"]["allow_fallbacks"])
+        self.assertTrue(all(value == 0 for value in openrouter["provider"]["max_price"].values()))
+
+    def test_openrouter_route_requires_live_free_catalog_confirmation(self):
+        route = {"provider": "openrouter", "model": "vendor/model:free", "max_tokens": 1024}
+        unconfirmed = CuratorProvider(
+            [route], {"openrouter": "fixture-key"}, self.endpoint,
+            catalog_check=lambda model, key: False,
+        )
+        confirmed = CuratorProvider(
+            [route], {"openrouter": "fixture-key"}, self.endpoint,
+            catalog_check=lambda model, key: model.endswith(":free") and key == "fixture-key",
+        )
+        self.assertEqual(unconfirmed.routes, [])
+        self.assertEqual(confirmed.routes, [route])
+
+    def test_attested_resume_zero_calls(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.assertEqual(pending["state"], "RECOVERABLE")
+        self.assertEqual(pending["reason"], "attestation_pending")
+        self.assertNotEqual(pending["state"], "CURATED")
+        self.attest(pending)
+
+        resumed = self.run_curate(pending["candidate"], run_id=910)
+        self.assertEqual(resumed["state"], "CURATED")
+        self.assertEqual(resumed["receipt"]["verdict"], "ADOPT")
+        self.assertEqual(resumed["pointer"], pending["pointer"])
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_recovery_authenticates_prior_run_bindings_and_consumes_durable_reservation(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.assertEqual(pending["reason"], "attestation_pending")
+        reservation_id = pending["receipt"]["reservation_id"]
+        attempt_context = {**self.context, "reservation_id": reservation_id}
+
+        _, state = self.store.load()
+        self.assertEqual(
+            state["attempts"][reservation_id]["status"], "RESERVED",
+        )
+        self.assertEqual(
+            state["candidates"][self.candidate["candidate_id"]]
+            ["attempts"]["curation"],
+            1,
+        )
+        self.attest(pending)
+
+        recovered = recover_receipt_with_pointer(
+            pending["candidate"], reservation_id, attempt_context,
+            self.endpoint, self.authority,
+        )
+        self.assertEqual(recovered["status"], "AUTHENTICATED")
+        self.assertEqual(recovered["receipt"]["run_id"], 900)
+        self.assertEqual(recovered["receipt"]["run_attempt"], 1)
+        self.assertEqual(recovered["receipt"]["job_id"], 901)
+        self.assertEqual(recovered["receipt"]["reservation_id"], reservation_id)
+        self.assertEqual(
+            recovered["receipt"]["policy_identity"], self.context["policy_identity"],
+        )
+
+        self.endpoint.runs[900]["run_attempt"] = 2
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+        self.endpoint.runs[900]["run_attempt"] = 1
+        self.endpoint.jobs[(900, 1)]["jobs"][0]["id"] = 902
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+        self.endpoint.jobs[(900, 1)]["jobs"][0]["id"] = 901
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], "f" * 64, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "MISSING",
+        )
+        changed_policy = {**attempt_context, "policy_identity": "0" * 64}
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, changed_policy,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+
+        resumed = self.run_curate(pending["candidate"], run_id=910)
+        self.assertEqual(resumed["state"], "CURATED")
+        self.assertEqual(resumed["receipt"]["reservation_id"], reservation_id)
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        self.assertEqual(state["attempts"][reservation_id]["status"], "CONSUMED")
+        self.assertEqual(
+            state["candidates"][self.candidate["candidate_id"]]
+            ["attempts"]["curation"],
+            1,
+        )
+
+    def test_unattested_adopt_not_curated(self):
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate)),
+            raw_envelope(decision_for(self.candidate)),
+        ]
+        first = self.run_curate()
+        self.assertEqual(first["state"], "RECOVERABLE")
+        self.assertIsNone(first.get("authenticated"))
+        self.assertNotEqual(first["state"], "READY")
+        self.endpoint.attest(first["receipt"], first["pointer"], step_success=False, marker=False)
+        second = self.run_curate(first["candidate"], run_id=910)
+        self.assertEqual(second["state"], "RECOVERABLE")
+        self.assertNotEqual(second["state"], "CURATED")
+        self.assertEqual(self.provider.calls, 2)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+
+    def test_api_visibility_delay_defers_without_new_inference(self):
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate)),
+            raw_envelope(decision_for(self.candidate)),
+        ]
+        first = self.run_curate()
+        self.endpoint.fail_find_comments = True
+        deferred = self.run_curate(first["candidate"], run_id=915)
+        self.assertEqual(deferred["state"], "RECOVERABLE")
+        self.assertEqual(deferred["reason"], "receipt_lookup_unavailable")
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_exact_risk_in_receipt(self):
+        risk_reason = "権限境界に影響するため、所有者による確認が必要です。"
+        self.provider.responses = [raw_envelope(decision_for(
+            self.candidate, semantic_risk="HIGH", risk_reason=risk_reason,
+        ))]
+        pending = self.run_curate()
+        self.assertEqual(pending["receipt"]["semantic_risk"], "HIGH")
+        self.assertEqual(pending["receipt"]["risk_reason"], risk_reason)
+        self.assertEqual(pending["state"], "RECOVERABLE")
+        self.assertEqual(advance_state(self.candidate, pending)["state"], "RECOVERABLE")
+
+    def test_high_invalid_not_technical_retry(self):
+        cases = (
+            ("HIGH", "OWNER_REQUIRED"),
+            ("INVALID", "REJECTED"),
+        )
+        for index, (risk, expected_state) in enumerate(cases):
+            with self.subTest(risk=risk):
+                self.setUp()
+                self.provider.responses = [raw_envelope(decision_for(
+                    self.candidate, semantic_risk=risk, risk_reason=f"Fixture risk is {risk}.",
+                ))]
+                pending = self.run_curate(run_id=920 + index * 10)
+                self.assertEqual(self.provider.calls, 1)
+                self.assertEqual(pending["receipt"]["semantic_risk"], risk)
+                self.attest(pending)
+                completed = self.run_curate(pending["candidate"], run_id=921 + index * 10)
+                self.assertEqual(completed["state"], expected_state)
+                self.assertEqual(self.provider.calls, 1)
+
+    def test_independent_candidate_continues(self):
+        other = copy.deepcopy(self.candidate)
+        other["candidate_id"] = "f" * 64
+        state_head, state = self.store.load()
+        state["candidates"][other["candidate_id"]] = copy.deepcopy(other)
+        self.store.commit(state_head, state)
+        self.provider.responses = [
+            ValueError("offline fixture failure"),
+            ValueError("offline fixture failure"),
+            raw_envelope(decision_for(other)),
+        ]
+        failed = self.run_curate()
+        self.assertEqual(failed["state"], "EXHAUSTED")
+        self.assertEqual(self.provider.calls, 2)
+        independent = self.run_curate(other, context_for(other), run_id=940)
+        self.assertEqual(independent["state"], "RECOVERABLE")
+        self.assertEqual(self.provider.calls, 3)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][other["candidate_id"]]["attempts"]["curation"], 1)
+
+    def test_invalid_response_gets_one_durable_technical_retry(self):
+        self.provider.responses = ["not-json", raw_envelope(decision_for(self.candidate))]
+        result = self.run_curate()
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(self.provider.calls, 2)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 2)
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+        self.assertNotIn("not-json", canonical(state).decode("utf-8"))
+
+    def test_concurrent_reservation_count_is_not_lost_after_response(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+
+        def reserve_competing_attempt():
+            head, state = self.store.load()
+            reserve(
+                state,
+                self.candidate["candidate_id"],
+                {
+                    "kind": "curator",
+                    "provider": "groq",
+                    "model": "openai/gpt-oss-120b",
+                    "purpose": "technical",
+                },
+                self.clock(),
+            )
+            self.store.commit(head, state)
+
+        self.provider.on_answer = reserve_competing_attempt
+        self.run_curate()
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 2)
+        self.assertEqual(len(state["attempts"]), 2)
+
+    def test_valid_reject_is_never_retried(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate, verdict="REJECT"))]
+        pending = self.run_curate()
+        self.attest(pending)
+        result = self.run_curate(pending["candidate"], run_id=950)
+        self.assertEqual(result["state"], "REJECTED")
+        self.assertEqual(result["receipt"]["verdict"], "REJECT")
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_old_revision_receipt_cannot_approve_new_digest(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Changed fixture guidance."
+        revised["attempts"]["revision"] = 1
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate)),
+            raw_envelope(decision_for(revised, verdict="REJECT")),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        revised["attempts"]["curation"] = first["candidate"]["attempts"]["curation"]
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        head, state = self.store.load()
+        state["candidates"][revised["candidate_id"]] = copy.deepcopy(revised)
+        self.store.commit(head, state)
+        result = self.run_curate(revised, context_for(revised), run_id=960)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertNotEqual(result["receipt"]["revision_digest"], first["receipt"]["revision_digest"])
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_revision_requires_exact_one_confirmation(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate, verdict="REVISE", revision_or_null=revised)),
+            raw_envelope(decision_for(revised)),
+        ]
+        initial = self.run_curate()
+        self.assertEqual(initial["state"], "RECOVERABLE")
+        self.attest(initial)
+        confirmation = self.run_curate(initial["candidate"], run_id=970)
+        self.assertEqual(confirmation["state"], "RECOVERABLE")
+        self.assertEqual(confirmation["candidate"]["revision"], 2)
+        self.assertEqual(confirmation["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertEqual(self.provider.calls, 2)
+        self.attest(confirmation)
+        completed = self.run_curate(
+            confirmation["candidate"], context_for(revised), run_id=980,
+        )
+        self.assertEqual(completed["state"], "CURATED")
+        self.assertEqual(completed["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_need_evidence_during_confirmation_requires_owner_review(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(
+                self.candidate, verdict="REVISE", revision_or_null=revised,
+            )),
+            raw_envelope(decision_for(
+                revised,
+                verdict="NEED_EVIDENCE",
+                evidence_requests=["適用範囲を確認してください。"],
+            )),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        confirmation = self.run_curate(first["candidate"], run_id=971)
+        self.assertEqual(confirmation["state"], "RECOVERABLE")
+        self.attest(confirmation)
+        fetch_calls = []
+
+        def unexpected_fetch(value, requests):
+            fetch_calls.append((value, requests))
+            raise AssertionError("confirmation must not trigger evidence expansion")
+
+        result = self.run_curate(
+            confirmation["candidate"],
+            context_for(revised),
+            fetch=unexpected_fetch,
+            run_id=972,
+        )
+
+        self.assertEqual(result["state"], "OWNER_REQUIRED")
+        self.assertEqual(result["reason"], "confirmation_requires_evidence")
+        self.assertEqual(fetch_calls, [])
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_revision_evidence_failure_resumes_before_confirmation_without_double_charge(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(
+                self.candidate, verdict="REVISE", revision_or_null=revised,
+            )),
+            raw_envelope(decision_for(revised)),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        fetch_calls = []
+
+        def failing_fetch(value, requests):
+            fetch_calls.append((value, requests))
+            raise RuntimeError("fixture revision evidence unavailable")
+
+        result = self.run_curate(first["candidate"], fetch=failing_fetch, run_id=985)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["reason"], "revision_evidence_unavailable")
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["revision"], 1)
+        progress = state["candidates"][self.candidate["candidate_id"]]["curation_progress"]
+        self.assertEqual(progress["pending_operation"], "REVISE")
+        self.assertEqual(progress["receipt_reservation_id"], first["receipt"]["reservation_id"])
+
+        resumed = self.run_curate(result["candidate"], run_id=986)
+        self.assertEqual(resumed["state"], "RECOVERABLE")
+        self.assertEqual(resumed["candidate"]["revision"], 2)
+        self.assertEqual(resumed["receipt"]["revision_digest"], revision_digest(revised))
+        _, state = self.store.load()
+        saved = state["candidates"][self.candidate["candidate_id"]]
+        self.assertEqual(saved["attempts"]["revision"], 1)
+        self.assertIsNone(saved["curation_progress"]["next_purpose"])
+        self.assertIsNone(saved["curation_progress"]["pending_operation"])
+        self.assertEqual(
+            [row["purpose"] for row in state["attempts"].values()
+             if row["candidate_id"] == self.candidate["candidate_id"]][-1],
+            "confirmation",
+        )
+        reservation = state["attempts"][first["receipt"]["reservation_id"]]
+        self.assertEqual(reservation["status"], "CONSUMED")
+        self.assertEqual(len(fetch_calls), 1)
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_replayed_adopt_receipt_does_not_regress_batched_candidate(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.attest(pending)
+        head, state = self.store.load()
+        state["candidates"][self.candidate["candidate_id"]]["state"] = "BATCHED"
+        self.store.commit(head, state)
+
+        replayed = self.run_curate(pending["candidate"], run_id=987)
+        self.assertEqual(replayed["state"], "BATCHED")
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["state"], "BATCHED")
+
+    def test_saved_evidence_purpose_survives_wait_quota(self):
+        expanded = copy.deepcopy(self.candidate)
+        expanded["revision"] = 2
+        expanded["evidence"].append({
+            "source_id": "official-docs",
+            "source_sha256": self.candidate["source_sha256"],
+            "locator": {
+                "unit": "unicode-codepoint", "start": 35, "end": 47,
+                "excerpt_sha256": "e" * 64,
+            },
+        })
+        expanded["attempts"].update(
+            curation=1, recovery=1, revision=1, evidence=1,
+        )
+        expanded["state"] = "RECOVERABLE"
+        expanded["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        expanded["curation_progress"] = {
+            "pending_operation": None,
+            "next_purpose": "evidence",
+            "receipt_reservation_id": None,
+        }
+        state = empty_state()
+        state["candidates"][expanded["candidate_id"]] = copy.deepcopy(expanded)
+        reserve(
+            state, expanded["candidate_id"],
+            {
+                "kind": "curator", "provider": "groq",
+                "model": "openai/gpt-oss-120b", "purpose": "confirmation",
+                "reservation_id": "c" * 64,
+            },
+            datetime(2026, 12, 4, 11, 59, tzinfo=timezone.utc),
+        )
+        state["attempts"]["c" * 64]["status"] = "CONSUMED"
+        state["budgets"]["curator"].update(day_utc="2026-12-04", month_utc="2026-12",
+                                           daily=10, monthly=10)
+        self.store = InMemoryStore(state)
+
+        waiting = self.run_curate(expanded, context_for(expanded), run_id=988)
+        self.assertEqual(waiting["reason"], "WAIT_QUOTA")
+        self.assertEqual(waiting["candidate"]["curation_progress"]["next_purpose"], "evidence")
+        self.assertEqual(self.provider.calls, 0)
+
+        head, state = self.store.load()
+        state["budgets"]["curator"].update(daily=0, last_request=0)
+        self.store.commit(head, state)
+        self.provider.responses = [raw_envelope(decision_for(expanded))]
+        pending = self.run_curate(waiting["candidate"], context_for(expanded), run_id=989)
+        self.assertEqual(pending["state"], "RECOVERABLE")
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        purposes = [
+            row["purpose"] for row in state["attempts"].values()
+            if row["candidate_id"] == expanded["candidate_id"]
+        ]
+        self.assertEqual(purposes[-1], "evidence")
+
+    def test_used_technical_retry_does_not_block_unreserved_confirmation(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["attempts"].update(curation=0, recovery=1, revision=1)
+        revised["state"] = "RECOVERABLE"
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        state = empty_state()
+        state["candidates"][revised["candidate_id"]] = copy.deepcopy(revised)
+        reserve(
+            state, revised["candidate_id"],
+            {
+                "kind": "curator", "provider": "groq",
+                "model": "openai/gpt-oss-120b", "purpose": "technical",
+                "reservation_id": "d" * 64,
+            },
+            datetime(2026, 12, 4, 11, 59, tzinfo=timezone.utc),
+        )
+        self.store = InMemoryStore(state)
+        self.provider.responses = [raw_envelope(decision_for(revised))]
+
+        pending = self.run_curate(revised, context_for(revised), run_id=990)
+        self.assertEqual(pending["state"], "RECOVERABLE")
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        purposes = [
+            row["purpose"] for row in state["attempts"].values()
+            if row["candidate_id"] == revised["candidate_id"]
+        ]
+        self.assertEqual(purposes[-1], "confirmation")
+
+    def test_evidence_request_expands_once(self):
+        expanded = copy.deepcopy(self.candidate["evidence"])
+        expanded.append({
+            "source_id": "official-docs",
+            "source_sha256": self.candidate["source_sha256"],
+            "locator": {
+                "unit": "unicode-codepoint", "start": 35, "end": 47,
+                "excerpt_sha256": "e" * 64,
+            },
+        })
+        self.provider.responses = [
+            raw_envelope(decision_for(
+                self.candidate, verdict="NEED_EVIDENCE",
+                evidence_requests=["取得した記述の直後にある適用条件を確認してください。"],
+            )),
+            # The implementation must bind this response to the expanded exact revision.
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        expanded_candidate = copy.deepcopy(self.candidate)
+        expanded_candidate["revision"] = 2
+        expanded_candidate["evidence"] = expanded
+        expanded_candidate["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses.append(raw_envelope(decision_for(expanded_candidate)))
+
+        def fetch_expanded(value, requests):
+            self.fetch_calls.append((copy.deepcopy(value), list(requests)))
+            source_view = copy.deepcopy(value)
+            source_view["evidence"] = copy.deepcopy(expanded)
+            return {
+                "evidence": copy.deepcopy(expanded),
+                "context": context_for(source_view),
+                "source_context": [{"text": "Verified expanded fixture evidence."}],
+            }
+
+        evaluated = self.run_curate(first["candidate"], fetch=fetch_expanded, run_id=990)
+        self.assertEqual(evaluated["state"], "RECOVERABLE")
+        self.assertEqual(evaluated["candidate"]["evidence"], expanded)
+        self.assertEqual(evaluated["receipt"]["revision_digest"], revision_digest(expanded_candidate))
+        self.assertEqual(len(self.fetch_calls), 1)
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_reordered_existing_evidence_is_not_an_evidence_expansion(self):
+        base = copy.deepcopy(self.candidate)
+        base["evidence"].append({
+            "source_id": "official-docs",
+            "source_sha256": base["source_sha256"],
+            "locator": {
+                "unit": "unicode-codepoint", "start": 35, "end": 47,
+                "excerpt_sha256": "e" * 64,
+            },
+        })
+        head, state = self.store.load()
+        state["candidates"][base["candidate_id"]] = copy.deepcopy(base)
+        self.store.commit(head, state)
+        self.context = context_for(base)
+        self.provider.responses = [raw_envelope(decision_for(
+            base, verdict="NEED_EVIDENCE",
+            evidence_requests=["追加条件を確認してください。"],
+        ))]
+        pending = self.run_curate(base)
+        self.attest(pending)
+
+        def reordered_fetch(value, requests):
+            reversed_evidence = list(reversed(value["evidence"]))
+            source_view = copy.deepcopy(value)
+            source_view["evidence"] = reversed_evidence
+            return {"evidence": reversed_evidence, "context": context_for(source_view)}
+
+        result = self.run_curate(
+            pending["candidate"], context_for(base), fetch=reordered_fetch, run_id=991,
+        )
+        self.assertEqual(result["candidate"]["revision"], 1)
+        self.assertEqual(result["candidate"]["evidence"], base["evidence"])
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_need_evidence_after_bounded_expansion_does_not_infer_again(self):
+        expanded = copy.deepcopy(self.candidate["evidence"])
+        expanded.append({
+            "source_id": "official-docs",
+            "source_sha256": self.candidate["source_sha256"],
+            "locator": {
+                "unit": "unicode-codepoint", "start": 35, "end": 47,
+                "excerpt_sha256": "e" * 64,
+            },
+        })
+        expanded_candidate = copy.deepcopy(self.candidate)
+        expanded_candidate["revision"] = 2
+        expanded_candidate["evidence"] = expanded
+        expanded_candidate["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(
+                self.candidate, verdict="NEED_EVIDENCE",
+                evidence_requests=["追加条件を確認してください。"],
+            )),
+            raw_envelope(decision_for(
+                expanded_candidate, verdict="NEED_EVIDENCE",
+                evidence_requests=["適用範囲をもう一度確認してください。"],
+            )),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+
+        def fetch_expanded(value, requests):
+            source_view = copy.deepcopy(value)
+            source_view["evidence"] = copy.deepcopy(expanded)
+            return {
+                "evidence": copy.deepcopy(expanded),
+                "context": context_for(source_view),
+            }
+
+        evaluated = self.run_curate(first["candidate"], fetch=fetch_expanded, run_id=992)
+        self.assertEqual(evaluated["candidate"]["revision"], 2)
+        self.assertEqual(self.provider.calls, 2)
+        self.attest(evaluated)
+        final = self.run_curate(
+            evaluated["candidate"], context_for(evaluated["candidate"]), run_id=993,
+        )
+        self.assertEqual(final["state"], "OWNER_REQUIRED")
+        self.assertEqual(final["reason"], "evidence_expansion_limit")
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_evidence_fetch_failure_remains_pending_for_a_later_retry(self):
+        self.provider.responses = [raw_envelope(decision_for(
+            self.candidate, verdict="NEED_EVIDENCE",
+            evidence_requests=["確認した記述に適用範囲が含まれるか調べてください。"],
+        ))]
+        first = self.run_curate()
+        self.attest(first)
+        fetch_calls = []
+
+        def failing_fetch(value, requests):
+            fetch_calls.append((value, requests))
+            raise RuntimeError("fixture source transport detail")
+
+        result = self.run_curate(first["candidate"], fetch=failing_fetch, run_id=995)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["reason"], "evidence_expansion_unavailable")
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["evidence"], 1)
+        self.assertNotIn("fixture source transport detail", canonical(state).decode("utf-8"))
+        repeated = self.run_curate(result["candidate"], fetch=failing_fetch, run_id=996)
+        self.assertEqual(repeated["state"], "RECOVERABLE")
+        self.assertEqual(repeated["reason"], "evidence_expansion_unavailable")
+        _, state = self.store.load()
+        progress = state["candidates"][self.candidate["candidate_id"]]["curation_progress"]
+        self.assertEqual(progress["pending_operation"], "NEED_EVIDENCE")
+        self.assertEqual(len(fetch_calls), 2)
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_quota_exhaustion_never_calls_provider(self):
+        head, state = self.store.load()
+        state["budgets"]["curator"].update({
+            "day_utc": "2026-12-04", "month_utc": "2026-12",
+            "daily": 10, "monthly": 10,
+        })
+        self.store.commit(head, state)
+        result = self.run_curate()
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["reason"], "WAIT_QUOTA")
+        self.assertEqual(self.provider.calls, 0)
+
+    def test_context_bound_to_different_master_never_reserves_or_calls(self):
+        mismatched = {**self.context, "master_sha": "a" * 40}
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        result = self.run_curate(context=mismatched)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["reason"], "context_authority_mismatch")
+        self.assertEqual(self.provider.calls, 0)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 0)
+
+    def test_oversized_prompt_does_not_reserve_or_call_provider(self):
+        oversized = {**self.context, "source_context": [{"text": "x" * 110_000}]}
+        result = self.run_curate(context=oversized)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(result["reason"], "prompt_unavailable")
+        self.assertEqual(self.provider.calls, 0)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 0)
+
+    def test_unvalidated_or_terminal_input_is_not_promoted(self):
+        for state_name in ("DISCOVERED", "REJECTED"):
+            with self.subTest(state=state_name):
+                fresh_store = InMemoryStore()
+                unvalidated = copy.deepcopy(self.candidate)
+                unvalidated["state"] = state_name
+                self.provider.responses = [raw_envelope(decision_for(unvalidated))]
+                result = curate(
+                    unvalidated,
+                    context_for(unvalidated),
+                    fresh_store,
+                    self.provider,
+                    self.fetch_evidence,
+                    self.clock,
+                    {**self.authority, "run_id": 1100, "run_attempt": 1, "job_id": 1101},
+                )
+                self.assertEqual(result["state"], "OWNER_REQUIRED")
+                self.assertEqual(self.provider.calls, 0)
+                _, stored = fresh_store.load()
+                self.assertEqual(stored["candidates"], {})
+
+    def test_terminal_candidate_rerun_never_calls_provider(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate, verdict="REJECT"))]
+        pending = self.run_curate()
+        self.attest(pending)
+        rejected = self.run_curate(pending["candidate"], run_id=1000)
+        self.assertEqual(rejected["state"], "REJECTED")
+        rerun = self.run_curate(rejected["candidate"], run_id=1010)
+        self.assertEqual(rerun["state"], "REJECTED")
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_paid_openrouter_route_is_never_called(self):
+        self.provider.routes = [{
+            "provider": "openrouter", "model": "vendor/paid-model",
+            "max_tokens": 1024,
+        }]
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        result = self.run_curate()
+        self.assertEqual(result["state"], "OWNER_REQUIRED")
+        self.assertEqual(self.provider.calls, 0)
+
+    def test_unavailable_final_confirmation_is_exhausted(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate, verdict="REVISE", revision_or_null=revised)),
+            ValueError("confirmation route unavailable"),
+            ValueError("bounded technical retry also unavailable"),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        second = self.run_curate(first["candidate"], run_id=1020)
+        self.assertEqual(second["state"], "EXHAUSTED")
+        self.assertEqual(self.provider.calls, 3)
+        _, state = self.store.load()
+        self.assertLessEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 4)
+
+    def test_combined_failures_never_exceed_four_reservations(self):
+        expanded = copy.deepcopy(self.candidate["evidence"])
+        expanded.append({
+            "source_id": "official-docs",
+            "source_sha256": self.candidate["source_sha256"],
+            "locator": {
+                "unit": "unicode-codepoint", "start": 35, "end": 47,
+                "excerpt_sha256": "e" * 64,
+            },
+        })
+        expanded_candidate = copy.deepcopy(self.candidate)
+        expanded_candidate["revision"] = 2
+        expanded_candidate["evidence"] = expanded
+        expanded_candidate["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        revised_candidate = copy.deepcopy(expanded_candidate)
+        revised_candidate["revision"] = 3
+        revised_candidate["proposed"]["en"] = "Revised after evidence expansion."
+        revised_candidate["provenance"]["parent_revision_digest"] = revision_digest(expanded_candidate)
+        self.provider.responses = [
+            "not-json",
+            raw_envelope(decision_for(
+                self.candidate, verdict="NEED_EVIDENCE",
+                evidence_requests=["取得した記述の前後にある条件を確認してください。"],
+            )),
+            raw_envelope(decision_for(
+                expanded_candidate, verdict="REVISE", revision_or_null=revised_candidate,
+            )),
+            "not-json-confirmation",
+            "must-not-be-called",
+        ]
+        first = self.run_curate()
+        self.assertEqual(self.provider.calls, 2)
+        self.attest(first)
+
+        def fetch_expanded(value, requests):
+            source_view = copy.deepcopy(value)
+            source_view["evidence"] = copy.deepcopy(expanded)
+            return {
+                "evidence": copy.deepcopy(expanded),
+                "context": context_for(source_view),
+                "source_context": [{"text": "Expanded evidence fixture."}],
+            }
+
+        second = self.run_curate(first["candidate"], fetch=fetch_expanded, run_id=1030)
+        self.assertEqual(self.provider.calls, 3)
+        self.attest(second)
+        third = self.run_curate(
+            second["candidate"], context_for(second["candidate"]),
+            fetch=fetch_expanded, run_id=1040,
+        )
+        self.assertEqual(third["state"], "EXHAUSTED")
+        self.assertEqual(self.provider.calls, 4)
+        _, state = self.store.load()
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 4)
+
+
+class TestClock:
+    def __init__(self):
+        self.instant = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        current = self.instant
+        self.instant += timedelta(seconds=15)
+        return current
+
+
+class MockProvider:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.routes = [{
+            "provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024,
+        }]
+        self.responses = []
+        self.calls = 0
+        self.prompts = []
+        self.on_answer = None
+
+    def answer_items(self, route, prompt):
+        self.calls += 1
+        self.prompts.append(prompt)
+        if self.on_answer is not None:
+            self.on_answer()
+        if not self.responses:
+            raise AssertionError("unexpected provider call")
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class ReceiptEndpoint:
+    def __init__(self):
+        self.issue_number = 77
+        self.repository = "yohi/agent-compass"
+        self.issue = {
+            "number": self.issue_number,
+            "repository": self.repository,
+            "url": f"https://api.github.com/repos/{self.repository}/issues/{self.issue_number}",
+        }
+        self.comments = {}
+        self.runs = {}
+        self.jobs = {}
+        self.logs = {}
+        self.next_comment_id = 1000
+        self.fail_find_comments = False
+
+    def create_comment(self, issue_number, body):
+        comment_id = self.next_comment_id
+        self.next_comment_id += 1
+        comment = {
+            "id": comment_id,
+            "issue_url": self.issue["url"],
+            "user": {"id": 41898282, "login": "github-actions[bot]", "type": "Bot"},
+            "performed_via_github_app": {"id": 15368, "slug": "github-actions"},
+            "created_at": "2026-12-04T12:00:00Z",
+            "updated_at": "2026-12-04T12:00:00Z",
+            "body": body,
+        }
+        self.comments[(issue_number, comment_id)] = comment
+        return copy.deepcopy(comment)
+
+    def get_comment(self, issue_number, comment_id):
+        return copy.deepcopy(self.comments[(issue_number, comment_id)])
+
+    def get_issue(self, issue_number):
+        return copy.deepcopy(self.issue)
+
+    def find_comments(self, issue_number, marker, limit, page=1):
+        if self.fail_find_comments:
+            raise OSError("fixture API unavailable")
+        matches = [
+            copy.deepcopy(row) for (number, _), row in self.comments.items()
+            if number == issue_number and marker in row["body"]
+        ]
+        start = (page - 1) * limit
+        return matches[start:start + limit]
+
+    def attest(self, receipt, pointer, *, step_success=True, marker=True):
+        step_name = "Curate and attest decision"
+        run_id, attempt, job_id = receipt["run_id"], receipt["run_attempt"], receipt["job_id"]
+        self.runs[run_id] = {
+            "id": run_id,
+            "repository": {"full_name": self.repository},
+            "head_repository": {"full_name": self.repository},
+            "head_branch": "master",
+            "head_sha": receipt["master_sha"],
+            "path": receipt["workflow_path"],
+            "workflow_id": 501,
+            "event": "schedule",
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+            "run_attempt": attempt,
+            "status": "completed",
+            "conclusion": "failure",
+        }
+        self.jobs[(run_id, attempt)] = {
+            "total_count": 1,
+            "jobs": [{
+                "id": job_id,
+                "name": "curate",
+                "conclusion": "failure",
+                "steps": [{
+                    "name": step_name,
+                    "conclusion": "success" if step_success else "failure",
+                }],
+            }],
+        }
+        digest = hashlib.sha256(canonical(receipt)).hexdigest()
+        line = (
+            "KNOWLEDGE_DECISION_ATTESTED "
+            f"{receipt['candidate_id']} {receipt['revision_digest']} {receipt['reservation_id']} "
+            f"{pointer['comment_id']} {digest} {run_id} {attempt} {job_id}"
+        )
+        self.logs[(run_id, attempt, job_id, step_name)] = (
+            line + "\n" if marker else "NO_ATTESTATION\n"
+        )
+
+    def get_run(self, run_id):
+        return copy.deepcopy(self.runs[run_id])
+
+    def get_attempt_jobs(self, run_id, attempt):
+        return copy.deepcopy(self.jobs[(run_id, attempt)])
+
+    def get_step_log(self, run_id, attempt, job_id, step_name):
+        return self.logs[(run_id, attempt, job_id, step_name)]
+
+
+def trusted_authority():
+    return {
+        "repository": "yohi/agent-compass",
+        "issue_number": 77,
+        "workflow_id": 501,
+        "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+        "workflow_blob_sha": "f" * 40,
+        "job_name": "curate",
+        "owner_login": "yohi",
+        "bot_login": "github-actions[bot]",
+        "bot_id": 41898282,
+        "github_app_id": 15368,
+        "github_app_slug": "github-actions",
+        "control_epoch": 7,
+        "master_sha": "e" * 40,
+    }
+
+
+def context_for(value):
+    evidence = copy.deepcopy(value["evidence"])
+    return {
+        "verified_evidence": evidence,
+        "evidence_digest": hashlib.sha256(canonical(evidence)).hexdigest(),
+        "context_digest": "c" * 64,
+        "policy_identity": "d" * 64,
+        "master_sha": "e" * 40,
+        "workflow_blob_sha": "f" * 40,
+        "control_epoch": 7,
+        "source_context": [{"text": "Verified fixture evidence."}],
+    }
+
+
+if __name__ == "__main__":
+    unittest.main()

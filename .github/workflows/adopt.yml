@@ -22,7 +22,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: agent-compass-adoption
+  group: agent-compass-knowledge-writer
   cancel-in-progress: false
 jobs:
   adopt:
@@ -36,12 +36,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Prepare selected adoption on existing PR
         env:
           GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_CONTROL_OPERATION: legacy_registration_adoption
+          KNOWLEDGE_CONTROL_MODE: legacy
+          KNOWLEDGE_CONTROL_ENABLED: ${{ inputs.evidence_reviewed }}
+          KNOWLEDGE_CONTROL_EVIDENCE_REVIEWED: ${{ inputs.evidence_reviewed }}
+          KNOWLEDGE_CONTROL_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
           ADOPTION_PR: ${{ inputs.proposal_pr }}

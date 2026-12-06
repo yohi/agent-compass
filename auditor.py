@@ -48,8 +48,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def load_rules(practices):
-    data = json.loads((ROOT / "registry/audit.json").read_text(encoding="utf-8"))
+def load_rules(practices, root=ROOT):
+    data = json.loads((Path(root) / "registry/audit.json").read_text(encoding="utf-8"))
     require(data["schema_version"] == 1, "unsupported audit schema")
     require(type(data["advisory_line_count"]) is int and data["advisory_line_count"] > 0,
             "invalid line threshold")

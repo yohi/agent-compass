@@ -322,8 +322,16 @@ def call_model(model, key, prompt, schema, c):
     require(len(raw) <= c["max_input_bytes"], "input byte bound")
     req = Request(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
                   data=raw, headers={"Content-Type": "application/json", "x-goog-api-key": key}, method="POST")
-    with build_opener(NoRedirect()).open(req, timeout=90) as response:
-        raw = response.read(262145)
+
+    def send_request():
+        with build_opener(NoRedirect()).open(req, timeout=90) as response:
+            return response.read(262145)
+
+    operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
+    if operation != "legacy_maintenance":
+        raise ValueError("legacy_control_denied")
+    import knowledge_pipeline
+    raw = knowledge_pipeline.guard_legacy_effect(operation, send_request)
     require(len(raw) <= 262144, "response size bound")
     return parse_response(raw)
 

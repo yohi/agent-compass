@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: agent-compass-adoption
+  group: agent-compass-knowledge-writer
   cancel-in-progress: false
 jobs:
   adopt:
@@ -28,15 +28,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Prepare and optionally merge one policy-selected candidate
         env:
           GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_CONTROL_OPERATION: legacy_auto_adoption
+          KNOWLEDGE_CONTROL_MODE: legacy
+          KNOWLEDGE_CONTROL_ENABLED: ${{ vars.KNOWLEDGE_ADOPTION_MODE == 'assisted' || vars.KNOWLEDGE_ADOPTION_MODE == 'conservative' }}
+          KNOWLEDGE_CONTROL_TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW: ${{ github.event.workflow_run.name }}
+          KNOWLEDGE_CONTROL_UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          KNOWLEDGE_CONTROL_UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.repository.full_name }}
           KNOWLEDGE_ADOPTION_MODE: ${{ vars.KNOWLEDGE_ADOPTION_MODE }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
           TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          UPSTREAM_RUN_ID: ${{ github.event.workflow_run.id }}
+          UPSTREAM_RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          UPSTREAM_WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          UPSTREAM_EVENT: ${{ github.event.workflow_run.event }}
+          UPSTREAM_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          UPSTREAM_REPOSITORY: ${{ github.event.workflow_run.repository.full_name }}
           UPSTREAM_BRANCH: ${{ github.event.workflow_run.head_branch }}
           UPSTREAM_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           UPSTREAM_CONCLUSION: ${{ github.event.workflow_run.conclusion }}

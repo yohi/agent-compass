@@ -5,17 +5,19 @@ import json
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from pathlib import Path
 import sys
+import knowledge_changelog
 
 BASE = "https://yohi.github.io/agent-compass/"
-MAX = 4 * 1024 * 1024
+MAX = knowledge_changelog.MAX_SERIALIZED_BYTES
 ENDPOINTS = ("llms.txt", "llms.ja.txt", "api/v1/targets.json",
              "knowledge/common.md", "knowledge/harnesses/opencode.md",
-             "knowledge/models/kimi-k3.md", "skills/agent-compass/SKILL.md",
-             "skills/agent-compass/references/usage.md",
-             "skills/agent-compass/references/selection-rules.md",
-             "skills/agent-compass/references/evidence-policy.md",
-             "skills/agent-compass-agents-md/SKILL.md", "api/v1/model-selection.json",
-             "skills/agent-compass-model-selection/SKILL.md")
+              "knowledge/models/kimi-k3.md", "skills/agent-compass/SKILL.md",
+              "skills/agent-compass/references/usage.md",
+              "skills/agent-compass/references/selection-rules.md",
+              "skills/agent-compass/references/evidence-policy.md",
+              "skills/agent-compass-agents-md/SKILL.md", "api/v1/model-selection.json",
+              "skills/agent-compass-model-selection/SKILL.md", "changelog.html",
+              "api/v1/changelog.json")
 
 
 class NoRedirect(HTTPRedirectHandler):
