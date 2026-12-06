@@ -196,7 +196,10 @@ class ModelSelectionTests(unittest.TestCase):
         self.assertEqual(result["as_of"], AS_OF)
 
     def test_v1_compatibility_fixtures_stay_pre_v2_inputs(self):
-        fixture = legacy_v1(m.load())
+        fixture = json.loads(
+            (m.ROOT / "tests/fixtures/model-selection-v1.json")
+            .read_text(encoding="utf-8")
+        )
         self.assertEqual(fixture["schema_version"], 1)
         for source in fixture["sources"]:
             self.assertNotIn("verification_state", source)

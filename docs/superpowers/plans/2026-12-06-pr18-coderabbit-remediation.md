@@ -184,7 +184,7 @@ Run: `python3 -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v &&
 
 Expected: all named test modules and the complete unittest suite pass.
 
-- [ ] **Step 9: Commit Task 3.**
+- [x] **Step 9: Commit Task 3.**
 
 Commit: `git add knowledge_batch.py knowledge_pipeline.py compass.py auto_adoption.py advisory.py tests/test_knowledge_batch.py tests/test_knowledge_pipeline.py tests/test_knowledge_cutover.py tests/test_auto_adoption.py tests/test_advisory.py && git commit -m "fix: reconcile batches and fenced writer effects safely"`
 
@@ -241,7 +241,7 @@ Run: `python3 -m unittest discover -s tests -p 'test_knowledge_changelog.py' -v 
 
 Expected: all focused modules pass; generated changelog test fixtures remain at or below 4 MiB.
 
-- [ ] **Step 10: Run full verification and commit Task 4.**
+- [x] **Step 10: Run full verification and commit Task 4.**
 
 Run: `python3 compass.py validate && python3 compass.py render --check && python3 -m unittest discover -s tests -v && node --check web/changelog.js && node --test tests/*.cjs && git diff --check`
 

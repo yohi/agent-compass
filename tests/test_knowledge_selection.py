@@ -1,7 +1,9 @@
 import copy
 import hashlib
 import json
+from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import knowledge_domains
 import knowledge_batch
@@ -16,20 +18,10 @@ CONTENT_SHA = hashlib.sha256(CONTENT.encode("utf-8")).hexdigest()
 
 
 def v1_data():
-    value = copy.deepcopy(model_selection.load())
-    value["schema_version"] = 1
-    for row in value["sources"]:
-        for field in (
-            "verification_state", "last_attempt_at", "last_error",
-            "trust_anchor_id", "observed_link",
-        ):
-            row.pop(field, None)
-    for row in value["evidence"]:
-        for field in (
-            "state", "state_reason", "source_sha256", "evidence_locator",
-        ):
-            row.pop(field, None)
-    return value
+    return json.loads(
+        (Path(__file__).parent / "fixtures/model-selection-v1.json")
+        .read_text(encoding="utf-8")
+    )
 
 
 def verified_evidence(source, row, *, inspected=TODAY, expires="2027-02-27"):
@@ -754,6 +746,25 @@ class KnowledgeSelectionTests(unittest.TestCase):
             self.assertIsNone(new["source_sha256"])
             self.assertIsNone(new["evidence_locator"])
         self.assertEqual(model_selection.validate(migrated), migrated)
+
+    def test_v1_compatibility_fixture_is_independent_of_live_registry(self):
+        live_registry = copy.deepcopy(model_selection.load())
+        added_source = copy.deepcopy(live_registry["sources"][0])
+        added_source["id"] = "future-source"
+        live_registry["sources"].append(added_source)
+        added_evidence = copy.deepcopy(live_registry["evidence"][0])
+        added_evidence["id"] = "MS-FUTURE"
+        live_registry["evidence"].append(added_evidence)
+
+        with patch.object(model_selection, "load", return_value=live_registry):
+            fixture = v1_data()
+
+        self.assertEqual(
+            [row["id"] for row in fixture["sources"]],
+            ["openai-selection", "anthropic-selection", "kimi-k27-card",
+             "kimi-k3-card", "glm5-card"],
+        )
+        self.assertEqual(len(fixture["evidence"]), 12)
 
     def test_v2_active_evidence_requires_matching_hash_locator_and_dates(self):
         migrated = model_selection.migrate_v1(self.legacy)
