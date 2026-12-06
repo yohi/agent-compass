@@ -534,6 +534,73 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(calls[0], ("fetch", "fixture-source", "2026-12-05"))
         self.assertEqual(calls[1], ("maintain", "SUPPRESS"))
 
+    def test_run_requeues_persisted_recoverable_candidate_without_discovery(self):
+        candidate = make_candidate()
+        candidate["state"] = "RECOVERABLE"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        store = CountingStore(state)
+        endpoint = PipelineEndpoint()
+        calls = []
+
+        result = knowledge_pipeline.run(
+            "assisted",
+            store,
+            {
+                "discover_candidates": lambda *_: [],
+                "curate": lambda value, *_: calls.append(value["candidate_id"])
+                    or {"state": "WAIT_QUOTA", "candidate": value},
+            },
+            endpoint,
+            Clock(),
+        )
+
+        self.assertEqual(calls, [candidate["candidate_id"]])
+        self.assertEqual(result["held_candidate_ids"], [candidate["candidate_id"]])
+
+    def test_run_accepts_authenticated_receipt_from_prior_invocation(self):
+        candidate = make_candidate()
+        candidate["state"] = "RECOVERABLE"
+        context = make_context(candidate)
+        context["candidate_contexts"] = {
+            candidate["candidate_id"]: copy.deepcopy(context),
+        }
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        store = CountingStore(state)
+        endpoint = PipelineEndpoint()
+        endpoint.snapshot["context"] = copy.deepcopy(context)
+        endpoint.runtime["run_id"] = 202
+        prior_result = make_curator_result(candidate, context)
+        authentication = []
+
+        def authenticate_prior(pointer, bound_candidate, receipt_context, _endpoint, authority):
+            authentication.append((receipt_context, authority))
+            self.assertEqual(bound_candidate["candidate_id"], candidate["candidate_id"])
+            self.assertEqual(pointer, prior_result["pointer"])
+            return prior_result["decision"]
+
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_prior,
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "discover_candidates": lambda *_: [],
+                    "curate": lambda *_: copy.deepcopy(prior_result),
+                },
+                endpoint,
+                Clock(),
+            )
+
+        self.assertEqual(result["ready_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(authentication[0][0]["reservation_id"], "2" * 64)
+        self.assertEqual(authentication[0][1]["run_id"], 101)
+        self.assertEqual(authentication[0][1]["run_attempt"], 1)
+        self.assertEqual(authentication[0][1]["job_id"], 102)
+
     def test_authenticated_maintenance_receipt_is_summarized_and_batched(self):
         endpoint = PipelineEndpoint(sources=[source("fixture-source")])
         endpoint.snapshot["context"]["practices"] = {}

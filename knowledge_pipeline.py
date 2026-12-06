@@ -935,9 +935,6 @@ def _candidate_result(candidate, result, context, runtime, endpoint, authority):
         and decision.get("workflow_blob_sha") == context.get("workflow_blob_sha")
         and decision.get("control_epoch") == context.get("control_epoch")
         and decision.get("repository") == REPOSITORY
-        and decision.get("run_id") == runtime.get("run_id")
-        and decision.get("run_attempt") == runtime.get("run_attempt")
-        and decision.get("job_id") == runtime.get("job_id")
         and set(pointer) == {"issue_number", "comment_id", "receipt_sha256"}
         and type(pointer.get("issue_number")) is int and pointer["issue_number"] > 0
         and type(pointer.get("comment_id")) is int and pointer["comment_id"] > 0
@@ -947,9 +944,19 @@ def _candidate_result(candidate, result, context, runtime, endpoint, authority):
     )
     if not structurally_valid or not isinstance(authority, dict):
         return False
+    issuer = {
+        field: decision.get(field)
+        for field in ("run_id", "run_attempt", "job_id")
+    }
+    if any(type(value) is not int or value <= 0 for value in issuer.values()):
+        return False
+    receipt_authority = deepcopy(authority)
+    receipt_authority.update(issuer)
+    receipt_context = deepcopy(context)
+    receipt_context["reservation_id"] = decision.get("reservation_id")
     try:
         authenticated = knowledge_state.authenticate_receipt(
-            pointer, value, context, endpoint, authority,
+            pointer, value, receipt_context, endpoint, receipt_authority,
         )
     except Exception:
         return False
@@ -1213,6 +1220,12 @@ def run(mode, store, providers, endpoint, clock):
         return result
 
     work = []
+    if state is not None:
+        work.extend(
+            deepcopy(candidate)
+            for candidate in state["candidates"].values()
+            if isinstance(candidate, dict) and candidate.get("state") == "RECOVERABLE"
+        )
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
