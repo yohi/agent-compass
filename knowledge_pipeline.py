@@ -688,26 +688,25 @@ def drain_writer_runs(
 
     Canceled-but-unreconciled runs stay obligations until their effects are
     proven reconciled, even after they disappear from writer-group listings;
-    callers durably round-trip ``obligations`` through ``KnowledgeState``.
+    a durable state store is mandatory before cancellation can begin.
     """
     if owner != "yohi" or actor != owner or triggering_actor != owner:
         return {"status": "DENIED", "runs": [], "obligations": {}}
+    if store is None:
+        return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
     state_head = None
     state = None
-    if store is not None:
-        try:
-            state_head, state = store.load()
-            persisted = state.get("drain_obligations", {})
-        except Exception:
-            return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
-        if obligations is not None and obligations != persisted:
-            return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": persisted}
-        obligations = persisted
+    try:
+        state_head, state = store.load()
+        persisted = state.get("drain_obligations", {})
+    except Exception:
+        return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
+    if obligations is not None and obligations != persisted:
+        return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": persisted}
+    obligations = persisted
 
     def save_obligations(value):
         nonlocal state_head, state
-        if store is None:
-            return True
         try:
             state_head, state = store.load()
             state["drain_obligations"] = deepcopy(value)
@@ -1275,10 +1274,22 @@ def run(mode, store, providers, endpoint, clock):
 
     work = []
     if state is not None:
+        batched_candidate_ids = {
+            item.get("candidate_id")
+            for batch in state.get("batches", {}).values()
+            if isinstance(batch, dict) and batch.get("status") == "BATCHED"
+            and isinstance(batch.get("items"), list)
+            for item in batch["items"]
+            if isinstance(item, dict) and isinstance(item.get("candidate_id"), str)
+        }
         work.extend(
             deepcopy(candidate)
             for candidate in state["candidates"].values()
-            if isinstance(candidate, dict) and candidate.get("state") == "RECOVERABLE"
+            if isinstance(candidate, dict) and (
+                candidate.get("state") == "RECOVERABLE"
+                or candidate.get("state") == "BATCHED"
+                and candidate.get("candidate_id") in batched_candidate_ids
+            )
         )
     curated_results = {}
     maintenance_observations = {}
@@ -1443,6 +1454,12 @@ def run(mode, store, providers, endpoint, clock):
             result["quota_holds"] += 1
             result["held_candidate_ids"].append(ident)
             continue
+        if isinstance(candidate, dict) and candidate.get("state") == "BATCHED" \
+                and isinstance(curated, dict) and curated.get("authenticated") is True \
+                and isinstance(curated.get("candidate"), dict):
+            curated = deepcopy(curated)
+            curated["state"] = "CURATED"
+            curated["candidate"]["state"] = "CURATED"
         receipt_authority = _receipt_authority(
             providers, endpoint, control, runtime,
         )

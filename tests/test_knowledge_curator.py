@@ -146,6 +146,22 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(len(sends), 1)
         self.assertGreaterEqual(sends[0], 115.0)
 
+    def test_batched_candidate_without_receipt_is_held_without_inference(self):
+        batched = copy.deepcopy(self.candidate)
+        batched["state"] = "BATCHED"
+        state = empty_state()
+        state["candidates"][batched["candidate_id"]] = batched
+        self.store = InMemoryStore(state)
+
+        result = self.run_curate(batched)
+
+        self.assertEqual(result["state"], "BATCHED")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(
+            self.store.load()[1]["candidates"][batched["candidate_id"]]["state"],
+            "BATCHED",
+        )
+
     def fetch_evidence(self, value, requests):
         self.fetch_calls.append((copy.deepcopy(value), list(requests)))
         return {

@@ -479,6 +479,74 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(store.commit_calls, 0)
 
+    def test_saved_batched_candidate_resumes_without_discovery_or_duplicate_pr(self):
+        candidate = make_candidate()
+        candidate["state"] = "CURATED"
+        context = make_context(candidate)
+        context["candidate_contexts"] = {
+            candidate["candidate_id"]: copy.deepcopy(context),
+        }
+        receipt = make_curator_result(candidate, context)
+        context["receipts"] = {candidate["candidate_id"]: copy.deepcopy(receipt)}
+        plan = knowledge_batch._validate_plan(
+            knowledge_batch.plan_batch([candidate], context),
+        )
+
+        stored_candidate = copy.deepcopy(candidate)
+        stored_candidate["state"] = "BATCHED"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = stored_candidate
+        state["batches"][plan["batch_id"]] = knowledge_batch._stored_batch(
+            plan, "BATCHED",
+        )
+        store = CountingStore(state)
+        endpoint = BatchPipelineEndpoint(context, store)
+        branch = f"knowledge-batches/{plan['batch_id']}"
+        prepared = {
+            "batch_id": plan["batch_id"],
+            "base": plan["base"],
+            "branch": branch,
+            "head": "b" * 40,
+            "pr_number": 71,
+            "expected_tree": plan["expected_tree"],
+            "files": copy.deepcopy(plan["files"]),
+        }
+        endpoint.created[plan["batch_id"]] = copy.deepcopy(prepared)
+        endpoint.current_batch_head = prepared["head"]
+        create_calls = []
+        original_create = endpoint.create_batch
+
+        def count_create(*args):
+            create_calls.append(args[0])
+            return original_create(*args)
+
+        endpoint.create_batch = count_create
+        curate_calls = []
+
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "discover_candidates": lambda *_: self.fail(
+                        "saved batch recovery must not rediscover",
+                    ),
+                    "curate": lambda *_: curate_calls.append(candidate["candidate_id"])
+                        or copy.deepcopy(receipt),
+                },
+                endpoint,
+                Clock(),
+            )
+
+        self.assertEqual(result["status"], "BATCH_PREPARED")
+        self.assertEqual(result["batch_id"], plan["batch_id"])
+        self.assertEqual(curate_calls, [candidate["candidate_id"]])
+        self.assertEqual(create_calls, [])
+        self.assertEqual(endpoint.created[plan["batch_id"]], prepared)
+
     def test_state_ref_update_is_fenced_after_commit_creation(self):
         endpoint = FencedGitEndpoint()
         backend = GitStateBackend(endpoint)

@@ -839,6 +839,8 @@ class KnowledgeCutoverTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_drain_keeps_canceled_runs_obligations_across_calls(self):
+        import knowledge_state
+
         class Runs:
             def __init__(self):
                 self.rows = [
@@ -871,8 +873,10 @@ class KnowledgeCutoverTests(unittest.TestCase):
                 return {"status": "RECONCILED", "run_id": run_id}
 
         endpoint = Runs()
+        store = knowledge_state.InMemoryStore()
         first = knowledge_pipeline.drain_writer_runs(
             endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            store=store,
         )
 
         self.assertEqual(first["status"], "RECONCILIATION_REQUIRED", first)
@@ -885,7 +889,7 @@ class KnowledgeCutoverTests(unittest.TestCase):
 
         second = knowledge_pipeline.drain_writer_runs(
             endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
-            obligations=first["obligations"],
+            obligations=first["obligations"], store=store,
         )
 
         self.assertEqual(second["status"], "DRAINED", second)
@@ -936,7 +940,32 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(second["obligations"], {})
         self.assertEqual(endpoint.store.load()[1]["drain_obligations"], {})
 
+    def test_drain_fails_closed_before_cancel_when_no_durable_store_is_given(self):
+        class Runs:
+            def __init__(self):
+                self.cancelled = []
+
+            def list_writer_runs(self, _group):
+                return [{"id": 42, "status": "in_progress", "workflow_id": 402}]
+
+            def cancel_run(self, run_id):
+                self.cancelled.append(run_id)
+
+        endpoint = Runs()
+
+        result = knowledge_pipeline.drain_writer_runs(
+            endpoint,
+            owner="yohi",
+            actor="yohi",
+            triggering_actor="yohi",
+        )
+
+        self.assertEqual(result["status"], "DRAIN_REQUIRED")
+        self.assertEqual(endpoint.cancelled, [])
+
     def test_active_and_queued_runs_are_drained_before_rollback(self):
+        import knowledge_state
+
         class Runs:
             def __init__(self):
                 self.rows = [
@@ -963,8 +992,10 @@ class KnowledgeCutoverTests(unittest.TestCase):
                 return {"status": "RECONCILED", "run_id": run_id}
 
         endpoint = Runs()
+        store = knowledge_state.InMemoryStore()
         result = knowledge_pipeline.drain_writer_runs(
             endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            store=store,
         )
         self.assertEqual(endpoint.assert_group, WRITER_GROUP)
         self.assertEqual(endpoint.cancelled, [11, 12])
@@ -1012,8 +1043,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
                 return {"status": "RECONCILED", "run_id": run_id}
 
         endpoint = Runs()
+        import knowledge_state
+
         result = knowledge_pipeline.drain_writer_runs(
             endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            store=knowledge_state.InMemoryStore(),
         )
 
         expected_groups = {
