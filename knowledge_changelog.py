@@ -20,6 +20,7 @@ REGISTRY_FILES = (
 MAX_COMMITS = 5000
 MAX_ENTRIES = 10000
 MAX_BLOB_BYTES = 16 * 1024 * 1024
+MAX_SERIALIZED_BYTES = 4 * 1024 * 1024
 MAX_TEXT = 1200
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 COMMIT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
@@ -34,16 +35,17 @@ INSPECTION_FIELDS = {
     "checked", "inspected", "reviewed", "expires", "last_attempt_at", "last_error",
 }
 WITHDRAWN_STATES = {"WITHDRAWN"}
-RETIRED_STATES = {"DEPRECATED", "RETIRED"}
+RETIRED_STATES = {"DEPRECATED", "RETIRED", "SUPERSEDED"}
 SELECTION_PUBLIC_FIELDS = {
     "selection_task": {"id", "ja", "en"},
     "selection_model": {"id", "family", "name"},
     "selection_source": {
         "id", "publisher", "url", "model_ids", "kind", "inspected", "expires",
+        "verification_state",
     },
     "selection_evidence": {
         "id", "source", "model", "tasks", "kind", "locator", "ja", "en",
-        "effort", "limitations", "reviewed",
+        "effort", "limitations", "reviewed", "state", "state_reason",
     },
     "selection_benchmark": {
         "id", "publisher", "url", "kind", "version", "inspected", "license",
@@ -550,6 +552,7 @@ def history(repo_path, head, strict=True):
                 raise ValueError("first-parent history has a missing parent")
 
     entries = []
+    latest_knowledge_commit = None
     if rows:
         oldest_commit = rows[-1][0]
         try:
@@ -618,6 +621,8 @@ def history(repo_path, head, strict=True):
                         change_type = _change_type(actual_type, before, after)
                         changes.append((actual_type, ident, change_type, before, after))
                 timestamp = _commit_utc(repo, commit)
+                if changes:
+                    latest_knowledge_commit = commit
                 for actual_type, ident, change_type, before, after in changes:
                     entries.append(_entry(
                         repo, commit, parents, timestamp, actual_type, ident,
@@ -670,15 +675,16 @@ def history(repo_path, head, strict=True):
         ]
     entries.sort(key=_date_sort, reverse=True)
     knowledge = [entry for entry in entries if entry["timeline"] == "knowledge"]
-    latest = max(
-        (entry["commit_utc"] for entry in knowledge),
-        default=None,
-    )
+    latest_entries = [
+        entry for entry in knowledge
+        if entry["commit"] == latest_knowledge_commit
+    ]
+    latest = latest_entries[0]["commit_utc"] if latest_entries else None
     latest_summary = _summary_counts([
-        entry for entry in knowledge if entry["commit_utc"] == latest
-    ]) if latest is not None else None
+        entry for entry in latest_entries
+    ]) if latest_entries else None
     software_count = sum(entry["timeline"] == "software" for entry in entries)
-    return {
+    result = {
         "schema_version": 1,
         "history_complete": not incomplete,
         "entries": entries,
@@ -690,6 +696,35 @@ def history(repo_path, head, strict=True):
             "by_change_type": dict(sorted(change_counts.items())),
         },
     }
+    def encoded_size():
+        return len((json.dumps(
+            result, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ) + "\n").encode("utf-8"))
+
+    if encoded_size() > MAX_SERIALIZED_BYTES:
+        if strict:
+            raise ValueError("serialized knowledge changelog exceeds the portal byte bound")
+        result["history_complete"] = False
+        while result["entries"] and encoded_size() > MAX_SERIALIZED_BYTES:
+            result["entries"].pop()
+        retained_knowledge = [
+            entry for entry in result["entries"] if entry["timeline"] == "knowledge"
+        ]
+        retained_software = len(result["entries"]) - len(retained_knowledge)
+        counts = {}
+        for entry in retained_knowledge:
+            counts[entry["change_type"]] = counts.get(entry["change_type"], 0) + 1
+        result["counts"] = {
+            "knowledge": len(retained_knowledge),
+            "software": retained_software,
+            "by_change_type": dict(sorted(counts.items())),
+        }
+        if not any(entry["commit"] == latest_knowledge_commit for entry in retained_knowledge):
+            result["latest_knowledge_update"] = None
+            result["latest_change_summary"] = None
+        while encoded_size() > MAX_SERIALIZED_BYTES:
+            raise ValueError("serialized changelog metadata exceeds the portal byte bound")
+    return result
 
 
 def snapshot_metadata(history_data, registry_sha256, selection_sha256, head):
@@ -698,7 +733,9 @@ def snapshot_metadata(history_data, registry_sha256, selection_sha256, head):
         raise ValueError("invalid registry digest")
     if not isinstance(selection_sha256, str) or not SHA256.fullmatch(selection_sha256):
         raise ValueError("invalid model-selection digest")
-    if not isinstance(head, str) or not COMMIT_SHA.fullmatch(head):
+    if head is not None and (
+        not isinstance(head, str) or not COMMIT_SHA.fullmatch(head)
+    ):
         raise ValueError("invalid source commit")
     if not isinstance(history_data, dict) or history_data.get("schema_version") != 1:
         raise ValueError("invalid knowledge history")

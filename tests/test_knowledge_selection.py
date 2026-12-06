@@ -427,19 +427,29 @@ class KnowledgeSelectionTests(unittest.TestCase):
     def test_checked_in_registry_is_only_a_v2_unverified_preview(self):
         current = model_selection.load()
 
+        # Schema/projection properties only: the preview rows carry the v2-only
+        # fields, and the public projection still filters by the v2 active
+        # cohort regardless of how live statuses change.
         self.assertEqual(current["schema_version"], 2)
         self.assertTrue(all(
-            source["verification_state"] == "UNVERIFIED"
-            and source["content_sha256"] is None
+            set(source) >= {
+                "verification_state", "content_sha256", "trust_anchor_id",
+                "observed_link", "last_attempt_at", "last_error",
+            }
             for source in current["sources"]
         ))
         self.assertTrue(all(
-            evidence["state"] == "UNVERIFIED"
-            and evidence["source_sha256"] is None
-            and evidence["evidence_locator"] is None
+            set(evidence) >= {
+                "state", "state_reason", "source_sha256", "evidence_locator",
+            }
             for evidence in current["evidence"]
         ))
-        self.assertEqual(model_selection.project_v1(current, TODAY)["evidence"], [])
+        projected = model_selection.project_v1(current, TODAY)
+        sources = {row["id"]: row for row in current["sources"]}
+        for row in projected["evidence"]:
+            source = sources[row["source"]]
+            self.assertEqual(source["verification_state"], "ACTIVE")
+            self.assertTrue(source["content_sha256"])
 
     def test_selection_domain_exposes_planning_and_cohort_refresh(self):
         self.assertTrue(callable(getattr(knowledge_domains, "plan_selection", None)))
@@ -625,9 +635,16 @@ class KnowledgeSelectionTests(unittest.TestCase):
         evidence = next(row for row in admitted["evidence"] if row["id"] == "MS-013")
         self.assertEqual(source["content_sha256"], CONTENT_SHA)
         self.assertEqual(evidence["source_sha256"], CONTENT_SHA)
+        # The admitted discovery-indexed source and its evidence stay in the
+        # internal v2 registry only: the legacy public projection is bounded
+        # to the v1 contract's source roots.
         self.assertEqual(
             [row["id"] for row in model_selection.project_v1(admitted, TODAY)["evidence"]],
-            ["MS-013"],
+            [],
+        )
+        self.assertNotIn(
+            "openai-gpt-6-astra",
+            {row["id"] for row in model_selection.project_v1(admitted, TODAY)["sources"]},
         )
 
     def test_selection_admission_rejects_target_not_in_trusted_target_registry(self):

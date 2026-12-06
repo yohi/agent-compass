@@ -32,20 +32,39 @@ def bundle_name(harness, model, framework, language):
     return "__".join(parts) + ".json"
 
 
+def attribution_commit(repo=ROOT):
+    """Return HEAD only when all registry inputs exactly match its tree."""
+    dirty = subprocess.run(
+        ["git", "-C", str(repo), "status", "--porcelain", "--untracked-files=all",
+         "--", "registry"],
+        check=True, capture_output=True, text=True,
+    ).stdout
+    if dirty:
+        return None
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
+        check=True, capture_output=True, text=True,
+    )
+    return result.stdout.strip()
+
+
 def build(output, *, today_utc=None, strict_history=True):
     sources, targets, practices = compass.load_registry()
     data = generator.load_generation(targets, practices)
     rules = auditor.load_rules(practices)
     selection = model_selection.snapshot(model_selection.load(), today_utc)
-    source_commit = subprocess.run(
+    source_commit = attribution_commit()
+    if source_commit is None and strict_history:
+        raise ValueError("strict public build requires registry data from an exact Git tree")
+    history_head = subprocess.run(
         ["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD^{commit}"],
-        check=True,
-        capture_output=True,
-        text=True,
+        check=True, capture_output=True, text=True,
     ).stdout.strip()
     changelog = knowledge_changelog.history(
-        ROOT, source_commit, strict=strict_history,
+        ROOT, history_head, strict=strict_history and source_commit is not None,
     )
+    if source_commit is None:
+        changelog["history_complete"] = False
     output = Path(output)
     # Exclusive directory creation. No cleanup or overwrite of arbitrary paths.
     output.mkdir(exist_ok=False)

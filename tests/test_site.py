@@ -4,11 +4,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import build_site
 import compass
 import generator
-
 
 class SiteTests(unittest.TestCase):
     def test_public_build_and_generator_identity(self):
@@ -108,6 +108,40 @@ class SiteTests(unittest.TestCase):
     def test_invalid_profile_path(self):
         with self.assertRaises(ValueError):
             build_site.bundle_name("../bad", None, None, "ja")
+
+    def test_source_commit_refuses_a_dirty_registry_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "registry").mkdir(parents=True)
+            for args in (["init", "-q"], ["config", "user.email", "t@invalid"],
+                         ["config", "user.name", "T"]):
+                subprocess.run(["git", "-C", str(repo), *args], check=True)
+            (repo / "registry" / "sources.json").write_text("[]\n")
+            subprocess.run(["git", "-C", str(repo), "add", "registry/sources.json"],
+                           check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"],
+                           env={"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@invalid",
+                                "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@invalid"},
+                           cwd=repo, check=True)
+            clean = build_site.attribution_commit(repo)
+            self.assertIsNotNone(clean)
+            (repo / "registry" / "sources.json").write_text("[{}]\n")
+            # A modified registry file is no longer the committed tree.
+            self.assertIsNone(build_site.attribution_commit(repo))
+
+    def test_strict_build_refuses_dirty_registry_attribution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(build_site, "attribution_commit", return_value=None):
+                with self.assertRaises(ValueError):
+                    build_site.build(Path(tmp) / "strict")
+            dest = Path(tmp) / "preview"
+            with patch.object(build_site, "attribution_commit", return_value=None):
+                metadata = build_site.build(dest, strict_history=False)
+            published = json.loads((dest / "data.json").read_text(encoding="utf-8"))
+            # The preview publishes without claiming any commit identity.
+            self.assertIsNone(metadata["source_commit"])
+            self.assertIsNone(published["source_commit"])
+            self.assertFalse(metadata["knowledge_history_complete"])
 
 
 if __name__ == "__main__":

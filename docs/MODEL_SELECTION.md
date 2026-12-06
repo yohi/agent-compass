@@ -17,10 +17,21 @@ registry migration or an authorization to publish recommendations.
 
 Public consumers retain the exact v1 shape at
 `api/v1/model-selection.json`. The shared Python projection removes v2-only
-fields, sets public source hashes to null, and includes evidence only when the
-source and evidence are `ACTIVE`, their hashes match, the review dates match,
-and the evidence is within its inspection/expiry window. As a result, the
-checked-in preview currently produces no public evidence.
+fields, sets public source hashes to null, and publishes only sources that
+still satisfy the exact legacy v1 approved-source identity and scope. Evidence
+is included only when it belongs to one of those published sources and, for v2
+input, the source and evidence are `ACTIVE`, their hashes match, the review
+dates match, and the evidence is within its inspection/expiry window.
+Discovery-indexed sources remain internal until the public v1 contract is
+explicitly extended. As a result, the checked-in preview currently produces
+no public evidence.
+
+The static API is an evidence-backed candidate list, not a complete
+constraint-aware decision. A known model can remain in the catalog while its
+evidence is expired or withheld; that does not make it a recommendation.
+`CONDITIONAL` is only a source-supported starting candidate. The caller must
+still establish availability, provider/harness compatibility, required
+features, access permissions, and budget before selecting it.
 
 ## Evidence and maintenance
 
@@ -42,6 +53,10 @@ checked-in preview currently produces no public evidence.
 - Changed, unavailable, withdrawn, conflicting, or unsupported evidence is
   withheld. Missing prior admission proof requires suppression; restoring a
   recommendation requires independent authenticated re-admission.
+- Withheld evidence can remain in an already published static snapshot until
+  an authorized suppression is committed and the portal is rebuilt. A
+  suppression candidate or failed fetch is not itself evidence of publication
+  having changed; do not rely on publication lag as continued authorization.
 - The public projection and browser fail closed for unknown or inactive
   evidence. `CONDITIONAL` means only a source-supported starting candidate,
   not measured quality, compatibility, availability, or authorization.

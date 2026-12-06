@@ -156,29 +156,29 @@ Commit: `git add knowledge_domains.py knowledge_policy.py tests/test_knowledge_d
 - The internal merge-to-resume path preserves the already-authorized runtime while still re-reading live control and pinning the verified merge commit.
 - Durable drain obligations are stored in a bounded `KnowledgeState.drain_obligations` map keyed by decimal run ID and containing exactly `run_id` and `workflow_id`.
 
-- [ ] **Step 1: Add failing batch/pipeline tests.** Cover: mixed independent candidate types validate in separate components; saved `BATCHED` work is retried without new candidates and reuses an existing branch/PR; authorized runtime reaches `resume`; receipt recovery carries its durable reservation and issuer identity; canceled run IDs remain obligations across calls; `store.load()` failure is candidate-local; exceptions after an external effect still run post-effect control checks; terminal `MERGED`/`PUBLISHED` rows cannot return to `PREPARED`; receipt endpoint B writes a receipt while live control continues to be read from control endpoint A; already-published merge M can be checked read-only after master advances to N, without dispatching M against N.
-- [ ] **Step 2: Run batch/pipeline tests to verify RED.**
+- [x] **Step 1: Add failing batch/pipeline tests.** Cover: mixed independent candidate types validate in separate components; saved `BATCHED` work is retried without new candidates and reuses an existing branch/PR; authorized runtime reaches `resume`; receipt recovery carries its durable reservation and issuer identity; canceled run IDs remain obligations across calls; `store.load()` failure is candidate-local; exceptions after an external effect still run post-effect control checks; terminal `MERGED`/`PUBLISHED` rows cannot return to `PREPARED`; receipt endpoint B writes a receipt while live control continues to be read from control endpoint A; already-published merge M can be checked read-only after master advances to N, without dispatching M against N.
+- [x] **Step 2: Run batch/pipeline tests to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_batch.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v`
 
 Expected: the new mixed-component, retry, runtime, and read-only reconciliation cases fail against current code.
 
-- [ ] **Step 3: Implement batch and pipeline recovery.** Reuse exact batch identity and verified plan, re-read existing refs/PR before creating, propagate the authorized runtime, preserve receipt bindings, persist drain obligations, and isolate candidate read/update/save failures without swallowing unrelated errors.
-- [ ] **Step 4: Run batch/pipeline tests to verify GREEN.**
+- [x] **Step 3: Implement batch and pipeline recovery.** Reuse exact batch identity and verified plan, re-read existing refs/PR before creating, propagate the authorized runtime, preserve receipt bindings, persist drain obligations, and isolate candidate read/update/save failures without swallowing unrelated errors.
+- [x] **Step 4: Run batch/pipeline tests to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_batch.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v`
 
 Expected: both modules pass and existing exact-merge/manifest checks remain fail-closed.
 
-- [ ] **Step 5: Add failing fence/auto-adoption/advisory tests.** Cover: a verified legacy merge from A to M may complete its exact merge/tree reconciliation and dispatch only M; unrelated master or epoch changes remain denied; response-uncertain side effects remain `RECONCILE_REQUIRED`; the upstream workflow test checks all six env-key/event-value pairs; retain strict exact `run_attempt` proof in code; receipt-digest mismatch alone holds an otherwise-acceptable candidate; policy-identity mismatch alone holds a candidate with an unchanged valid receipt; advisory response body is bounded-read and closed before the post-effect fence exits.
-- [ ] **Step 6: Run cutover, auto-adoption, and advisory tests to verify RED.**
+- [x] **Step 5: Add failing fence/auto-adoption/advisory tests.** Cover: a verified legacy merge from A to M may complete its exact merge/tree reconciliation and dispatch only M; unrelated master or epoch changes remain denied; response-uncertain side effects remain `RECONCILE_REQUIRED`; the upstream workflow test checks all six env-key/event-value pairs; retain strict exact `run_attempt` proof in code; receipt-digest mismatch alone holds an otherwise-acceptable candidate; policy-identity mismatch alone holds a candidate with an unchanged valid receipt; advisory response body is bounded-read and closed before the post-effect fence exits.
+- [x] **Step 6: Run cutover, auto-adoption, and advisory tests to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v && python3 -m unittest discover -s tests -p 'test_auto_adoption.py' -v && python3 -m unittest discover -s tests -p 'test_advisory.py' -v`
 
 Expected: the new fence, uncertain-effect, explicit environment-mapping, receipt-binding, and response-close tests fail where current code/test coverage is incomplete.
 
-- [ ] **Step 7: Implement narrowly-scoped post-merge reconciliation and fence checks.** Do not weaken general master-advance detection or exact run-attempt checks; only the authenticated merge result may advance the local publication authority to M.
-- [ ] **Step 8: Run cutover, auto-adoption, and advisory tests, then the full Python suite.**
+- [x] **Step 7: Implement narrowly-scoped post-merge reconciliation and fence checks.** Do not weaken general master-advance detection or exact run-attempt checks; only the authenticated merge result may advance the local publication authority to M.
+- [x] **Step 8: Run cutover, auto-adoption, and advisory tests, then the full Python suite.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v && python3 -m unittest discover -s tests -p 'test_auto_adoption.py' -v && python3 -m unittest discover -s tests -p 'test_advisory.py' -v && python3 -m unittest discover -s tests -v`
 
@@ -212,30 +212,30 @@ Commit: `git add knowledge_batch.py knowledge_pipeline.py compass.py auto_adopti
 - The public page renders software version and a stored status state (`verifying`, `complete`, `incomplete`, or `failed`) on every redraw.
 - A strict public build may identify only the exact Git tree that supplied its registry and changelog data; preview builds must not label dirty working-tree data as HEAD content.
 
-- [ ] **Step 1: Add failing model-selection and fixture tests.** Cover: discovery-only sources are not emitted through the old v1 source/evidence contract; expired evidence for a known model keeps catalog identity but yields no recommendation; target data are read once per validation snapshot; v1 compatibility fixtures are immutable pre-v2 inputs with no v2 hashes; checked-in-registry preview tests assert schema/projection properties rather than mutable row counts/statuses.
-- [ ] **Step 2: Run model-selection tests to verify RED.**
+- [x] **Step 1: Add failing model-selection and fixture tests.** Cover: discovery-only sources are not emitted through the old v1 source/evidence contract; expired evidence for a known model keeps catalog identity but yields no recommendation; target data are read once per validation snapshot; v1 compatibility fixtures are immutable pre-v2 inputs with no v2 hashes; checked-in-registry preview tests assert schema/projection properties rather than mutable row counts/statuses.
+- [x] **Step 2: Run model-selection tests to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_model_selection.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_selection.py' -v`
 
 Expected: the new projection, expired-model, and fixed-fixture assertions fail against current behavior.
 
-- [ ] **Step 3: Implement version-safe projection and fixtures.** Filter v1 sources and evidence together, retain known model catalog data independently of eligible evidence, share one target snapshot, and remove the tests' dependency on live preview row status/count.
-- [ ] **Step 4: Run model-selection tests to verify GREEN.**
+- [x] **Step 3: Implement version-safe projection and fixtures.** Filter v1 sources and evidence together, retain known model catalog data independently of eligible evidence, share one target snapshot, and remove the tests' dependency on live preview row status/count.
+- [x] **Step 4: Run model-selection tests to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_model_selection.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_selection.py' -v`
 
 Expected: both modules pass and existing v1 readers remain compatible.
 
-- [ ] **Step 5: Add failing changelog/build/UI tests.** Cover: `SUPERSEDED` lifecycle labeling; latest summary selected by first-parent commit identity rather than timestamp; nested lifecycle fields explicitly projected; serialized history never exceeds 4 MiB (strict builds fail rather than silently publishing a false-complete history); dirty preview data are not attributed to HEAD; software rows show `entry.version`; language/filter redraw preserves complete, incomplete, and failed status.
-- [ ] **Step 6: Run changelog, site, curator, and Node changelog tests to verify RED.**
+- [x] **Step 5: Add failing changelog/build/UI tests.** Cover: `SUPERSEDED` lifecycle labeling; latest summary selected by first-parent commit identity rather than timestamp; nested lifecycle fields explicitly projected; serialized history never exceeds 4 MiB (strict builds fail rather than silently publishing a false-complete history); dirty preview data are not attributed to HEAD; software rows show `entry.version`; language/filter redraw preserves complete, incomplete, and failed status.
+- [x] **Step 6: Run changelog, site, curator, and Node changelog tests to verify RED.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_changelog.py' -v && python3 -m unittest discover -s tests -p 'test_site.py' -v && node --test tests/test_changelog_web.cjs`
 
 Expected: each new changelog, build, and UI assertion fails for its intended missing behavior.
 
-- [ ] **Step 7: Implement bounded truthful history and UI state.** Preserve public schema and safe field allowlists; enforce the exact serialized-byte limit in generation and portal validation; distinguish dirty previews from exact Git-tree builds; keep filters/language presentation derived from stored fetch state.
-- [ ] **Step 8: Update model-selection and callback documentation.** State that static API rows are evidence-backed candidates, not constraint-aware final decisions; clarify publication lag until suppression is recorded; list actual callback argument order/count and wrapper responsibilities.
-- [ ] **Step 9: Run focused tests to verify GREEN.**
+- [x] **Step 7: Implement bounded truthful history and UI state.** Preserve public schema and safe field allowlists; enforce the exact serialized-byte limit in generation and portal validation; distinguish dirty previews from exact Git-tree builds; keep filters/language presentation derived from stored fetch state.
+- [x] **Step 8: Update model-selection and callback documentation.** State that static API rows are evidence-backed candidates, not constraint-aware final decisions; clarify publication lag until suppression is recorded; list actual callback argument order/count and wrapper responsibilities.
+- [x] **Step 9: Run focused tests to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_changelog.py' -v && python3 -m unittest discover -s tests -p 'test_site.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_curator.py' -v && python3 -m unittest discover -s tests -p 'test_model_selection.py' -v && python3 -m unittest discover -s tests -p 'test_knowledge_selection.py' -v && node --test tests/test_changelog_web.cjs`
 

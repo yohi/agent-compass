@@ -7,7 +7,7 @@ const changelogElement = id => document.getElementById(id);
 let changelogLanguage = document.documentElement.lang === "en" ? "en" : "ja";
 let changelogFilter = "all";
 let changelogEntries = [];
-let changelogComplete = true;
+let changelogStatus = "verifying";
 
 const changelogText = (ja, en) => changelogLanguage === "ja" ? ja : en;
 const changelogEl = (tag, text, className) => {
@@ -105,6 +105,9 @@ function renderEntry(entry) {
     : changelogText("ソフトウェア", "Software");
   header.append(changelogEl("span", timeline, "timeline-tag"));
   header.append(changelogEl("span", changeLabel(entry), "change-tag"));
+  if (entry.timeline === "software" && typeof entry.version === "string") {
+    header.append(changelogEl("span", entry.version, "version-tag"));
+  }
   const date = changelogDate(entry);
   if (date) {
     const time = changelogEl("time", date, "changelog-date");
@@ -211,9 +214,25 @@ function renderChangelog() {
   document.documentElement.lang = changelogLanguage;
   changelogElement("language").type = "button";
   changelogElement("language").textContent = changelogLanguage === "ja" ? "EN" : "日本語";
+  const status = changelogElement("changelog-status");
+  const labels = {
+    verifying: ["履歴を確認しています。", "Verifying changelog…"],
+    complete: ["", ""],
+    incomplete: [
+      "Git履歴が不完全です。表示範囲は限定されています。",
+      "Git history is incomplete; this preview is bounded.",
+    ],
+    failed: [
+      "変更履歴を検証できません。後でもう一度お試しください。",
+      "Verified changelog unavailable. Please try again later.",
+    ],
+  };
+  status.textContent = changelogText(...labels[changelogStatus]);
 }
 
 async function loadChangelog() {
+  changelogStatus = "verifying";
+  renderChangelog();
   const manifestResponse = await fetch("./api/v1/manifest.json", {cache: "no-store"});
   if (!manifestResponse.ok) throw new Error("manifest unavailable");
   const manifest = await manifestResponse.json();
@@ -241,14 +260,8 @@ async function loadChangelog() {
   changelogEntries = data.entries.filter(entry => entry
     && typeof entry.id === "string"
     && ["knowledge", "software"].includes(entry.timeline));
-  changelogComplete = data.history_complete;
+  changelogStatus = data.history_complete ? "complete" : "incomplete";
   renderChangelog();
-  changelogElement("changelog-status").textContent = changelogComplete
-    ? ""
-    : changelogText(
-      "Git履歴が不完全です。表示範囲は限定されています。",
-      "Git history is incomplete; this preview is bounded.",
-    );
 }
 
 changelogElement("language").addEventListener("click", () => {
@@ -267,9 +280,6 @@ for (const [filter, id] of [
 }
 loadChangelog().catch(() => {
   changelogEntries = [];
+  changelogStatus = "failed";
   renderChangelog();
-  changelogElement("changelog-status").textContent = changelogText(
-    "変更履歴を検証できません。後でもう一度お試しください。",
-    "Verified changelog unavailable. Please try again later.",
-  );
 });

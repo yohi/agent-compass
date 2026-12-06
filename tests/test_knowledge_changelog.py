@@ -5,11 +5,14 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 try:
     changelog = importlib.import_module("knowledge_changelog")
+    check_portal = importlib.import_module("check_portal")
 except ModuleNotFoundError:
     changelog = None
+    check_portal = None
 
 
 def practice(ident, *, status="recommended", text=None):
@@ -250,6 +253,105 @@ class KnowledgeChangelogTests(unittest.TestCase):
             {17},
         )
 
+    def test_superseded_status_labels_a_retirement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline()
+            repo.write_json("registry/practices.json", [
+                practice("BP-000"),
+                practice("BP-001", text="Replacement guidance."),
+            ])
+            repo.commit("Add replacement practice", date="2026-12-02T12:00:00+00:00")
+            repo.write_json("registry/practices.json", [
+                practice("BP-000", status="superseded"),
+                practice("BP-001", text="Replacement guidance."),
+            ])
+            repo.commit("Supersede the replaced practice", date="2026-12-03T12:00:00+00:00")
+            head = repo.head()
+            result = changelog.history(repo.path, head)
+
+        typed = {
+            (entry["record_type"], entry["change_type"], entry["record_id"])
+            for entry in result["entries"]
+        }
+        # A superseded status is a retirement event, not a content update.
+        self.assertNotIn(("practice", "updated", "BP-000"), typed)
+        self.assertIn(("practice", "retired", "BP-000"), typed)
+
+    def test_latest_change_summary_follows_first_parent_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline()
+            # The first change carries a forward-dated timestamp and two adds.
+            repo.write_json("registry/practices.json", [
+                practice("BP-000"),
+                practice("BP-001", text="Forward-dated marker."),
+                practice("BP-002", text="Forward-dated marker."),
+            ])
+            repo.commit(
+                "Add forward-dated markers", date="2026-12-09T12:00:00+00:00",
+            )
+            # The newest first-parent change is back-dated earlier in real time
+            # and updates one practice instead of adding new ones.
+            repo.write_json("registry/practices.json", [
+                practice("BP-000"),
+                practice("BP-001", text="Updated by the back-dated change."),
+                practice("BP-002", text="Forward-dated marker."),
+            ])
+            repo.commit(
+                "Update the practice", date="2026-12-02T12:00:00+00:00",
+            )
+            head = repo.head()
+            result = changelog.history(repo.path, head)
+
+        # First-parent order, not a timestamp max, selects the latest summary.
+        self.assertEqual(result["latest_knowledge_update"], "2026-12-02T12:00:00Z")
+        self.assertEqual(
+            result["latest_change_summary"]["en"],
+            "1 practice updated in the latest knowledge commit.",
+        )
+
+    def test_selection_lifecycle_fields_are_explicitly_projected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline(selection=True)
+            repo.write_json("registry/model-selection.json", {
+                "schema_version": 2,
+                "sources": [{
+                    "id": "selection-source",
+                    "publisher": "Fixture",
+                    "url": "https://fixture.example/model-selection",
+                    "verification_state": "WITHDRAWN",
+                    "inspected": "2026-12-01",
+                }],
+                "evidence": [{
+                    "id": "MS-001",
+                    "source": "selection-source",
+                    "state": "WITHDRAWN",
+                    "state_reason": "withdrawn",
+                }],
+            })
+            repo.commit("Withdraw selection evidence", date="2026-12-05T12:00:00+00:00")
+            head = repo.head()
+            result = changelog.history(repo.path, head)
+
+        evidence_entry = next(
+            entry for entry in result["entries"]
+            if entry["record_type"] == "selection_evidence"
+        )
+        source_entry = next(
+            entry for entry in result["entries"]
+            if entry["record_type"] == "selection_source"
+        )
+        # The lifecycle enums that drive the entry label are explicit in the
+        # projected record; trust-adjacent internals stay hidden.
+        self.assertEqual(evidence_entry["after"]["state"], "WITHDRAWN")
+        self.assertEqual(evidence_entry["after"]["state_reason"], "withdrawn")
+        self.assertEqual(source_entry["after"]["verification_state"], "WITHDRAWN")
+        self.assertNotIn("trust_anchor_id", source_entry["after"])
+        self.assertNotIn("trust_anchor_id", evidence_entry["after"])
+        self.assertNotIn("evidence_locator", evidence_entry["after"])
+
     def test_update_retirement_withdrawal_and_inspection_metadata_are_typed(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = GitFixture(tmp)
@@ -320,9 +422,10 @@ class KnowledgeChangelogTests(unittest.TestCase):
             entry for entry in result["entries"]
             if entry["record_type"] == "selection_source"
         )
-        self.assertNotIn("state", evidence_entry["after"])
-        self.assertNotIn("state_reason", evidence_entry["after"])
-        self.assertNotIn("verification_state", source_entry["after"])
+        # Lifecycle enums are explicitly projected; trust anchors stay hidden.
+        self.assertIn("state", evidence_entry["after"])
+        self.assertIn("state_reason", evidence_entry["after"])
+        self.assertIn("verification_state", source_entry["after"])
         self.assertNotIn("trust_anchor_id", source_entry["after"])
 
     def test_unmerged_prepared_candidate_is_ignored_and_software_build_keeps_knowledge_date(self):
@@ -448,6 +551,35 @@ class KnowledgeChangelogTests(unittest.TestCase):
 
         self.assertFalse(preview["history_complete"])
         self.assertIsInstance(preview["entries"], list)
+
+    def test_serialized_history_stays_within_the_portal_byte_bound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline()
+            repo.write_json("registry/practices.json", [
+                practice("BP-000"),
+                *[practice(f"BP-{index:03d}", text=f"Added guidance {index}.")
+                  for index in range(1, 9)],
+            ])
+            repo.commit("Add guidance batch", date="2026-12-02T12:00:00+00:00")
+            head = repo.head()
+
+            with patch.object(changelog, "MAX_SERIALIZED_BYTES", 2048):
+                with self.assertRaises(ValueError):
+                    changelog.history(repo.path, head, strict=True)
+                preview = changelog.history(repo.path, head, strict=False)
+
+        self.assertFalse(preview["history_complete"])
+        self.assertTrue(preview["entries"])
+        self.assertIsNotNone(preview["latest_change_summary"])
+        # The exact serialized form the portal publishes must fit the bound.
+        raw = (json.dumps(preview, ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":")) + "\n").encode("utf-8")
+        self.assertLessEqual(len(raw), 2048)
+
+    def test_generation_and_portal_share_the_serialized_byte_bound(self):
+        self.assertEqual(changelog.MAX_SERIALIZED_BYTES, check_portal.MAX)
+        self.assertGreater(changelog.MAX_SERIALIZED_BYTES, 0)
 
 
 if __name__ == "__main__":

@@ -69,6 +69,60 @@ class ModelSelectionTests(unittest.TestCase):
         self.internal = m.load()
         self.data = legacy_v1(self.internal)
 
+    def _discovery_registry(self):
+        """A v2 preview plus one fully verified discovery-indexed source."""
+        data = copy.deepcopy(self.internal)
+        model_id = "gpt-6-astra"
+        target = m._registered_targets().get(model_id)
+        m.require(target is not None and target.get("kind") == "model"
+                  and isinstance(target.get("name"), str), "fixture target")
+        source_id = "openai-gpt-6-astra"
+        text = "Synthetic model card body for the discovery fixture."
+        content_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        data["models"].append({
+            "id": model_id,
+            "family": "OpenAI GPT",
+            "name": target["name"],
+        })
+        data["sources"].append({
+            "id": source_id,
+            "publisher": "OpenAI",
+            "url": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+            "model_ids": [model_id],
+            "kind": "official_recommendation",
+            "inspected": AS_OF,
+            "expires": "2027-03-04",
+            "content_sha256": content_hash,
+            "verification_state": "ACTIVE",
+            "last_attempt_at": AS_OF + "T00:00:00Z",
+            "last_error": None,
+            "trust_anchor_id": "openai-models",
+            "observed_link": "https://developers.openai.com/api/docs/models/gpt-6-astra",
+        })
+        data["evidence"].append({
+            "id": "MS-013",
+            "source": source_id,
+            "model": model_id,
+            "tasks": ["implementation"],
+            "kind": "official_recommendation",
+            "locator": "synthetic official model guide",
+            "ja": "合成された公式のモデル解説。",
+            "en": "Synthetic official model guidance.",
+            "effort": "medium",
+            "limitations": "No independent performance or compatibility claim.",
+            "reviewed": AS_OF,
+            "state": "ACTIVE",
+            "state_reason": None,
+            "source_sha256": content_hash,
+            "evidence_locator": {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(text),
+                "excerpt_sha256": content_hash,
+            },
+        })
+        return m.validate(data)
+
     def test_exact_candidates_not_ranked(self):
         result = m.select(self.data, "long-horizon-coding",
                           ["kimi-k2.7-code", "kimi-k3", "glm-5.3-flash", "kimi"], True, "2026-11-29")
@@ -95,6 +149,64 @@ class ModelSelectionTests(unittest.TestCase):
                 self.assertTrue(all(not r["evidence"] for r in result["results"]))
         with self.assertRaises(ValueError):
             m.select(self.data, "invented", [], True)
+
+    def test_v1_projection_publishes_only_legacy_contract_sources(self):
+        # One legacy source re-verified ACTIVE plus one fully verified
+        # discovery-indexed source: only the legacy contract participates in
+        # the public projection, sources and evidence together.
+        data = active_registry_fixture(self._discovery_registry())
+        projected = m.project_v1(data, AS_OF)
+        source_ids = [row["id"] for row in projected["sources"]]
+        self.assertNotIn("openai-gpt-6-astra", source_ids)
+        self.assertEqual(
+            [(row["id"], row["source"]) for row in projected["evidence"]],
+            [("MS-003", "openai-selection")],
+        )
+        self.assertEqual(sorted(source_ids), sorted(
+            {row["id"] for row in self.internal["sources"]}
+        ))
+
+    def test_known_model_catalog_identity_survives_expired_evidence(self):
+        # Legacy evidence for gpt-6.2-sol expired by 2027-02-28: no
+        # recommendation, but the known catalog identity must remain visible.
+        result = m.select(self.data, "implementation", ["gpt-6.2-sol"], True, "2027-02-28")
+        self.assertEqual(result["results"][0]["model"], next(
+            row for row in self.data["models"] if row["id"] == "gpt-6.2-sol"
+        ))
+        self.assertEqual(result["results"][0]["evidence"], [])
+
+    def test_validation_resolves_target_data_once_per_snapshot(self):
+        data = self._discovery_registry()
+        calls = []
+        real = m._registered_targets
+        with patch.object(m, "_registered_targets",
+                          side_effect=lambda: (calls.append("targets"), real())[1]):
+            m.validate(data)
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+            m.project_v1(data, AS_OF)
+            self.assertEqual(len(calls), 1)
+            calls.clear()
+            with patch.object(m, "load", return_value=data):
+                result = m.select(data, "implementation", [self.data["models"][1]["id"]],
+                                  True, AS_OF)
+        # Each API operation has one target snapshot, rather than one read
+        # per model row during validation.
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result["as_of"], AS_OF)
+
+    def test_v1_compatibility_fixtures_stay_pre_v2_inputs(self):
+        fixture = legacy_v1(m.load())
+        self.assertEqual(fixture["schema_version"], 1)
+        for source in fixture["sources"]:
+            self.assertNotIn("verification_state", source)
+            self.assertNotIn("trust_anchor_id", source)
+            self.assertIsNone(source["content_sha256"])
+        for evidence in fixture["evidence"]:
+            self.assertNotIn("state", evidence)
+            self.assertNotIn("source_sha256", evidence)
+            self.assertNotIn("evidence_locator", evidence)
+        m.validate(fixture)
 
     def test_reject_unapproved_source_and_inherited_evidence(self):
         for field, value in [("url", "https://example.com/rank"), ("publisher", "Anonymous"),

@@ -1137,11 +1137,22 @@ def _due_carry(sources, evidence, observations, today, selected):
 def run(mode, store, providers, endpoint, clock):
     """Run deterministic revalidation and candidate orchestration.
 
-    Provider callbacks have narrow signatures: ``discover_candidates(snapshot,
-    today)``, ``fetch_source(source, today)``, ``maintain(candidate,
-    observation, context, store, endpoint, clock)``, and ``curate(candidate,
-    context, store, endpoint, clock, authority)``. No callback result is
-    included verbatim in the public summary.
+    Provider callback contracts (positional arguments in call order):
+
+    * ``discover_candidates(snapshot, today)`` returns candidate dictionaries;
+      the pipeline validates them before curation.
+    * ``fetch_source(source_copy, today)`` returns fetched source material;
+      the pipeline validates/normalizes it into observations and candidates.
+    * ``maintain(candidate, observation, context, fenced_store,
+      fenced_endpoint, clock, authority)`` handles suppression/refresh/restore
+      and must return a verifiable receipt; the pipeline fences mutations and
+      verifies the receipt before treating maintenance as complete.
+    * ``curate(candidate, candidate_context, fenced_store, fenced_provider,
+      fetch_evidence, clock, authority)`` handles semantic candidates. The
+      pipeline validates the candidate, supplies a scoped context and fenced
+      dependencies, and verifies the resulting receipt before publication.
+
+    Callback results are never copied verbatim into the public summary.
     """
     if mode == "manual":
         return _summary("DISABLED")

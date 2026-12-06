@@ -136,7 +136,7 @@ if (hasScript) {
     assert.fail("changelog page did not reach the expected state");
   }
 
-  function harness({tamper = false} = {}) {
+  function harness({tamper = false, historySource = null, defer = false} = {}) {
     const nodes = new Map();
     for (const id of [
       "language", "filter-all", "filter-knowledge", "filter-software",
@@ -144,7 +144,7 @@ if (hasScript) {
     ]) {
       nodes.set(id, new Element(id.startsWith("filter-") || id === "language" ? "button" : "div"));
     }
-    const raw = Buffer.from(JSON.stringify(history));
+    const raw = Buffer.from(JSON.stringify(historySource ?? history));
     const manifest = {
       schema_version: 1,
       base_url: "https://yohi.github.io/agent-compass/",
@@ -157,12 +157,17 @@ if (hasScript) {
         },
       },
     };
+    let deferred = null;
     const previous = new Map();
     const appPath = scriptPath;
     const previousModule = require.cache[appPath];
     const fetch = url => {
       if (url === "./api/v1/manifest.json") return Promise.resolve(response(manifest));
-      if (url === "./api/v1/changelog.json") return Promise.resolve(binary(raw));
+      if (url === "./api/v1/changelog.json") {
+        return defer
+          ? new Promise(resolve => { deferred = resolve; })
+          : Promise.resolve(binary(raw));
+      }
       throw new Error("unexpected network request: " + url);
     };
     const globals = {
@@ -194,7 +199,12 @@ if (hasScript) {
       }
       delete require.cache[appPath];
       require(appPath);
-      return {nodes, cleanup};
+      return {
+        nodes,
+        cleanup,
+        ready: () => deferred !== null,
+        resolve: () => deferred?.(binary(raw)),
+      };
     } catch (error) {
       cleanup();
       throw error;
@@ -237,11 +247,87 @@ if (hasScript) {
   test("manifest digest mismatch leaves the changelog empty", async () => {
     const h = harness({tamper: true});
     try {
-      await until(() => h.nodes.get("changelog-status").textContent.length > 0);
+      await until(() => /Verified changelog unavailable/i.test(
+        h.nodes.get("changelog-status").textContent,
+      ));
       assert.equal(h.nodes.get("changelog-list").children.length, 0);
       assert.match(h.nodes.get("changelog-status").textContent, /unavailable|取得できません/i);
     } finally {
       h.cleanup();
+    }
+  });
+
+  test("software rows show the release version", async () => {
+    const h = harness();
+    try {
+      const list = h.nodes.get("changelog-list");
+      await until(() => list.children.length === 3);
+      h.nodes.get("filter-software").click();
+      assert.equal(list.children.length, 1);
+      // The release identity is rendered, not silently dropped.
+      assert.match(list.textContent, /0\.12\.0/);
+      assert.match(list.textContent, /Offline changelog/);
+      assert.ok(!countTag(list, "SCRIPT"));
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  test("verification status is re-derived from stored state on every redraw", async () => {
+    const complete = harness();
+    try {
+      await until(() => complete.nodes.get("changelog-list").children.length === 3);
+      assert.equal(complete.nodes.get("changelog-status").textContent, "");
+      complete.nodes.get("language").click();
+      complete.nodes.get("filter-software").click();
+      assert.equal(complete.nodes.get("changelog-status").textContent, "");
+      complete.nodes.get("language").click();
+      assert.equal(complete.nodes.get("changelog-status").textContent, "");
+    } finally {
+      complete.cleanup();
+    }
+
+    // Incomplete history: the bounded-preview warning follows the language
+    // toggle instead of keeping the stale first-load text.
+    const incomplete = harness({
+      historySource: {...history, history_complete: false},
+    });
+    try {
+      const status = incomplete.nodes.get("changelog-status");
+      await until(() => /Git history is incomplete/i.test(status.textContent));
+      incomplete.nodes.get("language").click();
+      await until(() => status.textContent.includes("Git履歴が不完全です"));
+      incomplete.nodes.get("language").click();
+      await until(() => /Git history is incomplete/i.test(status.textContent));
+      // Entries keep rendering across the redraws too.
+      assert.equal(incomplete.nodes.get("changelog-list").children.length, 3);
+    } finally {
+      incomplete.cleanup();
+    }
+
+    // While a load is in flight the page reports verification in progress.
+    const pending = harness({defer: true});
+    try {
+      await until(() => /[Vv]erifying|確認しています/.test(
+        pending.nodes.get("changelog-status").textContent,
+      ));
+      await until(() => pending.ready());
+      pending.resolve();
+      await until(() => pending.nodes.get("changelog-list").children.length === 3);
+      assert.equal(pending.nodes.get("changelog-status").textContent, "");
+    } finally {
+      pending.cleanup();
+    }
+
+    // A failed verification stays labeled after redraws.
+    const failed = harness({tamper: true});
+    try {
+      const status = failed.nodes.get("changelog-status");
+      await until(() => /Verified changelog unavailable/i.test(status.textContent));
+      failed.nodes.get("language").click();
+      await until(() => status.textContent.includes("変更履歴を検証できません"));
+    } finally {
+      failed.cleanup();
     }
   });
 }

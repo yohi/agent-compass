@@ -128,8 +128,7 @@ def _trusted_indexes():
     return discovery.load_indexes(_registered_targets())
 
 
-def _model_target_matches(model_id, model):
-    targets = _registered_targets()
+def _model_target_matches(model_id, model, targets):
     target = targets.get(model_id)
     return (
         isinstance(target, dict)
@@ -152,7 +151,7 @@ def _validate_source_v1(sid, source, models):
     require(source["content_sha256"] is None, "v1 source bytes not archived")
 
 
-def _validate_source_v2(sid, source, models, indexes):
+def _validate_source_v2(sid, source, models, indexes, targets):
     require(isinstance(sid, str) and ID.fullmatch(sid), "source ID")
     require(source["kind"] == "official_recommendation", "source identity")
     require(unique_strings(source["model_ids"]) and source["model_ids"]
@@ -208,20 +207,26 @@ def _validate_source_v2(sid, source, models, indexes):
     require(all(
         any(model_id.startswith(prefix) for prefix in index["model_prefixes"])
         and models[model_id]["family"] == family
-        and _model_target_matches(model_id, models[model_id])
+        and _model_target_matches(model_id, models[model_id], targets)
         for model_id in source["model_ids"]
     ), "discovery source model scope")
 
 
-def validate_sources(sources, models, version=1):
+def validate_sources(sources, models, version=1, targets=None, indexes=None):
     require(isinstance(sources, dict) and isinstance(models, dict), "source registry")
-    indexes = _trusted_indexes() if version == 2 else {}
+    if version == 2:
+        if targets is None:
+            targets = _registered_targets()
+        if indexes is None:
+            indexes = discovery.load_indexes(targets)
+    else:
+        targets, indexes = None, {}
     for sid, s in sources.items():
         require(isinstance(s, dict) and s.get("id") == sid, "source ID")
         if version == 1:
             _validate_source_v1(sid, s, models)
         else:
-            _validate_source_v2(sid, s, models, indexes)
+            _validate_source_v2(sid, s, models, indexes, targets)
 
 
 def _validate_evidence_v1(evidence, sources, tasks):
@@ -333,13 +338,15 @@ def validate(data):
     require(type(policy["max_age_days"]) is int and policy["max_age_days"] == 90
             and policy["ranking"] == "disabled"
             and text_fields(policy, ("admission", "required_confirmation")), "policy")
+    targets = _registered_targets() if version == 2 else None
+    indexes = discovery.load_indexes(targets) if version == 2 else None
     tasks, models, sources, evidence, benchmarks = (
         rows(data, k, version) for k in ("tasks", "models", "sources", "evidence", "benchmarks"))
     for t in tasks.values():
         require(all(isinstance(t[k], str) and t[k].strip() for k in ("ja", "en")), "task label")
     for m in models.values():
         require(all(isinstance(m[k], str) and m[k].strip() for k in ("family", "name")), "model identity")
-    validate_sources(sources, models, version)
+    validate_sources(sources, models, version, targets=targets, indexes=indexes)
     validate_evidence(evidence, sources, tasks, version)
     validate_benchmarks(benchmarks)
     # No numerical evaluation has been admitted. Until a separate comparison
@@ -388,15 +395,40 @@ def project_v1(data, today_utc):
     today = day(today_utc)
     version = data["schema_version"]
     sources = {row["id"]: row for row in data["sources"]}
+    # The legacy public contract is bounded to the v1-approved source roots.
+    # Sources admitted later through discovery indexes are internal-only until
+    # the public contract itself is extended: sources and evidence are
+    # filtered together so no mixed cohort can leak.
+    if version == 2:
+        models = {row["id"]: row for row in data["models"]}
+        permitted = set()
+        for sid, source in sources.items():
+            if sid not in APPROVED:
+                continue
+            legacy_source = {
+                key: source[key] for key in RECORD_FIELDS_V1["sources"]
+                if key in source
+            }
+            legacy_source["content_sha256"] = None
+            try:
+                _validate_source_v1(sid, legacy_source, models)
+            except ValueError:
+                continue
+            permitted.add(sid)
+    else:
+        permitted = set(sources)
     public_sources = [
         {
             field: (None if field == "content_sha256" else row[field])
             for field in sorted(RECORD_FIELDS_V1["sources"])
         }
         for row in data["sources"]
+        if row["id"] in permitted
     ]
     public_evidence = []
     for row in data["evidence"]:
+        if row["source"] not in permitted:
+            continue
         source = sources[row["source"]]
         source_current = day(source["inspected"]) <= today <= day(source["expires"])
         if not source_current:
@@ -467,6 +499,10 @@ def select(data, task, available, confirmed=False, today=None):
             and all(isinstance(m, str) and ID.fullmatch(m) for m in available), "invalid available IDs")
     require(type(confirmed) is bool, "invalid confirmation")
     rows_by_id = {r["model"]["id"]: r for r in snap["matrix"][task]}
+    # Known catalog identity survives independently of currently eligible
+    # evidence: an expired or withheld cohort removes the recommendation,
+    # not the model's identity.
+    catalog = {row["id"]: row for row in snap["models"]}
     results = []
     for mid in sorted(set(available)):
         r = rows_by_id.get(mid)
@@ -478,8 +514,9 @@ def select(data, task, available, confirmed=False, today=None):
             status, reason = "INSUFFICIENT_EVIDENCE", "no_current_exact_task_evidence"
         else:
             status, reason = "CONDITIONAL", "provider_starting_candidate_only"
+        identity = r["model"] if r is not None else catalog.get(mid)
         results.append({"model_id": mid, "status": status, "reason": reason,
-                        "model": r["model"] if r else None,
+                        "model": identity,
                         "evidence": fresh if status == "CONDITIONAL" else []})
     return {"task": task, "selection_sha256": snap["selection_sha256"],
             "as_of": current_day.isoformat(),
