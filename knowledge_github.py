@@ -1236,12 +1236,13 @@ class GitHubPipelineEndpoint:
         if self.current_ref("master") != base:
             raise ValueError("github_batch_base_changed")
         full_ref = "refs/heads/" + branch
-        if self.get_ref(full_ref) is not None:
-            raise ValueError("github_batch_branch_exists")
+        existing_commit_sha = self.get_ref(full_ref)
 
         parent = self._request(
             "GET", f"repos/{REPOSITORY}/git/commits/{base}",
         )
+        if not isinstance(parent, dict) or parent.get("sha") != base:
+            raise ValueError("github_batch_base_commit")
         parent_tree = parent.get("tree") if isinstance(parent, dict) else None
         base_tree = parent_tree.get("sha") if isinstance(parent_tree, dict) else None
         self._checked_sha(base_tree, "github_batch_base_tree")
@@ -1261,31 +1262,60 @@ class GitHubPipelineEndpoint:
         )
         tree_sha = tree.get("sha") if isinstance(tree, dict) else None
         self._checked_sha(tree_sha, "github_batch_tree")
-        commit = self._request(
-            "POST",
-            f"repos/{REPOSITORY}/git/commits",
-            {
-                "message": f"Prepare knowledge batch {batch_id[:12]}",
-                "tree": tree_sha,
-                "parents": [base],
-            },
-        )
-        commit_sha = commit.get("sha") if isinstance(commit, dict) else None
-        self._checked_sha(commit_sha, "github_batch_commit")
-        if not isinstance(commit.get("tree"), dict) \
-                or commit["tree"].get("sha") != tree_sha \
-                or commit.get("parents") != [{"sha": base}]:
-            raise ValueError("github_batch_commit_readback")
+        if existing_commit_sha is not None:
+            existing_commit = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/git/commits/{existing_commit_sha}",
+            )
+            self._checked_sha(
+                existing_commit.get("sha")
+                if isinstance(existing_commit, dict) else None,
+                "github_batch_existing_commit",
+            )
+            existing_tree = (
+                existing_commit.get("tree")
+                if isinstance(existing_commit, dict) else None
+            )
+            parents = (
+                existing_commit.get("parents")
+                if isinstance(existing_commit, dict) else None
+            )
+            if existing_commit["sha"] != existing_commit_sha \
+                    or not isinstance(existing_tree, dict) \
+                    or existing_tree.get("sha") != tree_sha \
+                    or not isinstance(parents, list) or len(parents) != 1 \
+                    or not isinstance(parents[0], dict) \
+                    or parents[0].get("sha") != base \
+                    or self.get_ref(full_ref) != existing_commit_sha:
+                raise ValueError("github_batch_existing_commit")
+            commit_sha = existing_commit_sha
+        else:
+            commit = self._request(
+                "POST",
+                f"repos/{REPOSITORY}/git/commits",
+                {
+                    "message": f"Prepare knowledge batch {batch_id[:12]}",
+                    "tree": tree_sha,
+                    "parents": [base],
+                },
+            )
+            commit_sha = commit.get("sha") if isinstance(commit, dict) else None
+            self._checked_sha(commit_sha, "github_batch_commit")
+            if not isinstance(commit.get("tree"), dict) \
+                    or commit["tree"].get("sha") != tree_sha \
+                    or commit.get("parents") != [{"sha": base}]:
+                raise ValueError("github_batch_commit_readback")
 
-        created_ref = self._request(
-            "POST",
-            f"repos/{REPOSITORY}/git/refs",
-            {"ref": full_ref, "sha": commit_sha},
-        )
-        obj = created_ref.get("object") if isinstance(created_ref, dict) else None
-        if created_ref.get("ref") != full_ref or not isinstance(obj, dict) \
-                or obj.get("type") != "commit" or obj.get("sha") != commit_sha:
-            raise ValueError("github_batch_ref_readback")
+            created_ref = self._request(
+                "POST",
+                f"repos/{REPOSITORY}/git/refs",
+                {"ref": full_ref, "sha": commit_sha},
+            )
+            obj = created_ref.get("object") if isinstance(created_ref, dict) else None
+            if created_ref.get("ref") != full_ref or not isinstance(obj, dict) \
+                    or obj.get("type") != "commit" \
+                    or obj.get("sha") != commit_sha:
+                raise ValueError("github_batch_ref_readback")
 
         pr = self._request(
             "POST",

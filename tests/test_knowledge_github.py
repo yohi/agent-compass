@@ -103,6 +103,71 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         return knowledge_github.GitHubPipelineEndpoint
 
+    def _existing_batch_fixture(self, existing_tree_sha=None, parents=None):
+        endpoint_type = self.require_endpoint()
+        base = "a" * 40
+        batch_id = "c" * 64
+        branch = f"knowledge-batches/{batch_id}"
+        tree_sha, commit_sha = "d" * 40, "e" * 40
+        files = {
+            "registry/sources.json": "[]\n",
+            f"adoptions/{batch_id}.json": "{}\n",
+        }
+        file_digests = {
+            path: hashlib.sha256(value.encode("utf-8")).hexdigest()
+            for path, value in files.items()
+        }
+        expected_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        if existing_tree_sha is None:
+            existing_tree_sha = tree_sha
+        if parents is None:
+            parents = [{"sha": base}]
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/git/ref/heads/master": {
+                "ref": "refs/heads/master",
+                "object": {"type": "commit", "sha": base},
+            },
+            "repos/yohi/agent-compass/git/ref/heads/" + branch: {
+                "ref": "refs/heads/" + branch,
+                "object": {"type": "commit", "sha": commit_sha},
+            },
+            f"repos/yohi/agent-compass/git/commits/{base}": {
+                "sha": base,
+                "tree": {"sha": "b" * 40},
+            },
+            "repos/yohi/agent-compass/git/trees": {
+                "sha": tree_sha,
+            },
+            f"repos/yohi/agent-compass/git/commits/{commit_sha}": {
+                "sha": commit_sha,
+                "tree": {"sha": existing_tree_sha},
+                "parents": parents,
+            },
+            "repos/yohi/agent-compass/pulls": {
+                "number": 72,
+                "state": "open",
+                "draft": False,
+                "head": {
+                    "ref": branch,
+                    "sha": commit_sha,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+                "base": {
+                    "ref": "master",
+                    "sha": base,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        return (
+            endpoint, api, batch_id, base, branch, files, expected_tree,
+            commit_sha,
+        )
+
     def test_state_ref_reader_uses_exact_repository_ref(self):
         endpoint_type = self.require_endpoint()
         api = RecordingAPI({
@@ -1891,6 +1956,113 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         self.assertEqual(api.calls[3][2]["base_tree"], "b" * 40)
         self.assertIs(api.calls[-1][2]["draft"], False)
+
+    def test_create_batch_reuses_exact_existing_ref_after_interruption(self):
+        (
+            endpoint, api, batch_id, base, branch, files, expected_tree,
+            commit_sha,
+        ) = self._existing_batch_fixture()
+
+        result = endpoint.create_batch(
+            batch_id, base, branch, files, expected_tree,
+        )
+
+        self.assertEqual(result["head"], commit_sha)
+        self.assertEqual(result["pr_number"], 72)
+        self.assertEqual(
+            [call[0:2] for call in api.calls],
+            [
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/master"),
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/" + branch),
+                ("GET", f"repos/yohi/agent-compass/git/commits/{base}"),
+                ("POST", "repos/yohi/agent-compass/git/trees"),
+                ("GET", f"repos/yohi/agent-compass/git/commits/{commit_sha}"),
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/" + branch),
+                ("POST", "repos/yohi/agent-compass/pulls"),
+            ],
+        )
+        self.assertNotIn(
+            "repos/yohi/agent-compass/git/commits",
+            [call[1] for call in api.calls if call[0] == "POST"],
+        )
+        self.assertNotIn(
+            "repos/yohi/agent-compass/git/refs",
+            [call[1] for call in api.calls if call[0] == "POST"],
+        )
+
+    def test_create_batch_rejects_unexpected_existing_ref(self):
+        for mismatch in ("parent", "tree"):
+            with self.subTest(mismatch=mismatch):
+                options = {}
+                if mismatch == "parent":
+                    options["parents"] = [{"sha": "f" * 40}]
+                else:
+                    options["existing_tree_sha"] = "f" * 40
+                (
+                    endpoint, api, batch_id, base, branch, files, expected_tree,
+                    _,
+                ) = self._existing_batch_fixture(**options)
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "github_batch_existing_commit",
+                ):
+                    endpoint.create_batch(
+                        batch_id, base, branch, files, expected_tree,
+                    )
+
+                self.assertFalse(
+                    any(
+                        method == "POST"
+                        and path == "repos/yohi/agent-compass/pulls"
+                        for method, path, _ in api.calls
+                    )
+                )
+
+    def test_create_batch_rejects_existing_ref_that_moves_during_recovery(self):
+        (
+            endpoint, api, batch_id, base, branch, files, expected_tree, _,
+        ) = self._existing_batch_fixture()
+        ref_path = "repos/yohi/agent-compass/git/ref/heads/" + branch
+
+        class MovingRefAPI(RecordingAPI):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.branch_reads = 0
+
+            def __call__(self, method, path, payload=None):
+                if method == "GET" and path == ref_path:
+                    self.calls.append((method, path, payload))
+                    self.branch_reads += 1
+                    if self.branch_reads == 2:
+                        return {
+                            "ref": "refs/heads/" + branch,
+                            "object": {
+                                "type": "commit",
+                                "sha": "f" * 40,
+                            },
+                        }
+                return super().__call__(method, path, payload)
+
+        moving_api = MovingRefAPI(api.responses)
+        endpoint._api = moving_api
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "github_batch_existing_commit",
+        ):
+            endpoint.create_batch(
+                batch_id, base, branch, files, expected_tree,
+            )
+
+        self.assertEqual(moving_api.branch_reads, 2)
+        self.assertFalse(
+            any(
+                method == "POST"
+                and path == "repos/yohi/agent-compass/pulls"
+                for method, path, _ in moving_api.calls
+            )
+        )
 
     def test_read_batch_reconstructs_only_exact_receipt_bound_diff(self):
         endpoint_type = self.require_endpoint()
