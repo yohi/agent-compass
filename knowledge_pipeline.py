@@ -65,6 +65,11 @@ LEGACY_OPERATIONS = {
     "legacy_registration_adoption",
 }
 _LEGACY_CONTROL_EPOCHS = {}
+# Process-local registry of canonically verified master transitions, one per
+# legacy operation. A transition may only be recorded after an exact merge
+# verification (parents, tree and live master ref), and is consulted solely to
+# rebase the runtime identity of later fenced writes within the same process.
+_LEGACY_VERIFIED_TRANSITIONS = {}
 ENDPOINT_WRITE_OPERATIONS = {
     "create_comment": "receipt_write",
     "create_batch": "batch_prepare",
@@ -242,8 +247,44 @@ class GitHubControlEndpoint:
         }
 
 
-def _legacy_runtime_from_environment():
-    return {
+def record_legacy_transition(operation, base_sha, merge_sha):
+    """Record one canonically verified master transition for this process.
+
+    The transition registry exists only so that a later fenced write in the
+    same operation may be rebased from the exact verified merge base to the
+    exact verified merge commit. Recording requires both SHAs to be valid and
+    distinct; the fence of every later write still applies unchanged.
+    """
+    if operation not in LEGACY_OPERATIONS:
+        raise ValueError("legacy_transition_operation")
+    for value in (base_sha, merge_sha):
+        if not isinstance(value, str) or not GIT_SHA.fullmatch(value):
+            raise ValueError("legacy_transition_sha")
+    if base_sha == merge_sha:
+        raise ValueError("legacy_transition_sha")
+    _LEGACY_VERIFIED_TRANSITIONS[operation] = {
+        "base_sha": base_sha, "merge_sha": merge_sha,
+    }
+    return _LEGACY_VERIFIED_TRANSITIONS[operation]
+
+
+def _rebased_legacy_runtime(runtime, transition):
+    if not isinstance(transition, dict):
+        return False
+    base_sha = transition.get("base_sha")
+    merge_sha = transition.get("merge_sha")
+    if not isinstance(base_sha, str) or not isinstance(merge_sha, str) \
+            or not GIT_SHA.fullmatch(base_sha) or not GIT_SHA.fullmatch(merge_sha) \
+            or base_sha == merge_sha:
+        return False
+    if runtime.get("master_sha") != base_sha:
+        return False
+    runtime["master_sha"] = merge_sha
+    return True
+
+
+def _legacy_runtime_from_environment(operation=None):
+    runtime = {
         "repository": os.environ.get("GITHUB_REPOSITORY"),
         "ref": os.environ.get("GITHUB_REF"),
         "master_sha": os.environ.get("GITHUB_SHA"),
@@ -263,16 +304,33 @@ def _legacy_runtime_from_environment():
             os.environ.get("KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED") == "true"
         ),
     }
+    if operation is not None:
+        # A runtime identity is only rebased to the merge commit of the exact
+        # verified transition of this very operation, and only while the
+        # ambient SHA still equals the recorded verified base.
+        _rebased_legacy_runtime(
+            runtime, _LEGACY_VERIFIED_TRANSITIONS.get(operation),
+        )
+    return runtime
 
 
-def guard_legacy_effect(operation, effect, endpoint=None, runtime=None):
-    """Fence one legacy GitHub write or inference with live pre/post control reads."""
+def guard_legacy_effect(operation, effect, endpoint=None, runtime=None,
+                        *, merge_transition=None):
+    """Fence one legacy GitHub write or inference with live pre/post control reads.
+
+    ``merge_transition`` marks an effect that legitimately advances the master
+    ref: the post-effect master change is only accepted when every other
+    control field is unchanged and the caller's canonical verification of the
+    exact merge commit passes. Without verification the reconciled master
+    transition is refused and reported as reconcile_required.
+    """
     if operation not in LEGACY_OPERATIONS or not callable(effect):
         raise ValueError("legacy_control_denied")
     if os.environ.get("KNOWLEDGE_CONTROL_OPERATION") != operation:
         raise ValueError("legacy_control_denied")
     endpoint = endpoint or GitHubControlEndpoint()
-    runtime = _legacy_runtime_from_environment() if runtime is None else runtime
+    runtime = _legacy_runtime_from_environment(operation) if runtime is None \
+        else runtime
     if not isinstance(runtime, dict):
         raise ValueError("legacy_control_denied")
     try:
@@ -303,6 +361,7 @@ def guard_legacy_effect(operation, effect, endpoint=None, runtime=None):
         operation=operation,
         runtime=runtime,
         effect=run_effect,
+        master_transition=merge_transition,
     )
     if result["status"] == "DENIED":
         raise ValueError("legacy_control_denied")
@@ -310,6 +369,13 @@ def guard_legacy_effect(operation, effect, endpoint=None, runtime=None):
         raise ValueError("legacy_control_reconcile_required")
     if effect_errors:
         raise effect_errors[0]
+    if isinstance(result.get("merge_sha"), str):
+        # The exact effect run advanced the master ref and passed canonical
+        # merge verification. Remember the transition so later fenced writes
+        # of this operation may rebase onto the verified merge commit.
+        record_legacy_transition(
+            operation, runtime.get("master_sha"), result["merge_sha"],
+        )
     return result.get("value")
 
 
@@ -455,7 +521,8 @@ def authorize_mutation(control, expected_epoch, operation, runtime):
     return False
 
 
-def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effect):
+def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effect,
+                          master_transition=None):
     """Gate one external effect with fresh pre- and post-effect control reads."""
     try:
         before = load_live_control(endpoint)
@@ -494,6 +561,28 @@ def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effec
         after = load_live_control(endpoint)
     except (TypeError, ValueError):
         after = None
+    control_unchanged = after is not None and all(
+        after.get(field) == before.get(field)
+        for field in (
+            "epoch", "writer_authority", "pipeline_mode", "control_blob_sha",
+        )
+    )
+    if control_unchanged and after.get("master_sha") != before.get("master_sha") \
+            and callable(master_transition):
+        # The effect itself moved the master ref. Accept the transition only
+        # when the caller has canonically verified the exact merge commit
+        # against the recorded base; everything else stays reconcile_required.
+        try:
+            verified = master_transition(after)
+        except Exception:
+            verified = None
+        if isinstance(verified, str) and GIT_SHA.fullmatch(verified) \
+                and verified == after["master_sha"] \
+                and authorize_mutation(
+                    after, expected_epoch, operation, runtime,
+                ):
+            return {"status": "COMPLETED", "value": value, "merge_sha": verified}
+    reconciler = getattr(endpoint, "reconcile_effect", None)
     if after is None or any(
         after.get(field) != before.get(field)
         for field in (
@@ -501,7 +590,6 @@ def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effec
             "master_sha",
         )
     ):
-        reconciler = getattr(endpoint, "reconcile_effect", None)
         if callable(reconciler):
             try:
                 reconciled = reconciler(operation)
@@ -1054,6 +1142,74 @@ def _maintenance_receipt(candidate, result, observation, context, endpoint, auth
     return receipt
 
 
+def _recover_ready_maintenance(
+    candidate, context, source_index, today, endpoint, authority,
+):
+    """Recover one READY candidate only from its current authenticated receipt."""
+    candidate_contexts = context.get("candidate_contexts", {})
+    candidate_bindings = candidate_contexts.get(candidate["candidate_id"]) \
+        if isinstance(candidate_contexts, dict) else None
+    receipt_context = deepcopy(context)
+    if isinstance(candidate_bindings, dict):
+        receipt_context.update(deepcopy(candidate_bindings))
+    # Snapshot-level policy and authority identities are current and therefore
+    # take precedence over any candidate-scoped cached binding.
+    for field in (
+        "context_digest", "policy_identity", "master_sha",
+        "workflow_blob_sha", "control_epoch",
+    ):
+        receipt_context[field] = context.get(field)
+    try:
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, receipt_context, endpoint, authority,
+        )
+    except Exception:
+        return None
+    if not isinstance(recovered, dict) or recovered.get("status") != "AUTHENTICATED":
+        return None
+    receipt = recovered.get("receipt")
+    pointer = recovered.get("pointer")
+    observation = recovered.get("observation")
+    if not isinstance(receipt, dict) or not isinstance(pointer, dict) \
+            or not isinstance(observation, dict):
+        return None
+
+    source = source_index.get(candidate["source_id"])
+    if source is None:
+        sources = context.get("sources")
+        if isinstance(sources, dict):
+            source = sources.get(candidate["source_id"])
+        elif isinstance(sources, list):
+            source = next(
+                (row for row in sources
+                 if isinstance(row, dict)
+                 and row.get("id") == candidate["source_id"]),
+                None,
+            )
+    if not isinstance(source, dict):
+        return None
+    maintenance_context = _maintenance_candidate_context(
+        context, candidate, observation, source, None, today,
+    )
+    verified = _maintenance_receipt(
+        candidate,
+        {"candidate": candidate, "pointer": pointer},
+        observation,
+        maintenance_context,
+        endpoint,
+        authority,
+    )
+    if verified != receipt:
+        return None
+    result = {
+        "candidate": deepcopy(candidate),
+        "pointer": deepcopy(pointer),
+        "authenticated": True,
+        "decision": deepcopy(verified),
+    }
+    return result, observation, maintenance_context
+
+
 def _receipt_authority(providers, endpoint, control, runtime):
     getter = getattr(endpoint, "receipt_authority", None)
     try:
@@ -1273,24 +1429,48 @@ def run(mode, store, providers, endpoint, clock):
         return result
 
     work = []
+    batched_candidate_ids = set()
+    batched_candidate_ids_by_batch = {}
+    unlinked_batched_candidate_ids = set()
     if state is not None:
-        batched_candidate_ids = {
-            item.get("candidate_id")
-            for batch in state.get("batches", {}).values()
-            if isinstance(batch, dict) and batch.get("status") == "BATCHED"
-            and isinstance(batch.get("items"), list)
-            for item in batch["items"]
-            if isinstance(item, dict) and isinstance(item.get("candidate_id"), str)
+        for batch_id, batch in state.get("batches", {}).items():
+            if not isinstance(batch, dict) \
+                    or batch.get("status") not in {"BATCHED", "PREPARED"} \
+                    or not isinstance(batch.get("items"), list):
+                continue
+            item_ids = {
+                item.get("candidate_id") for item in batch["items"]
+                if isinstance(item, dict)
+                and isinstance(item.get("candidate_id"), str)
+            }
+            batched_candidate_ids.update(item_ids)
+            batched_candidate_ids_by_batch[batch_id] = item_ids
+        unlinked_batched_candidate_ids = {
+            ident for ident, candidate in state["candidates"].items()
+            if isinstance(candidate, dict) and candidate.get("state") == "BATCHED"
+            and ident not in batched_candidate_ids
         }
         work.extend(
             deepcopy(candidate)
             for candidate in state["candidates"].values()
             if isinstance(candidate, dict) and (
-                candidate.get("state") == "RECOVERABLE"
+                candidate.get("state") in {"RECOVERABLE", "CURATED", "READY"}
                 or candidate.get("state") == "BATCHED"
-                and candidate.get("candidate_id") in batched_candidate_ids
+                and candidate.get("candidate_id") in (
+                    batched_candidate_ids | unlinked_batched_candidate_ids
+                )
             )
         )
+    persisted_work_ids = {
+        candidate["candidate_id"] for candidate in work
+        if isinstance(candidate, dict)
+        and isinstance(candidate.get("candidate_id"), str)
+    }
+    ready_resume_source_ids = {
+        candidate.get("source_id") for candidate in work
+        if isinstance(candidate, dict) and candidate.get("state") == "READY"
+        and isinstance(candidate.get("source_id"), str)
+    }
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
@@ -1302,6 +1482,10 @@ def run(mode, store, providers, endpoint, clock):
     source_index = {row["id"]: row for row in sources if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
     for selected in due:
+        if selected["source_id"] in ready_resume_source_ids:
+            # A durable READY maintenance candidate is replayed from its
+            # attested observation; do not refetch or reapply maintenance.
+            continue
         source_row = source_index.get(selected["source_id"])
         if source_row is None or not callable(fetcher):
             result["held_candidate_ids"].append(selected["source_id"])
@@ -1321,6 +1505,9 @@ def run(mode, store, providers, endpoint, clock):
             continue
         for item in items:
             candidate = item["candidate"]
+            if candidate["candidate_id"] in persisted_work_ids:
+                # The saved revision is the source of truth for this operation.
+                continue
             if candidate["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}:
                 if not callable(maintainer):
                     result["held_candidate_ids"].append(candidate["candidate_id"])
@@ -1393,6 +1580,35 @@ def run(mode, store, providers, endpoint, clock):
             else:
                 work.append(candidate)
 
+    maintenance_authority = _receipt_authority(
+        providers, endpoint, control, runtime,
+    )
+    for candidate in work:
+        if not isinstance(candidate, dict) or candidate.get("state") != "READY":
+            continue
+        ident = candidate.get("candidate_id")
+        if not isinstance(ident, str):
+            continue
+        recovered = _recover_ready_maintenance(
+            candidate,
+            context,
+            source_index,
+            today,
+            endpoint,
+            maintenance_authority or {},
+        )
+        if recovered is None:
+            result["held_candidate_ids"].append(ident)
+            continue
+        maintenance_result, observation, maintenance_context = recovered
+        curated_results[ident] = maintenance_result
+        maintenance_observations[ident] = deepcopy(observation)
+        candidate_contexts[ident] = deepcopy(maintenance_context)
+        receipt_summary = _receipt_summary(ident, maintenance_result)
+        if receipt_summary is not None:
+            receipts.append(receipt_summary)
+        result["ready_candidate_ids"].append(ident)
+
     discover = providers.get("discover_candidates")
     if not quota_unknown and callable(discover):
         try:
@@ -1412,7 +1628,13 @@ def run(mode, store, providers, endpoint, clock):
         if not isinstance(ident, str) or ident in seen:
             continue
         seen.add(ident)
-        if quota_unknown:
+        if candidate.get("state") == "BATCHED" \
+                and ident not in batched_candidate_ids:
+            result["held_candidate_ids"].append(ident)
+            continue
+        if quota_unknown and candidate.get("state") not in {
+            "CURATED", "READY", "BATCHED",
+        }:
             result["quota_holds"] += 1
             result["held_candidate_ids"].append(ident)
             continue
@@ -1477,7 +1699,11 @@ def run(mode, store, providers, endpoint, clock):
         result["ready_candidate_ids"].append(ident)
         try:
             head, updated = store.load()
-            updated["candidates"][ident] = ready_candidate
+            if candidate.get("state") != "BATCHED":
+                updated["candidates"][ident] = ready_candidate
+            elif not isinstance(updated["candidates"].get(ident), dict) \
+                    or updated["candidates"][ident].get("state") != "BATCHED":
+                raise ValueError("batched_candidate_state_conflict")
         except Exception:
             # A candidate must only be affected by its own state read/update
             # cycle; unrelated candidates keep their independent outcomes.
@@ -1494,10 +1720,33 @@ def run(mode, store, providers, endpoint, clock):
     result["ready_candidate_ids"] = sorted(set(result["ready_candidate_ids"]))
     result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
     result["receipts"] = sorted(receipts, key=lambda item: item["candidate_id"])
+    context_receipts = context.get("receipts")
+    if isinstance(context_receipts, dict):
+        context_receipts.update(deepcopy(curated_results))
     if result["ready_candidate_ids"] and mode in {"assisted", "autonomous"}:
+        ready_for_batch = [
+            validate_candidate(curated_results[ident]["candidate"])
+            for ident in result["ready_candidate_ids"]
+            if ident in curated_results
+        ]
+        new_candidates = [
+            candidate for candidate in ready_for_batch
+            if candidate["candidate_id"] not in batched_candidate_ids
+        ]
+        if new_candidates:
+            # Persisted BATCHED candidates already belong to an exact existing
+            # batch. Never combine them with newly resumed unbatched candidates
+            # into a second batch or a second PR.
+            ready_for_batch = new_candidates
+        elif batched_candidate_ids_by_batch:
+            first_batch_id = sorted(batched_candidate_ids_by_batch)[0]
+            first_batch_candidates = batched_candidate_ids_by_batch[first_batch_id]
+            ready_for_batch = [
+                candidate for candidate in ready_for_batch
+                if candidate["candidate_id"] in first_batch_candidates
+            ]
         _prepare_and_publish(
-            [validate_candidate(curated_results[ident]["candidate"])
-             for ident in result["ready_candidate_ids"]],
+            ready_for_batch,
             curated_results,
             context,
             store,

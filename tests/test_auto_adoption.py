@@ -1,5 +1,10 @@
+import base64
+from contextlib import contextmanager
 import copy
+import hashlib
 import json
+import os
+from types import SimpleNamespace
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -9,6 +14,7 @@ import advisory
 import auto_adoption as a
 import compass
 import generator
+import knowledge_pipeline
 import maintenance
 
 
@@ -465,6 +471,8 @@ class AutoAdoptionTests(unittest.TestCase):
                 patch.object(a, "dispatch_validation"), \
                 patch.object(a, "verify_merge_inputs"), \
                 patch.object(a, "read_pr", side_effect=[draft, clean]), \
+                patch.object(knowledge_pipeline, "_LEGACY_VERIFIED_TRANSITIONS",
+                             {}, create=True), \
                 patch.object(a, "gh", side_effect=[
                     ready, subprocess.CalledProcessError(1, "gh"),
                     merged_commit, None,
@@ -551,6 +559,389 @@ class AutoAdoptionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "merge_reconcile_required"):
                 a.merge_and_publish(self.endpoint, master, prepared, {})
             self.assertEqual(gh.call_count, 2)
+
+
+def legacy_control_blob(epoch, authority, mode):
+    return (
+        json.dumps({
+            "schema_version": 1,
+            "epoch": epoch,
+            "writer_authority": authority,
+            "pipeline_mode": mode,
+        }, sort_keys=True, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+
+
+def legacy_blob_sha(content):
+    return hashlib.sha1(f"blob {len(content)}\0".encode("ascii") + content).hexdigest()
+
+
+def legacy_env(master, **overrides):
+    """Runtime identity exactly as the legacy adoption workflow receives it."""
+    env = {
+        "GITHUB_REPOSITORY": a.REPO,
+        "GITHUB_REF": "refs/heads/master",
+        "GITHUB_SHA": master,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_ACTOR": "yohi",
+        "KNOWLEDGE_CONTROL_TRIGGERING_ACTOR": "yohi",
+        "KNOWLEDGE_CONTROL_OPERATION": "legacy_auto_adoption",
+        "KNOWLEDGE_CONTROL_MODE": "legacy",
+        "KNOWLEDGE_CONTROL_ENABLED": "true",
+    }
+    env.update(overrides)
+    return env
+
+
+def tree_entry(path, content):
+    return {"path": path, "mode": "100644", "type": "blob", "sha": a.blob_id(content)}
+
+
+def jdump(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+@contextmanager
+def fenced(fake, *, env_overrides=None, runtime_observer=None):
+    """Run one adoption merge against the real Live Control Fence.
+
+    Only the external ``gh api`` subprocess boundary is faked: compass.gh,
+    knowledge_pipeline.guard_legacy_effect, GitHubControlEndpoint and
+    load_live_control all run as in production. Control epoch and verified
+    transition registries are reset per test.
+    """
+    transitions = {}
+    env = legacy_env(fake.base_master, **(env_overrides or {}))
+    original_run = compass.subprocess.run
+
+    def run_double(cmd, **kwargs):
+        if len(cmd) > 2 and cmd[0] == "gh" and cmd[1] == "api":
+            out = fake.api(list(cmd[2:]), kwargs.get("input"))
+            return SimpleNamespace(
+                args=cmd, returncode=0, stdout=out if isinstance(out, str) else "", stderr="",
+            )
+        return original_run(cmd, **kwargs)
+
+    with patch.dict(os.environ, env), \
+            patch.object(compass.subprocess, "run", new=run_double), \
+            patch.object(knowledge_pipeline, "_LEGACY_CONTROL_EPOCHS", {}, create=True), \
+            patch.object(knowledge_pipeline, "_LEGACY_VERIFIED_TRANSITIONS",
+                         transitions, create=True):
+        if runtime_observer is not None:
+            real_runtime = knowledge_pipeline._legacy_runtime_from_environment
+
+            def spy(operation=None):
+                runtime = real_runtime(operation)
+                runtime_observer.append((operation, runtime.get("master_sha")))
+                return runtime
+
+            with patch.object(knowledge_pipeline, "_legacy_runtime_from_environment",
+                              new=spy, create=True):
+                yield SimpleNamespace(transitions=transitions, fake=fake)
+            return
+        yield SimpleNamespace(transitions=transitions, fake=fake)
+
+
+class FakeLegacyGitHub:
+    """gh api REST double for the legacy adoption merge flow.
+
+    It can only answer the routes that flow legitimately calls; anything else
+    raises AssertionError so tests fail loudly instead of silently drifting.
+    """
+
+    def __init__(self, *, head, master, merge_sha="c" * 40):
+        self.base_master = master
+        self.master = master
+        self.head = head
+        self.number = 4
+        self.branch = "compass-proposals/" + "e" * 64
+        self.control = {"schema_version": 1, "epoch": 1,
+                        "writer_authority": "legacy", "pipeline_mode": "manual"}
+        self.merge_sha = merge_sha
+        self.merge_mode = "respond"   # "respond" (intact) or "lost" (no response)
+        self.landed = True            # whether a lost merge still landed
+        self.rogue_master = None      # unrelated commit landing at merge time
+        self.merge_parents = None     # optional parents override of the merge
+        self.merge_tree = None        # optional tree override of the merge
+        self.control_changes = None   # control fields changed by the merge commit
+        self.merge_calls = 0
+        self.dispatch_calls = 0
+        old_tree = "o" * 40
+        new_tree = "t" * 40
+        self.trees = {
+            old_tree: {"truncated": False,
+                       "tree": [tree_entry("registry/practices.json", "old")]},
+            new_tree: {"truncated": False,
+                       "tree": [tree_entry("registry/practices.json", "new")]},
+        }
+        self.commits = {
+            master: {"tree": {"sha": old_tree},
+                     "parents": [{"sha": "0" * 40}, {"sha": "p" * 40}]},
+            head: {"tree": {"sha": new_tree},
+                   "parents": [{"sha": "c" * 40}, {"sha": master}]},
+        }
+        self.validation_run = {
+            "id": 42,
+            "head_sha": master,
+            "head_branch": "master",
+            "event": "workflow_dispatch",
+            "path": a.VALIDATION_PATH,
+            "display_title": a.validation_title(
+                self.number, head, master, "42-1"),
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "actor": {"login": a.BOT},
+            "triggering_actor": {"login": a.BOT},
+            "repository": {"full_name": a.REPO},
+            "head_repository": {"full_name": a.REPO},
+        }
+        self.validation_jobs = {
+            "total_count": 1,
+            "jobs": [{
+                "id": 421,
+                "run_id": 42,
+                "run_attempt": 1,
+                "head_sha": master,
+                "name": "validate",
+                "status": "completed",
+                "conclusion": "success",
+                "steps": [{"name": "Validate exact prepared adoption",
+                           "status": "completed", "conclusion": "success"}],
+            }],
+        }
+        self.pr = {
+            "number": self.number,
+            "node_id": "pr4",
+            "state": "open",
+            "draft": False,
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "user": {"login": a.BOT},
+            "base": {"ref": "master", "repo": {"full_name": a.REPO}},
+            "head": {"ref": self.branch, "sha": head, "repo": {"full_name": a.REPO}},
+        }
+
+    def control_bytes(self):
+        return legacy_control_blob(
+            self.control["epoch"], self.control["writer_authority"],
+            self.control["pipeline_mode"],
+        )
+
+    def apply_merge(self):
+        if self.control_changes:
+            self.control.update(self.control_changes)
+        parents = (
+            [self.master, self.head]
+            if self.merge_parents is None else list(self.merge_parents)
+        )
+        self.commits[self.merge_sha] = {
+            "tree": {"sha": self.merge_tree if self.merge_tree else "t" * 40},
+            "parents": [{"sha": sha} for sha in parents],
+        }
+        self.master = self.merge_sha
+
+    def merge(self, input_json):
+        self.merge_calls += 1
+        payload = json.loads(input_json)
+        assert payload["sha"] == self.head and payload["merge_method"] == "merge", payload
+        if self.rogue_master is not None:
+            self.commits.setdefault(self.rogue_master, {
+                "tree": {"sha": "o" * 40}, "parents": [{"sha": self.base_master}],
+            })
+            self.master = self.rogue_master
+        if self.merge_mode == "lost":
+            if self.landed:
+                self.apply_merge()
+            raise subprocess.CalledProcessError(1, "gh")
+        self.apply_merge()
+        return jdump({"merged": True, "sha": self.merge_sha})
+
+    def api(self, args, input_json):
+        method = "GET"
+        for index, token in enumerate(args):
+            if token == "--method":
+                method = args[index + 1].upper()
+        # compass.gh appends flags ("--input", "-") after the API path.
+        tail = next(arg for arg in args
+                    if isinstance(arg, str) and arg.startswith("repos/"))
+        endpoint = f"repos/{a.REPO}"
+        if tail == f"{endpoint}/git/ref/heads/master":
+            return jdump({
+                "ref": "refs/heads/master",
+                "object": {"type": "commit", "sha": self.master},
+            })
+        if tail == f"{endpoint}/git/ref/heads/{self.branch}":
+            return jdump({
+                "ref": self.branch,
+                "object": {"type": "commit", "sha": self.head},
+            })
+        if tail.startswith(f"{endpoint}/contents/registry/knowledge-control.json"):
+            body = self.control_bytes()
+            return jdump({
+                "type": "file",
+                "path": "registry/knowledge-control.json",
+                "encoding": "base64",
+                "sha": legacy_blob_sha(body),
+                "content": base64.b64encode(body).decode("ascii"),
+            })
+        if tail.startswith(f"{endpoint}/git/commits/"):
+            commit = self.commits.get(tail.rsplit("/", 1)[1])
+            assert commit is not None, f"unknown commit: {tail}"
+            return jdump(commit)
+        if tail.startswith(f"{endpoint}/compare/"):
+            return jdump({"merge_base_commit": {"sha": self.base_master}})
+        if tail.startswith(f"{endpoint}/git/trees/"):
+            tree = self.trees.get(tail.rsplit("/", 1)[1].split("?", 1)[0])
+            assert tree is not None, f"unknown tree: {tail}"
+            return jdump(tree)
+        if tail == f"{endpoint}/pulls/{self.number}":
+            return jdump(self.pr)
+        if tail == f"{endpoint}/pulls/{self.number}/merge":
+            assert method == "PUT", args
+            return self.merge(input_json)
+        if tail == f"{endpoint}/actions/workflows/pages.yml/dispatches":
+            assert method == "POST", args
+            assert json.loads(input_json) == {"ref": "master"}, input_json
+            self.dispatch_calls += 1
+            return ""
+        if tail.startswith(f"{endpoint}/actions/workflows/validate-adoption.yml/runs?"):
+            return jdump({"workflow_runs": [self.validation_run]})
+        if tail == f"{endpoint}/actions/runs/{self.validation_run['id']}":
+            return jdump(self.validation_run)
+        if tail.startswith(
+            f"{endpoint}/actions/runs/{self.validation_run['id']}/attempts/",
+        ):
+            return jdump(self.validation_jobs)
+        raise AssertionError(f"unexpected gh api route: {args}")
+
+
+class LegacyMergeFenceTests(unittest.TestCase):
+    """F001 acceptance: the real compass.gh + Live Control Fence around merges."""
+
+    def setUp(self):
+        self.head = "a" * 40
+        self.master = "b" * 40
+        self.endpoint = "repos/" + a.REPO
+        self.validation_env = {"GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "1"}
+
+    def no_sleep(self, _seconds):
+        self.fail("unexpected sleep in merge flow")
+
+    def flow(self, fake, *, env_overrides=None, runtime_observer=None):
+        prepared = (fake.number, fake.head, "t" * 40, "receipt")
+        with fenced(fake, env_overrides=env_overrides,
+                    runtime_observer=runtime_observer) as state:
+            result = a.merge_and_publish(
+                self.endpoint, self.master, prepared, dict(self.validation_env),
+                sleep=self.no_sleep)
+        return result, state
+
+    def attempt(self, fake, expected, *, env_overrides=None, runtime_observer=None):
+        prepared = (fake.number, fake.head, "t" * 40, "receipt")
+        with fenced(fake, env_overrides=env_overrides,
+                    runtime_observer=runtime_observer) as state:
+            with self.assertRaisesRegex(ValueError, expected):
+                a.merge_and_publish(
+                    self.endpoint, self.master, prepared, dict(self.validation_env),
+                    sleep=self.no_sleep)
+        return state
+
+    def test_f001_t01_verified_legit_merge_transition(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        result, state = self.flow(fake)
+        self.assertEqual(result, "MERGED")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 1)
+        self.assertEqual(state.transitions, {
+            "legacy_auto_adoption": {"base_sha": self.master, "merge_sha": "c" * 40},
+        })
+
+    def test_f001_t02_pages_dispatch_after_merge_uses_updated_runtime(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        observed = []
+        result, state = self.flow(fake, runtime_observer=observed)
+        self.assertEqual(result, "MERGED")
+        self.assertEqual(fake.dispatch_calls, 1)
+        # First guarded write sees the ambient master; the pages dispatch is
+        # only permitted with the runtime rebased to the verified merge commit.
+        self.assertEqual(observed, [
+            ("legacy_auto_adoption", self.master),
+            ("legacy_auto_adoption", "c" * 40),
+        ])
+
+    def test_f001_t03_tree_mismatch_after_merge_denies_pages_dispatch(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.merge_tree = "w" * 40
+        state = self.attempt(fake, "merge_reconcile_required")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+        self.assertEqual(state.transitions, {})
+
+    def test_f001_t04_parents_mismatch_after_merge_denies_pages_dispatch(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.rogue_master = "c" * 40
+        fake.merge_parents = ["c" * 40, self.head]
+        state = self.attempt(fake, "merge_reconcile_required")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+        self.assertEqual(state.transitions, {})
+
+    def test_f001_t05_unrelated_master_update_fails_closed(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.merge_mode = "lost"
+        fake.landed = False
+        fake.rogue_master = "d" * 40
+        state = self.attempt(fake, "merge_reconcile_required")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+        self.assertEqual(state.transitions, {})
+
+    def test_f001_t06_epoch_change_during_merge_denies_subsequent_writes(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.control_changes = {"epoch": 8}
+        state = self.attempt(fake, "legacy_control_denied")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+        self.assertEqual(state.transitions, {
+            "legacy_auto_adoption": {"base_sha": self.master, "merge_sha": "c" * 40},
+        })
+
+    def test_f001_t07_authority_change_during_merge_denies_subsequent_writes(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.control_changes = {"writer_authority": "stopped"}
+        state = self.attempt(fake, "legacy_control_denied")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+
+    def test_f001_t08_lost_response_verified_merge_reconciles_without_duplicate(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.merge_mode = "lost"
+        fake.landed = True
+        result, state = self.flow(fake)
+        self.assertEqual(result, "MERGED")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 1)
+        self.assertEqual(state.transitions, {
+            "legacy_auto_adoption": {"base_sha": self.master, "merge_sha": "c" * 40},
+        })
+
+    def test_f001_t09_lost_response_unknown_stays_reconcile_required(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.merge_mode = "lost"
+        fake.landed = False
+        state = self.attempt(fake, "merge_reconcile_required")
+        self.assertEqual(fake.merge_calls, 1)
+        self.assertEqual(fake.dispatch_calls, 0)
+        self.assertEqual(state.transitions, {})
+
+    def test_f001_t10_stopped_manual_denies_merge_and_pages_dispatch(self):
+        fake = FakeLegacyGitHub(head=self.head, master=self.master)
+        fake.control["writer_authority"] = "stopped"
+        with self.assertRaisesRegex(ValueError, "legacy_control_denied"):
+            self.flow(fake)
+        self.assertEqual(fake.merge_calls, 0)
+        self.assertEqual(fake.dispatch_calls, 0)
 
 
 if __name__ == "__main__":

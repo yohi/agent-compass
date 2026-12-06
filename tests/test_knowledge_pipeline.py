@@ -1,5 +1,5 @@
 import copy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
@@ -8,6 +8,7 @@ from unittest.mock import patch
 import auto_adoption
 import knowledge_pipeline
 import knowledge_batch
+import knowledge_curator
 import knowledge_domains
 import knowledge_state
 from knowledge_state import GitStateBackend, InMemoryStore, empty_state
@@ -398,6 +399,181 @@ class CountingStore(InMemoryStore):
         return super().commit(expected_head, state)
 
 
+class ReceiptBatchPipelineEndpoint(BatchPipelineEndpoint, ReceiptEndpoint):
+    """Batch endpoint with the real receipt API/run-authentication fixture."""
+
+    def __init__(self, context, store):
+        BatchPipelineEndpoint.__init__(self, context, store)
+        ReceiptEndpoint.__init__(self)
+
+
+class StaticCuratorProvider:
+    def __init__(self, endpoint):
+        self.endpoint = endpoint
+        self.routes = [{
+            "provider": "groq",
+            "model": "openai/gpt-oss-120b",
+            "max_tokens": 1024,
+        }]
+        self.responses = []
+        self.calls = 0
+
+    def queue_adopt(self, candidate, context):
+        decision = make_curator_result(candidate, context)["decision"]
+        self.responses.append(json.dumps({
+            "items": [{
+                field: decision[field]
+                for field in (
+                    "candidate_id", "revision_digest", "verdict",
+                    "semantic_risk", "risk_reason", "reason",
+                    "revision_or_null", "evidence_requests",
+                )
+            }],
+        }, separators=(",", ":")))
+
+    def answer_items(self, _route, _prompt):
+        self.calls += 1
+        if not self.responses:
+            raise AssertionError("unexpected inference during receipt recovery")
+        return self.responses.pop(0)
+
+
+class AdvancingFixtureClock:
+    def __init__(self):
+        self.instant = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        current = self.instant
+        self.instant += timedelta(seconds=15)
+        return current
+
+
+def pipeline_authority(endpoint):
+    authority = endpoint.receipt_authority()
+    runtime = endpoint.runtime_context()
+    authority.update({
+        "repository": REPOSITORY,
+        "master_sha": runtime["master_sha"],
+        "workflow_path": runtime["workflow_path"],
+        "workflow_blob_sha": runtime["workflow_blob_sha"],
+        "run_id": runtime["run_id"],
+        "run_attempt": runtime["run_attempt"],
+        "job_id": runtime["job_id"],
+        "control_epoch": runtime["control_epoch"],
+    })
+    return authority
+
+
+def seed_authenticated_curated(endpoint, store, provider, candidate, context, clock):
+    """Create a real attested CURATOR receipt and persist its CURATED state."""
+    authority = pipeline_authority(endpoint)
+    with patch("knowledge_curator.time.sleep", side_effect=lambda _seconds: None), \
+            patch.object(knowledge_curator, "_last_provider_request_at", None):
+        provider.queue_adopt(candidate, context)
+        pending = knowledge_curator.curate(
+            candidate, context, store, provider, None, clock, authority,
+        )
+        if pending.get("authenticated") is not True:
+            endpoint.attest(pending["receipt"])
+            curated = knowledge_curator.curate(
+                pending["candidate"], context, store, provider, None, clock, authority,
+            )
+        else:
+            curated = pending
+    if curated.get("authenticated") is not True or curated.get("state") != "CURATED":
+        raise AssertionError(f"failed to seed authenticated curated candidate: {curated}")
+    return curated
+
+
+def saved_semantic_fixture(candidate_ids=("c" * 64,), *, dependencies=None):
+    candidates = []
+    contexts = {}
+    for ident in candidate_ids:
+        candidate = make_candidate(
+            candidate_id=ident,
+            dependencies=(dependencies or {}).get(ident, []),
+        )
+        candidate["state"] = "VALIDATED"
+        candidates.append(candidate)
+        contexts[ident] = make_context(candidate)
+    shared = shared_pipeline_context(contexts[candidates[0]["candidate_id"]])
+    shared["candidate_contexts"] = copy.deepcopy(contexts)
+    shared["receipts"] = {}
+    store = CountingStore()
+    endpoint = ReceiptBatchPipelineEndpoint(shared, store)
+    provider = StaticCuratorProvider(endpoint)
+    clock = AdvancingFixtureClock()
+    for index, candidate in enumerate(candidates):
+        # ReceiptEndpoint models one attestation log per run/job. Keep seeded
+        # receipts independently recoverable instead of overwriting the prior
+        # candidate's attestation when several candidates share this fixture.
+        endpoint.runtime["run_id"] = 101 + index
+        endpoint.runtime["job_id"] = 102 + index
+        seed_authenticated_curated(
+            endpoint, store, provider, candidate,
+            contexts[candidate["candidate_id"]], clock,
+        )
+    return candidates, contexts, shared, store, endpoint, provider
+
+
+def resume_saved_candidates(store, endpoint, provider, *, discover=None):
+    def curate(candidate, context, fenced_store, fenced_provider, fetch, clock, authority):
+        return knowledge_curator.curate(
+            candidate, context, fenced_store, fenced_provider, fetch, clock, authority,
+        )
+
+    return knowledge_pipeline.run(
+        "assisted",
+        store,
+        {
+            "discover_candidates": discover or (lambda *_: []),
+            "curate": curate,
+            "curator_provider": provider,
+        },
+        endpoint,
+        Clock(),
+    )
+
+
+def saved_ready_maintenance_fixture():
+    semantic = make_candidate()
+    shared = shared_pipeline_context(make_context(semantic))
+    source_row = shared["sources"][semantic["source_id"]]
+    entries = knowledge_domains.observe_source(
+        source_row,
+        {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+        shared,
+        "2026-12-05",
+    )
+    entry = next(
+        row for row in entries
+        if row["candidate"]["type"] == "SOURCE_UPDATE"
+    )
+    candidate = copy.deepcopy(entry["candidate"])
+    candidate["state"] = "READY"
+    observation = copy.deepcopy(entry["observation"])
+    state = empty_state()
+    state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+    store = CountingStore(state)
+    shared["candidate_contexts"] = {}
+    shared["receipts"] = {}
+    shared["maintenance_observations"] = {}
+    endpoint = ReceiptBatchPipelineEndpoint(shared, store)
+    maintenance_context = knowledge_pipeline._maintenance_candidate_context(
+        shared, candidate, observation, source_row, None, "2026-12-05",
+    )
+    shared["candidate_contexts"][candidate["candidate_id"]] = maintenance_context
+    endpoint.context = copy.deepcopy(shared)
+    endpoint.snapshot["context"] = copy.deepcopy(shared)
+    authority = pipeline_authority(endpoint)
+    receipt = knowledge_domains.maintenance_receipt(
+        candidate, observation, maintenance_context, authority,
+    )
+    knowledge_state.publish_receipt(receipt, endpoint, authority)
+    endpoint.attest(receipt)
+    return candidate, observation, store, endpoint
+
+
 class FencedGitEndpoint(PipelineEndpoint):
     def __init__(self):
         super().__init__()
@@ -581,6 +757,316 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(curate_calls, [candidate["candidate_id"]])
         self.assertEqual(create_calls, [])
         self.assertEqual(endpoint.created[plan["batch_id"]], prepared)
+
+    def test_f002_t01_limit_omission_stays_curated_and_resumes_next_run(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture(("c" * 64, "d" * 64))
+        original_digests = {
+            candidate["candidate_id"]: revision_digest(candidate)
+            for candidate in candidates
+        }
+        inference_calls = provider.calls
+        actual_plan = knowledge_batch.plan_batch
+
+        with patch.object(
+            knowledge_batch, "plan_batch",
+            side_effect=lambda ready, context: actual_plan(ready, context, limit=1),
+        ):
+            first = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        first_id = first["batch_id"]
+        _, first_state = store.load()
+        first_batch_ids = {
+            item["candidate_id"]
+            for item in first_state["batches"][first_id]["items"]
+        }
+        self.assertEqual(len(first_batch_ids), 1)
+        omitted_id = next(
+            candidate["candidate_id"] for candidate in candidates
+            if candidate["candidate_id"] not in first_batch_ids
+        )
+        self.assertEqual(first_state["candidates"][omitted_id]["state"], "CURATED")
+        self.assertEqual(
+            revision_digest(first_state["candidates"][omitted_id]),
+            original_digests[omitted_id],
+        )
+
+        second = resume_saved_candidates(store, endpoint, provider)
+        self.assertEqual(second["status"], "BATCH_PREPARED", second)
+        self.assertNotEqual(second["batch_id"], first_id)
+        _, second_state = store.load()
+        resumed_items = {
+            item["candidate_id"]
+            for item in second_state["batches"][second["batch_id"]]["items"]
+        }
+        self.assertEqual(resumed_items, {omitted_id})
+        self.assertEqual(
+            {item["candidate_id"] for item in second_state["batches"][first_id]["items"]},
+            first_batch_ids,
+        )
+        self.assertEqual(provider.calls, inference_calls)
+        for ident, digest in original_digests.items():
+            self.assertEqual(revision_digest(second_state["candidates"][ident]), digest)
+
+    def test_f002_t02_ready_maintenance_recovers_maintenance_receipt_without_reapply(self):
+        candidate, observation, store, endpoint = saved_ready_maintenance_fixture()
+        candidate_id = candidate["candidate_id"]
+        calls = {"maintain": 0, "curate": 0}
+        captured = []
+
+        def prepare(ready, curated, context, *_args):
+            captured.append((
+                copy.deepcopy(ready), copy.deepcopy(curated), copy.deepcopy(context),
+            ))
+
+        with patch.object(knowledge_pipeline, "_prepare_and_publish", side_effect=prepare):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "discover_candidates": lambda *_: [],
+                    "fetch_source": lambda *_: self.fail(
+                        "READY maintenance recovery must not refetch",
+                    ),
+                    "maintain": lambda *_: calls.__setitem__(
+                        "maintain", calls["maintain"] + 1,
+                    ),
+                    "curate": lambda *_: calls.__setitem__(
+                        "curate", calls["curate"] + 1,
+                    ),
+                },
+                endpoint,
+                Clock(),
+            )
+
+        self.assertIn(candidate_id, result["ready_candidate_ids"])
+        self.assertEqual(calls, {"maintain": 0, "curate": 0})
+        self.assertEqual(len(captured), 1)
+        ready, curated, context = captured[0]
+        self.assertEqual([item["candidate_id"] for item in ready], [candidate_id])
+        self.assertEqual(ready[0]["state"], "READY")
+        recovered = curated[candidate_id]
+        self.assertEqual(recovered["decision"]["kind"], "MAINTENANCE")
+        self.assertEqual(
+            context["maintenance_observations"][candidate_id], observation,
+        )
+        self.assertEqual(
+            context["receipts"][candidate_id]["decision"]["kind"], "MAINTENANCE",
+        )
+
+    def test_f002_t03_persisted_curated_candidate_survives_prebatch_interruption(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture()
+        candidate_id = candidates[0]["candidate_id"]
+        inference_calls = provider.calls
+        with patch.object(
+            knowledge_pipeline, "_prepare_and_publish",
+            side_effect=RuntimeError("simulated interruption before batch"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "simulated interruption"):
+                resume_saved_candidates(store, endpoint, provider)
+
+        _, interrupted = store.load()
+        self.assertEqual(interrupted["candidates"][candidate_id]["state"], "CURATED")
+        self.assertEqual(interrupted["batches"], {})
+        resumed = resume_saved_candidates(
+            store, endpoint, provider, discover=lambda *_: [],
+        )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertEqual(provider.calls, inference_calls)
+
+    def test_f002_t06_missing_receipt_holds_only_candidate_without_inference(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture(("c" * 64, "d" * 64))
+        missing_id = candidates[0]["candidate_id"]
+        missing_comment_id = next(
+            comment_id for (issue, comment_id), comment in endpoint.comments.items()
+            if issue == 77 and missing_id in comment["body"]
+        )
+        del endpoint.comments[(77, missing_comment_id)]
+        inference_calls = provider.calls
+
+        result = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertIn(missing_id, result["held_candidate_ids"])
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        _, state = store.load()
+        self.assertEqual(state["candidates"][missing_id]["state"], "CURATED")
+        self.assertEqual(provider.calls, inference_calls)
+        batch_ids = {
+            item["candidate_id"]
+            for item in state["batches"][result["batch_id"]]["items"]
+        }
+        self.assertEqual(batch_ids, {candidates[1]["candidate_id"]})
+
+    def test_f002_t07_changed_evidence_policy_or_revision_never_inherits_receipt(self):
+        for changed_field in ("evidence", "policy", "revision"):
+            with self.subTest(changed_field=changed_field):
+                candidates, _contexts, _shared, store, endpoint, provider = \
+                    saved_semantic_fixture()
+                candidate_id = candidates[0]["candidate_id"]
+                if changed_field == "revision":
+                    head, state = store.load()
+                    old = state["candidates"][candidate_id]
+                    revised = copy.deepcopy(old)
+                    revised["revision"] += 1
+                    revised["proposed"]["en"] = "Changed revision must not inherit approval."
+                    revised["provenance"]["parent_revision_digest"] = revision_digest(old)
+                    state["candidates"][candidate_id] = revised
+                    store.commit(head, state)
+                else:
+                    candidate_context = endpoint.snapshot["context"][
+                        "candidate_contexts"
+                    ][candidate_id]
+                    if changed_field == "policy":
+                        candidate_context["policy_identity"] = "0" * 64
+                    else:
+                        candidate_context["verified_evidence"] = []
+                        candidate_context["evidence_digest"] = hashlib.sha256(
+                            canonical([]),
+                        ).hexdigest()
+                inference_calls = provider.calls
+
+                result = resume_saved_candidates(store, endpoint, provider)
+
+                self.assertIn(candidate_id, result["held_candidate_ids"])
+                _, state = store.load()
+                self.assertEqual(state["candidates"][candidate_id]["state"], "CURATED")
+                self.assertEqual(provider.calls, inference_calls)
+                self.assertNotIn(candidate_id, {
+                    item["candidate_id"]
+                    for batch in state["batches"].values()
+                    for item in batch.get("items", [])
+                })
+
+    def test_f002_t09_t10_terminal_candidates_are_not_re_evaluated(self):
+        for state_value in ("MERGED", "PUBLISHED", "REJECTED", "EXHAUSTED"):
+            with self.subTest(state=state_value):
+                candidates, _contexts, _shared, store, endpoint, provider = \
+                    saved_semantic_fixture()
+                candidate_id = candidates[0]["candidate_id"]
+                head, state = store.load()
+                state["candidates"][candidate_id]["state"] = state_value
+                store.commit(head, state)
+                inference_calls = provider.calls
+                curator_calls = []
+
+                def should_not_curate(*args):
+                    curator_calls.append(args[0]["candidate_id"])
+                    return knowledge_curator.curate(*args)
+
+                result = knowledge_pipeline.run(
+                    "assisted",
+                    store,
+                    {
+                        "discover_candidates": lambda *_: [],
+                        "curate": should_not_curate,
+                        "curator_provider": provider,
+                    },
+                    endpoint,
+                    Clock(),
+                )
+
+                self.assertNotIn(candidate_id, curator_calls)
+                self.assertEqual(provider.calls, inference_calls)
+                self.assertEqual(result["ready_candidate_ids"], [])
+                _, final_state = store.load()
+                self.assertEqual(final_state["candidates"][candidate_id]["state"], state_value)
+                self.assertEqual(final_state["batches"], {})
+
+    def test_f002_t11_quota_unknown_does_not_block_receipt_only_resume(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture()
+        candidate_id = candidates[0]["candidate_id"]
+        head, state = store.load()
+        state["budgets"]["curator"]["reconciliation_required"] = True
+        store.commit(head, state)
+        inference_calls = provider.calls
+
+        result = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        self.assertIn(candidate_id, result["ready_candidate_ids"])
+        self.assertEqual(provider.calls, inference_calls)
+
+    def test_f002_t12_dependency_component_over_limit_is_kept_whole(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture(
+                ("c" * 64, "d" * 64),
+                dependencies={"c" * 64: ["d" * 64]},
+            )
+        inference_calls = provider.calls
+        actual_plan = knowledge_batch.plan_batch
+
+        with patch.object(
+            knowledge_batch, "plan_batch",
+            side_effect=lambda ready, context: actual_plan(ready, context, limit=1),
+        ):
+            result = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertEqual(result["status"], "NO_ELIGIBLE_COMPONENTS", result)
+        self.assertNotIn("batch_id", result)
+        self.assertEqual(
+            set(result["held_candidate_ids"]),
+            {candidate["candidate_id"] for candidate in candidates},
+        )
+        _, state = store.load()
+        self.assertEqual(state["batches"], {})
+        self.assertEqual(
+            {ident for ident, value in state["candidates"].items()
+             if value["state"] == "CURATED"},
+            {candidate["candidate_id"] for candidate in candidates},
+        )
+        self.assertEqual(provider.calls, inference_calls)
+
+    def test_f002_t13_materialization_recovery_replans_saved_candidate(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture()
+        candidate_id = candidates[0]["candidate_id"]
+        inference_calls = provider.calls
+        with patch.object(
+            knowledge_domains, "materialize_group",
+            side_effect=ValueError("temporary materialization conflict"),
+        ):
+            first = resume_saved_candidates(store, endpoint, provider)
+        self.assertEqual(first["status"], "NO_ELIGIBLE_COMPONENTS", first)
+        _, first_state = store.load()
+        self.assertEqual(first_state["candidates"][candidate_id]["state"], "CURATED")
+        self.assertEqual(first_state["batches"], {})
+
+        second = resume_saved_candidates(store, endpoint, provider)
+        self.assertEqual(second["status"], "BATCH_PREPARED", second)
+        self.assertEqual(provider.calls, inference_calls)
+        _, final_state = store.load()
+        self.assertEqual(final_state["candidates"][candidate_id]["state"], "BATCHED")
+
+    def test_f002_t14_bad_receipt_does_not_block_unrelated_valid_candidate(self):
+        candidates, _contexts, _shared, store, endpoint, provider = \
+            saved_semantic_fixture(("c" * 64, "d" * 64))
+        invalid_id = candidates[0]["candidate_id"]
+        comment_id = next(
+            comment_id for (issue, comment_id), comment in endpoint.comments.items()
+            if issue == 77 and invalid_id in comment["body"]
+        )
+        comment = endpoint.comments[(77, comment_id)]
+        receipt = knowledge_state._parse_comment_body(comment["body"])
+        receipt["context_digest"] = "0" * 64
+        comment["body"] = knowledge_state._comment_body(receipt)
+        inference_calls = provider.calls
+
+        result = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertIn(invalid_id, result["held_candidate_ids"])
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        _, state = store.load()
+        self.assertEqual(state["candidates"][invalid_id]["state"], "CURATED")
+        batch_ids = {
+            item["candidate_id"]
+            for item in state["batches"][result["batch_id"]]["items"]
+        }
+        self.assertEqual(batch_ids, {candidates[1]["candidate_id"]})
+        self.assertEqual(provider.calls, inference_calls)
 
     def test_state_ref_update_is_fenced_after_commit_creation(self):
         endpoint = FencedGitEndpoint()

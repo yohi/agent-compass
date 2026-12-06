@@ -305,7 +305,7 @@ def _monitor_issue_write_allowed(args, method, payload):
     return False
 
 
-def gh(*args, payload=None):
+def gh(*args, payload=None, merge_transition=None):
     def request():
         cmd = ["gh", "api", *args]
         if payload is not None:
@@ -337,8 +337,15 @@ def gh(*args, payload=None):
             method = "GET"
     if method in {"POST", "PATCH", "PUT", "DELETE"}:
         import knowledge_pipeline
+        if merge_transition is not None \
+                and operation not in knowledge_pipeline.LEGACY_OPERATIONS:
+            # A claimed merge transition outside a fenced legacy operation is
+            # not a recognized authority to advance the master ref.
+            raise ValueError("legacy_control_denied")
         if operation in knowledge_pipeline.LEGACY_OPERATIONS:
-            return knowledge_pipeline.guard_legacy_effect(operation, request)
+            return knowledge_pipeline.guard_legacy_effect(
+                operation, request, merge_transition=merge_transition,
+            )
         if operation == "monitor":
             if not _monitor_issue_write_allowed(args, method, payload):
                 raise ValueError("monitor_write_scope")

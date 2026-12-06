@@ -1404,3 +1404,102 @@ def recover_receipt_with_pointer(
     return _recover_matching_receipt(
         candidate, reservation_id, context, endpoint, authority, curator_only=True,
     )
+
+
+def recover_maintenance_receipt_for_candidate(
+    candidate: dict,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> dict:
+    """Find a durable Maintenance receipt for one candidate and re-authenticate it.
+
+    Maintenance candidates do not have a reservation row, and their observation
+    exists only in the attested receipt. Search is bounded by the same receipt
+    pagination contract as semantic recovery. Current candidate, Evidence,
+    Context, Policy and authority bindings are supplied by the caller; only
+    observation fields absent from durable candidate state are reconstructed
+    from the API-attested receipt itself.
+    """
+    try:
+        value = validate_candidate(candidate)
+        _validate_authority(authority)
+        issue_number = authority["issue_number"]
+        if not isinstance(context, dict):
+            raise ValueError("receipt_context")
+    except (ValueError, TypeError, KeyError):
+        return {"status": "UNAVAILABLE"}
+
+    authenticated = []
+    saw_matching = False
+    try:
+        comments = _iter_receipt_comments(endpoint, issue_number)
+        for comment in comments:
+            receipt = _receipt_from_comment(comment)
+            if not isinstance(receipt, dict) \
+                    or receipt.get("kind") != "MAINTENANCE" \
+                    or receipt.get("candidate_id") != value["candidate_id"]:
+                continue
+            saw_matching = True
+            comment_id = comment.get("id") if isinstance(comment, dict) else None
+            if type(comment_id) is not int or comment_id <= 0:
+                continue
+            pointer = {
+                "issue_number": issue_number,
+                "comment_id": comment_id,
+                "receipt_sha256": hashlib.sha256(
+                    _canonical_bytes(receipt),
+                ).hexdigest(),
+            }
+            evidence = context.get("verified_evidence", value["evidence"])
+            if not isinstance(evidence, list):
+                continue
+            bound_context = deepcopy(context)
+            bound_context.update({
+                "verified_evidence": deepcopy(evidence),
+                "evidence_digest": context.get(
+                    "evidence_digest",
+                    hashlib.sha256(_canonical_bytes(evidence)).hexdigest(),
+                ),
+                "verified_prior_decision_pointer": deepcopy(
+                    receipt.get("prior_decision_pointer"),
+                ),
+                "observation_id": receipt.get("observation_id"),
+                "operation_kind": receipt.get("operation_kind"),
+                "source_sha256": receipt.get("source_sha256"),
+                "locator_digest": receipt.get("locator_digest"),
+            })
+            try:
+                trusted = authenticate_receipt(
+                    pointer, value, bound_context, endpoint, authority,
+                )
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                continue
+            observation = {
+                "observation_id": trusted["observation_id"],
+                "source_id": value["source_id"],
+                "operation_kind": trusted["operation_kind"],
+                "fetch_status": trusted["fetch_status"],
+                "source_sha256": trusted["source_sha256"],
+                "locator_digest": trusted["locator_digest"],
+                "prior_decision_pointer": deepcopy(
+                    trusted["prior_decision_pointer"],
+                ),
+                "reason": trusted["reason"],
+            }
+            authenticated.append((trusted, pointer, observation))
+            if len(authenticated) > 1:
+                return {"status": "CONFLICT"}
+    except (ValueError, TypeError, KeyError):
+        return {"status": "UNAVAILABLE"}
+    if authenticated:
+        receipt, pointer, observation = authenticated[0]
+        return {
+            "status": "AUTHENTICATED",
+            "receipt": deepcopy(receipt),
+            "pointer": deepcopy(pointer),
+            "observation": deepcopy(observation),
+        }
+    return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}

@@ -426,6 +426,15 @@ def _reservation_records(state, candidate_id):
     return sorted(rows, key=lambda row: row["reserved_at"])
 
 
+def _consumed_reservation_records(state, candidate_id):
+    rows = [
+        row for row in state["attempts"].values()
+        if row["candidate_id"] == candidate_id and row["kind"] == "curator"
+        and row["status"] == "CONSUMED"
+    ]
+    return sorted(rows, key=lambda row: row["reserved_at"])
+
+
 def _curator_attempt_records(state, candidate_id):
     rows = [
         row for row in state["attempts"].values()
@@ -632,6 +641,18 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             return _save_result(
                 store, working, "OWNER_REQUIRED", "pending_operation_reservation_missing",
             )
+    elif working["state"] in _NONCURATION_STATES:
+        # A persisted post-curation candidate must be justified by its already
+        # consumed authenticated decision. Never infer again, or silently
+        # adopt it, when the durable reservation/state pairing is contradictory.
+        if reservations:
+            return _save_result(
+                store, working, "OWNER_REQUIRED",
+                "noncuration_candidate_has_reserved_attempt",
+            )
+        reservations = _consumed_reservation_records(
+            state, working["candidate_id"],
+        )
     receipts = []
     for attempt in reservations:
         attempt_context = {**normalized_context, "reservation_id": attempt["reservation_id"]}
@@ -661,6 +682,13 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
                 store, working, "OWNER_REQUIRED", "pending_operation_receipt_mismatch",
             )
         if working["state"] in _TERMINAL_STATES | _NONCURATION_STATES:
+            if working["state"] in _NONCURATION_STATES:
+                justified = _apply_authenticated(working, receipt, pointer)
+                if justified["state"] != "CURATED":
+                    return _save_result(
+                        store, working, "OWNER_REQUIRED",
+                        "noncuration_candidate_receipt_contradiction",
+                    )
             saved = _persist(
                 store, working, revision_digest(working),
                 consume_reservation_id=reservation_id,

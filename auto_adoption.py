@@ -41,8 +41,8 @@ def require(ok, code):
         raise ValueError(code)
 
 
-def gh(*args, payload=None):
-    return compass.gh(*args, payload=payload)
+def gh(*args, payload=None, merge_transition=None):
+    return compass.gh(*args, payload=payload, merge_transition=merge_transition)
 
 
 def mode_value(env):
@@ -635,6 +635,53 @@ def verify_merge_inputs(endpoint, master, head, branch, expected_tree):
     print("AUTO_ADOPTION_MERGE_INPUTS_VERIFIED", master, head, flush=True)
 
 
+def canonical_merged_master(endpoint, master, head, expected_tree, live):
+    """Read-only canonical check that ``live`` is an exact merge of ``head``.
+
+    The commit at ``live`` must carry the expected tree and the exact
+    ``[master, head]`` parents, and the live master ref must still point at
+    ``live``. Used by both the fenced merge-transition proof and the response
+    -lost reconciliation so acceptance is one identical canonical contract.
+    Raises on any mismatch and returns the verified merge SHA.
+    """
+    actual = gh(f"{endpoint}/git/commits/{live}")
+    if not isinstance(actual, dict) or not isinstance(actual.get("tree"), dict):
+        raise ValueError("merged_tree_or_base_changed")
+    if isinstance(expected_tree, dict):
+        tree_matches = tree_files(endpoint, live) == expected_tree
+    else:
+        tree_matches = actual["tree"].get("sha") == expected_tree
+    parents = (
+        [row.get("sha") for row in actual["parents"]]
+        if isinstance(actual.get("parents"), list) else None
+    )
+    require(tree_matches and parents == [master, head], "merged_tree_or_base_changed")
+    require(adoption.current_ref(endpoint, "master") == live,
+            "master_advanced_after_merge")
+    return live
+
+
+def reconcile_merge_landing(endpoint, master, head, expected_tree, number):
+    """Read-only reconcile of a merge whose response was lost or refused.
+
+    The live master ref decides: unchanged means the merge did not land and the
+    run stays uncertain; an exact verified merge commit is remembered as a
+    verified transition; anything else fails closed. No merge API retry.
+    """
+    live = adoption.current_ref(endpoint, "master")
+    if live == master:
+        print("AUTO_ADOPTION_MERGE_RESPONSE_LOST", number, flush=True)
+        raise ValueError("merge_reconcile_required") from None
+    try:
+        canonical_merged_master(endpoint, master, head, expected_tree, live)
+    except ValueError:
+        print("AUTO_ADOPTION_MERGE_RECONCILE_MISMATCH", number, live, flush=True)
+        raise ValueError("merge_reconcile_required") from None
+    import knowledge_pipeline
+    knowledge_pipeline.record_legacy_transition("legacy_auto_adoption", master, live)
+    return live
+
+
 def merge_and_publish(endpoint, master, prepared, env, sleep=time.sleep):
     number, head, expected_tree, receipt_path = prepared
     require(adoption.current_ref(endpoint, "master") == master, "master_changed_before_merge")
@@ -662,44 +709,43 @@ def merge_and_publish(endpoint, master, prepared, env, sleep=time.sleep):
         return "PENDING"
     verify_merge_inputs(endpoint, master, head, pr["head"]["ref"], expected_tree)
     # GitHub's REST merge SHA guards the HEAD, not an atomic expected-base SHA.
-    # Check the resulting commit/tree before requesting deployment.
-    verified = False
+    # The merge is fenced; a legitimate merge advances the master ref, so the
+    # transition must be canonically verified before any later effect reuses it.
+    fence_verified = []
+
+    def verified_transition(live):
+        sha = canonical_merged_master(
+            endpoint, master, head, expected_tree, live["master_sha"])
+        fence_verified.append(sha)
+        return sha
     try:
         merged = gh("--method", "PUT", f"{endpoint}/pulls/{number}/merge",
                     payload={"sha": head, "merge_method": "merge",
-                             "commit_title": f"Adopt policy-selected knowledge (#{number})"})
+                             "commit_title": f"Adopt policy-selected knowledge (#{number})"},
+                    merge_transition=verified_transition)
         require(merged.get("merged") is True and adoption.commit_sha(merged.get("sha")),
                 "merge_rejected")
         sha = merged["sha"]
+        verified = False
     except subprocess.CalledProcessError:
         # The merge PUT response was lost, so the merge may or may not have
         # landed. Do not retry: a retry could double-apply or merge onto an
         # unrelated master. Reconcile against the live master ref instead.
-        live = adoption.current_ref(endpoint, "master")
-        if live == master:
-            print("AUTO_ADOPTION_MERGE_RESPONSE_LOST", number, flush=True)
-            raise ValueError("merge_reconcile_required") from None
-        actual = gh(f"{endpoint}/git/commits/{live}")
-        tree_matches = isinstance(actual, dict) and (
-            tree_files(endpoint, live) == expected_tree
-            if isinstance(expected_tree, dict)
-            else actual.get("tree", {}).get("sha") == expected_tree
-        )
-        parent_chain = ([v["sha"] for v in actual.get("parents", [])]
-                        if isinstance(actual.get("parents"), list) else None)
-        if not (tree_matches and parent_chain == [master, head]):
-            print("AUTO_ADOPTION_MERGE_RECONCILE_MISMATCH", number, live, flush=True)
-            raise ValueError("merge_reconcile_required") from None
-        sha = live
+        sha = reconcile_merge_landing(endpoint, master, head, expected_tree, number)
         verified = True
+    except ValueError as error:
+        if str(error) != "legacy_control_reconcile_required":
+            raise
+        # The fence refused to bless the observed master change: an unrelated
+        # update raced the merge, or the result did not match the prepared
+        # identity. Reconcile read-only with the same canonical checks.
+        sha = reconcile_merge_landing(endpoint, master, head, expected_tree, number)
+        verified = True
+    if not verified and not fence_verified:
+        # Canonical commit/tree and live ref verification before deployment
+        # whenever the fenced transition proof has not already verified it.
+        sha = canonical_merged_master(endpoint, master, head, expected_tree, sha)
     print("AUTO_ADOPTION_MERGED", number, sha, flush=True)
-    if not verified:
-        actual = gh(f"{endpoint}/git/commits/{sha}")
-        tree_matches = (tree_files(endpoint, sha) == expected_tree if isinstance(expected_tree, dict)
-                        else actual["tree"]["sha"] == expected_tree)
-        require(tree_matches and [v["sha"] for v in actual["parents"]] == [master, head],
-                "merged_tree_or_base_changed")
-    require(adoption.current_ref(endpoint, "master") == sha, "master_advanced_after_merge")
     # GITHUB_TOKEN merges do not trigger ordinary push workflows. Explicit dispatch
     # is supported; existing portal-health workflow verifies the published snapshot.
     gh("--method", "POST", f"{endpoint}/actions/workflows/pages.yml/dispatches", payload={"ref": "master"})
