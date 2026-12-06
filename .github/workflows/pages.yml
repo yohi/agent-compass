@@ -3,6 +3,11 @@ on:
   push:
     branches: [master]
   workflow_dispatch:
+    inputs:
+      build_date:
+        description: "Optional UTC date for a reproducible model-selection snapshot"
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -26,7 +31,15 @@ jobs:
       - run: python compass.py render --check
       - run: python -m unittest discover -s tests -v
       - run: node --check web/app.js && node --check web/changelog.js && node --test tests/test_web.cjs tests/test_model_selection_web.cjs tests/test_changelog_web.cjs
-      - run: python build_site.py --output _site
+      - name: Build site
+        env:
+          PAGES_BUILD_DATE: ${{ github.event.inputs.build_date }}
+        run: |
+          if [ -n "$PAGES_BUILD_DATE" ]; then
+            python build_site.py --output _site --today-utc "$PAGES_BUILD_DATE"
+          else
+            python build_site.py --output _site
+          fi
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site

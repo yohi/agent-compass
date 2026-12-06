@@ -1307,6 +1307,42 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "Curate and attest decision",
         )
 
+    def test_pages_workflow_routes_optional_build_date_to_site_builder(self):
+        text = (ROOT / ".github/workflows/pages.yml").read_text(
+            encoding="utf-8",
+        )
+        dispatch = re.search(
+            r"(?ms)^  workflow_dispatch:\n(?P<body>.*?)(?=^permissions:)",
+            text,
+        )
+        self.assertIsNotNone(dispatch)
+        self.assertRegex(
+            dispatch.group("body"),
+            r"(?m)^    inputs:\n"
+            r"      build_date:\n"
+            r"        description: .+\n"
+            r"        required: false\n"
+            r"        type: string$",
+        )
+
+        build_step = re.search(
+            r"(?ms)^      - name: Build site\n"
+            r"(?P<body>.*?)(?=^      - |\Z)",
+            text,
+        )
+        self.assertIsNotNone(build_step)
+        body = build_step.group("body")
+        self.assertIn(
+            "PAGES_BUILD_DATE: ${{ github.event.inputs.build_date }}",
+            body,
+        )
+        self.assertIn('if [ -n "$PAGES_BUILD_DATE" ]; then', body)
+        self.assertIn(
+            'python build_site.py --output _site --today-utc "$PAGES_BUILD_DATE"',
+            body,
+        )
+        self.assertIn("python build_site.py --output _site", body)
+
     def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
             encoding="utf-8",

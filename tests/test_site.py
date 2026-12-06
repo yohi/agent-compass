@@ -1,7 +1,9 @@
+import copy
 import hashlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -11,6 +13,113 @@ import compass
 import generator
 
 class SiteTests(unittest.TestCase):
+    def test_site_build_cli_honors_pinned_utc_date(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for day in ("2027-02-27", "2027-02-28"):
+                with self.subTest(day=day):
+                    output = Path(tmp) / day
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(build_site.ROOT / "build_site.py"),
+                            "--output",
+                            str(output),
+                            "--today-utc",
+                            day,
+                        ],
+                        cwd=build_site.ROOT,
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    public = json.loads(
+                        (output / "api/v1/model-selection.json")
+                        .read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        public["selection_sha256"],
+                        json.loads((output / "data.json").read_text())[
+                            "model_selection_sha256"
+                        ],
+                    )
+
+    def test_site_build_pinned_date_changes_synthetic_expiry_manifest(self):
+        selection = copy.deepcopy(build_site.model_selection.load())
+        source = next(
+            row for row in selection["sources"]
+            if row["id"] == "openai-selection"
+        )
+        evidence = next(
+            row for row in selection["evidence"] if row["id"] == "MS-003"
+        )
+        content = "Synthetic active evidence ending at the reviewed boundary."
+        source_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        source.update({
+            "verification_state": "ACTIVE",
+            "inspected": "2026-11-29",
+            "expires": "2027-02-27",
+            "content_sha256": source_hash,
+            "last_attempt_at": "2026-11-29T12:00:00Z",
+            "last_error": None,
+        })
+        evidence.update({
+            "reviewed": "2026-11-29",
+            "state": "ACTIVE",
+            "state_reason": None,
+            "source_sha256": source_hash,
+            "evidence_locator": {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(content),
+                "excerpt_sha256": source_hash,
+            },
+        })
+        selection = build_site.model_selection.validate(selection)
+
+        snapshots = {}
+        manifests = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(
+                build_site.model_selection,
+                "load",
+                return_value=selection,
+            ):
+                for day in ("2027-02-27", "2027-02-28"):
+                    output = Path(tmp) / day
+                    metadata = build_site.build(
+                        output,
+                        today_utc=day,
+                        strict_history=False,
+                    )
+                    snapshots[day] = json.loads(
+                        (output / "api/v1/model-selection.json")
+                        .read_text(encoding="utf-8")
+                    )
+                    manifests[day] = json.loads(
+                        (output / "api/v1/manifest.json")
+                        .read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        metadata["model_selection_sha256"],
+                        snapshots[day]["selection_sha256"],
+                    )
+
+        self.assertEqual(
+            [row["id"] for row in snapshots["2027-02-27"]["evidence"]],
+            ["MS-003"],
+        )
+        self.assertEqual(snapshots["2027-02-28"]["evidence"], [])
+        self.assertNotEqual(
+            snapshots["2027-02-27"]["selection_sha256"],
+            snapshots["2027-02-28"]["selection_sha256"],
+        )
+        self.assertNotEqual(
+            manifests["2027-02-27"]["files"]["api/v1/model-selection.json"],
+            manifests["2027-02-28"]["files"]["api/v1/model-selection.json"],
+        )
+
     def test_public_build_and_generator_identity(self):
         with tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "site"
