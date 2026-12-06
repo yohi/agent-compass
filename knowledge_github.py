@@ -2449,18 +2449,23 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_pages_run_created_at")
         return created.astimezone(timezone.utc).date().isoformat()
 
-    def _pages_workflow_runs(self, workflow_id, merge_sha):
+    def _pages_workflow_runs(self, workflow_id, merge_sha, *, event=None):
         self._positive_id(workflow_id, "github_pages_workflow_id")
         self._checked_sha(merge_sha, "github_pages_merge_sha")
+        if event is not None and event not in {"push", "workflow_dispatch"}:
+            raise ValueError("github_pages_run_event")
         runs = []
         total_count = None
         for page in range(1, 11):
-            query = urlencode({
+            query_values = {
                 "branch": "master",
                 "head_sha": merge_sha,
                 "per_page": 100,
                 "page": page,
-            })
+            }
+            if event is not None:
+                query_values["event"] = event
+            query = urlencode(query_values)
             result = self._request(
                 "GET",
                 f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}",
@@ -2496,6 +2501,8 @@ class GitHubPipelineEndpoint:
         matching = []
         seen_ids = set()
         for run in runs:
+            if event is not None and run.get("event") != event:
+                raise ValueError("github_pages_run_event")
             if run.get("event") not in {"push", "workflow_dispatch"}:
                 continue
             run_id = run.get("id")
@@ -2531,20 +2538,34 @@ class GitHubPipelineEndpoint:
         )
         return details, (runs[-1] if runs else None)
 
-    def _pages_run_status(self, merge_sha, run_id=None):
+    def _pages_run_status(
+        self, merge_sha, run_id=None, expected_attempt=None,
+        expected_event=None,
+    ):
+        if expected_event is not None \
+                and expected_event not in {"push", "workflow_dispatch"}:
+            raise ValueError("github_pages_run_event")
         details = self._pages_workflow_info(merge_sha)
-        expected_attempt = None
         if run_id is None:
             runs = self._pages_workflow_runs(
                 details["workflow_id"], merge_sha,
+                event=expected_event,
             )
             if not runs:
                 return {"status": "NOT_FOUND"}
             selected = runs[-1]
             run_id = selected["id"]
-            expected_attempt = selected["run_attempt"]
+            selected_attempt = selected["run_attempt"]
+            if expected_attempt is not None \
+                    and expected_attempt != selected_attempt:
+                raise ValueError("github_pages_run_changed")
+            expected_attempt = selected_attempt
         else:
             self._positive_id(run_id, "github_pages_run_id")
+            if expected_attempt is not None:
+                self._positive_id(
+                    expected_attempt, "github_pages_run_attempt",
+                )
         try:
             run = self.get_run(run_id)
         except GitHubAPIError as exc:
@@ -2564,6 +2585,8 @@ class GitHubPipelineEndpoint:
                 or run.get("head_branch") != "master" \
                 or run.get("head_sha") != merge_sha \
                 or run.get("event") not in {"push", "workflow_dispatch"} \
+                or expected_event is not None \
+                and run.get("event") != expected_event \
                 or not isinstance(repository, dict) \
                 or repository.get("full_name") != REPOSITORY \
                 or not isinstance(head_repository, dict) \
@@ -2606,6 +2629,27 @@ class GitHubPipelineEndpoint:
             "run_id": run_id,
             "run_attempt": attempt,
         }
+
+    def _pages_dispatch_run_status(self, merge_sha, dispatch_attempt):
+        """Reconcile only the workflow_dispatch run for this persisted attempt."""
+        self._positive_id(
+            dispatch_attempt, "github_pages_dispatch_attempt",
+        )
+        details = self._pages_workflow_info(merge_sha)
+        runs = self._pages_workflow_runs(
+            details["workflow_id"], merge_sha, event="workflow_dispatch",
+        )
+        if len(runs) < dispatch_attempt:
+            return {"status": "NOT_FOUND"}
+        if len(runs) > dispatch_attempt:
+            return {"status": "MISMATCH"}
+        selected = runs[-1]
+        return self._pages_run_status(
+            merge_sha,
+            run_id=selected["id"],
+            expected_attempt=selected["run_attempt"],
+            expected_event="workflow_dispatch",
+        )
 
     def _build_publication_manifest(self, merge_sha, build_date):
         """Build the expected manifest from the exact fetched commit tree."""
@@ -2704,6 +2748,15 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_publication_build_date") from None
         return build_date
 
+    def publication_dispatch_attempt(self, batch_id, merge_sha):
+        """Return the next ordinal matching Pages workflow_dispatch run."""
+        self._publication_row(batch_id, merge_sha)
+        details = self._pages_workflow_info(merge_sha)
+        runs = self._pages_workflow_runs(
+            details["workflow_id"], merge_sha, event="workflow_dispatch",
+        )
+        return len(runs) + 1
+
     def expected_publication_manifest(
         self, batch_id, merge_sha, build_date=None,
     ):
@@ -2776,12 +2829,25 @@ class GitHubPipelineEndpoint:
         expected_sha = self.expected_publication_manifest(
             batch_id, merge_sha, build_date=build_date,
         )
-        run_id = (
-            intent.get("run_id")
-            if isinstance(intent, dict)
-            else None
-        )
-        pages = self._pages_run_status(merge_sha, run_id=run_id)
+        if isinstance(intent, dict):
+            if intent.get("merge_sha") != merge_sha \
+                    or intent.get("manifest_sha256") != expected_sha \
+                    or intent.get("build_date") != build_date:
+                raise ValueError("github_publication_dispatch_identity")
+            run_id = intent.get("run_id")
+            pages = (
+                self._pages_run_status(
+                    merge_sha,
+                    run_id=run_id,
+                    expected_event="workflow_dispatch",
+                )
+                if run_id is not None
+                else self._pages_dispatch_run_status(
+                    merge_sha, intent["attempt"],
+                )
+            )
+        else:
+            pages = self._pages_run_status(merge_sha)
         if pages.get("status") != "SUCCESS":
             return {"status": pages.get("status", "FAILED")}
         cache_key = (batch_id, merge_sha)
@@ -2848,14 +2914,18 @@ class GitHubPipelineEndpoint:
             # A previously identified run remains authoritative. Its absence
             # is ambiguous, not permission to issue another dispatch.
             pages = self._pages_run_status(
-                merge_sha, run_id=intent["run_id"],
+                merge_sha,
+                run_id=intent["run_id"],
+                expected_event="workflow_dispatch",
             )
             if pages.get("status") == "NOT_FOUND":
                 return False
             if pages.get("status") in {"IN_PROGRESS", "SUCCESS"}:
                 return True
             return False
-        pages = self._pages_run_status(merge_sha)
+        pages = self._pages_dispatch_run_status(
+            merge_sha, intent["attempt"],
+        )
         if pages.get("status") == "IN_PROGRESS":
             return True
         if pages.get("status") == "SUCCESS":
@@ -2866,6 +2936,9 @@ class GitHubPipelineEndpoint:
                 self._publication_manifests[(batch_id, merge_sha)]["bytes"],
             ).hexdigest():
                 return True
+            return False
+        if pages.get("status") != "NOT_FOUND":
+            return False
         details = self._pages_workflow_info(merge_sha)
         if self.current_control_epoch() != row["control_epoch"] \
                 or self.current_ref("master") != merge_sha:
@@ -2882,10 +2955,20 @@ class GitHubPipelineEndpoint:
         if result is None:
             return True
         if isinstance(result, dict) \
-                and set(result) == {"workflow_run_id"} \
+                and set(result) == {
+                    "workflow_run_id", "run_url", "html_url",
+                } \
                 and type(result["workflow_run_id"]) is int \
-                and result["workflow_run_id"] > 0:
-            return result
+                and result["workflow_run_id"] > 0 \
+                and result.get("run_url") == (
+                    f"https://api.github.com/repos/{REPOSITORY}/actions/runs/"
+                    f"{result['workflow_run_id']}"
+                ) \
+                and result.get("html_url") == (
+                    f"https://github.com/{REPOSITORY}/actions/runs/"
+                    f"{result['workflow_run_id']}"
+                ):
+            return {"workflow_run_id": result["workflow_run_id"]}
         else:
             raise ValueError("github_pages_dispatch_response")
 

@@ -2222,10 +2222,12 @@ def resume(batch, endpoint, store, runtime=None):
         return {"status": "HOLD", "batch_id": batch_id}
     expected_getter = getattr(endpoint, "expected_publication_manifest", None)
     build_date_getter = getattr(endpoint, "publication_build_date", None)
+    attempt_getter = getattr(endpoint, "publication_dispatch_attempt", None)
     verify = getattr(endpoint, "verify_publication", None)
     dispatch = getattr(endpoint, "dispatch_pages", None)
     if not callable(expected_getter) or not callable(build_date_getter) \
-            or not callable(verify) or not callable(dispatch):
+            or not callable(attempt_getter) or not callable(verify) \
+            or not callable(dispatch):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     merge_sha = merged["merge_sha"]
     try:
@@ -2343,7 +2345,17 @@ def resume(batch, endpoint, store, runtime=None):
             "source_commit": merge_sha,
         }
 
-    attempt = intent.get("attempt", 0) + 1 if isinstance(intent, dict) else 1
+    try:
+        next_attempt = attempt_getter(batch_id, merge_sha)
+        if type(next_attempt) is not int or next_attempt <= 0:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        attempt = max(
+            intent.get("attempt", 0) + 1
+            if isinstance(intent, dict) else 1,
+            next_attempt,
+        )
+    except Exception:
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     next_intent = {
         "merge_sha": merge_sha,
         "manifest_sha256": expected_manifest,

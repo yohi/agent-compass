@@ -1780,7 +1780,199 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             batch_id, merge_sha, build_date="2026-12-05",
         )
         endpoint._pages_run_status.assert_called_once_with(
-            merge_sha, run_id=909,
+            merge_sha, run_id=909, expected_event="workflow_dispatch",
+        )
+
+    def test_verify_publication_rejects_push_run_for_dispatch_intent(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, _proof = publication_batch_fixture(base, merge_sha)
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/","files":{}}'
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        run_id, workflow_id = 808, 44
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": manifest_sha,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": run_id,
+        }
+        push_run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": push_run,
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/1"
+            "/jobs?per_page=100&page=1": {
+                "total_count": 0,
+                "jobs": [],
+            },
+        })
+        endpoint = endpoint_type(
+            api=api, env={}, portal_verifier=lambda _expected: True,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=manifest_sha,
+        )
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint.verify_publication(batch_id)
+
+    def test_verify_publication_ignores_old_push_failure_for_new_intent(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "e" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": None,
+        }
+        workflow_id, run_id = 44, 808
+        push_run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        run_prefix = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs?"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            run_prefix
+            + f"branch=master&head_sha={merge_sha}&per_page=100&page=1": {
+                "total_count": 1,
+                "workflow_runs": [push_run],
+            },
+            run_prefix
+            + f"branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            + "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": push_run,
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value="e" * 64,
+        )
+
+        observed = endpoint.verify_publication(batch_id)
+
+        self.assertEqual(observed, {"status": "NOT_FOUND"})
+        self.assertFalse(any(
+            path == f"repos/yohi/agent-compass/actions/runs/{run_id}"
+            for method, path, _body in api.calls
+            if method == "GET"
+        ))
+
+    def test_publication_dispatch_attempt_counts_exact_existing_dispatches(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        workflow_id, run_id = 44, 909
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        dispatch_runs_path = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            dispatch_runs_path: {
+                "total_count": 1,
+                "workflow_runs": [run],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+
+        self.assertEqual(
+            endpoint.publication_dispatch_attempt(batch_id, merge_sha),
+            2,
+        )
+        api.responses[dispatch_runs_path] = {
+            "total_count": 0,
+            "workflow_runs": [],
+        }
+        self.assertEqual(
+            endpoint.publication_dispatch_attempt(batch_id, merge_sha),
+            1,
         )
 
     def test_verify_publication_requires_successful_pages_run_and_exact_manifest(self):
@@ -1998,7 +2190,22 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "path": ".github/workflows/pages.yml",
                 "sha": "d" * 40,
             },
-            dispatch_path: {"workflow_run_id": 909},
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
+            },
+            dispatch_path: {
+                "workflow_run_id": 909,
+                "run_url": (
+                    "https://api.github.com/repos/yohi/agent-compass/"
+                    "actions/runs/909"
+                ),
+                "html_url": (
+                    "https://github.com/yohi/agent-compass/actions/runs/909"
+                ),
+            },
         })
         endpoint = endpoint_type(api=api, env={})
         endpoint.store = mock.Mock()
@@ -2063,6 +2270,12 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "type": "file",
                 "path": ".github/workflows/pages.yml",
                 "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
             },
             dispatch_path: None,
         })

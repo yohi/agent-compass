@@ -239,6 +239,7 @@ class BatchPipelineEndpoint(PipelineEndpoint):
         self.publication_build_dates = []
         self.publication_results = []
         self.dispatch_observed_intents = []
+        self.publication_attempt_calls = []
         self.dispatch_result = None
         self.verified_run_ids = []
 
@@ -381,6 +382,12 @@ class BatchPipelineEndpoint(PipelineEndpoint):
         if merge_sha != "c" * 40:
             raise ValueError("merge_not_verified")
         return self.publication_date
+
+    def publication_dispatch_attempt(self, batch_id, merge_sha):
+        if merge_sha != "c" * 40:
+            raise ValueError("merge_not_verified")
+        self.publication_attempt_calls.append((batch_id, merge_sha))
+        return self.dispatch_calls + 1
 
     def expected_publication_manifest(self, batch_id, merge_sha, build_date=None):
         if merge_sha != "c" * 40:
@@ -2070,6 +2077,10 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "PUBLICATION_PENDING", result)
         self.assertEqual(endpoint.dispatch_calls, 1)
         self.assertEqual(
+            endpoint.publication_attempt_calls,
+            [(batch_id, "c" * 40)],
+        )
+        self.assertEqual(
             store.load()[1]["batches"][batch_id]["publication_dispatch"]["attempt"],
             1,
         )
@@ -2089,6 +2100,10 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(retried["status"], "PUBLICATION_PENDING", retried)
         self.assertEqual(endpoint.dispatch_calls, 2)
+        self.assertEqual(
+            endpoint.publication_attempt_calls,
+            [(batch_id, "c" * 40), (batch_id, "c" * 40)],
+        )
         self.assertEqual(
             store.load()[1]["batches"][batch_id]["publication_dispatch"]["attempt"],
             2,
