@@ -140,7 +140,12 @@ if (hasScript) {
     }
   }
 
-  function harness({tamper = false, historySource = null, defer = false} = {}) {
+  async function harness({
+    tamper = false,
+    historySource = null,
+    defer = false,
+    loadScript = null,
+  } = {}) {
     const nodes = new Map();
     for (const id of [
       "language", "filter-all", "filter-knowledge", "filter-software",
@@ -164,6 +169,7 @@ if (hasScript) {
     let deferred = null;
     const previous = new Map();
     const appPath = scriptPath;
+    const scriptLoader = loadScript ?? (() => require(appPath));
     const previousModule = require.cache[appPath];
     const fetch = url => {
       if (url === "./api/v1/manifest.json") return Promise.resolve(response(manifest));
@@ -216,7 +222,7 @@ if (hasScript) {
         });
       }
       delete require.cache[appPath];
-      require(appPath);
+      scriptLoader();
       return {
         nodes,
         cleanup,
@@ -224,13 +230,13 @@ if (hasScript) {
         resolve: () => deferred?.(binary(raw)),
       };
     } catch (error) {
-      cleanup();
+      await cleanup();
       throw error;
     }
   }
 
   test("changelog filters, language toggle and untrusted content fail safely", async () => {
-    const h = harness();
+    const h = await harness();
     try {
       const list = h.nodes.get("changelog-list");
       await until(() => list.children.length === 3);
@@ -263,7 +269,7 @@ if (hasScript) {
   });
 
   test("manifest digest mismatch leaves the changelog empty", async () => {
-    const h = harness({tamper: true});
+    const h = await harness({tamper: true});
     try {
       await until(() => /Verified changelog unavailable/i.test(
         h.nodes.get("changelog-status").textContent,
@@ -276,7 +282,7 @@ if (hasScript) {
   });
 
   test("software rows show the release version", async () => {
-    const h = harness();
+    const h = await harness();
     try {
       const list = h.nodes.get("changelog-list");
       await until(() => list.children.length === 3);
@@ -292,7 +298,7 @@ if (hasScript) {
   });
 
   test("verification status is re-derived from stored state on every redraw", async () => {
-    const complete = harness();
+    const complete = await harness();
     try {
       await until(() => complete.nodes.get("changelog-list").children.length === 3);
       assert.equal(complete.nodes.get("changelog-status").textContent, "");
@@ -307,7 +313,7 @@ if (hasScript) {
 
     // Incomplete history: the bounded-preview warning follows the language
     // toggle instead of keeping the stale first-load text.
-    const incomplete = harness({
+    const incomplete = await harness({
       historySource: {...history, history_complete: false},
     });
     try {
@@ -324,7 +330,7 @@ if (hasScript) {
     }
 
     // While a load is in flight the page reports verification in progress.
-    const pending = harness({defer: true});
+    const pending = await harness({defer: true});
     try {
       await until(() => /[Vv]erifying|確認しています/.test(
         pending.nodes.get("changelog-status").textContent,
@@ -338,7 +344,7 @@ if (hasScript) {
     }
 
     // A failed verification stays labeled after redraws.
-    const failed = harness({tamper: true});
+    const failed = await harness({tamper: true});
     try {
       const status = failed.nodes.get("changelog-status");
       await until(() => /Verified changelog unavailable/i.test(status.textContent));
@@ -350,7 +356,7 @@ if (hasScript) {
   });
 
   test("delayed changelog verification waits for the terminal history state", async () => {
-    const incomplete = harness({
+    const incomplete = await harness({
       historySource: {...history, history_complete: false},
       defer: true,
     });
@@ -387,7 +393,7 @@ if (hasScript) {
   });
 
   test("cleanup settles deferred changelog work before restoring page globals", async () => {
-    const pending = harness({defer: true});
+    const pending = await harness({defer: true});
     let cleaned = false;
     try {
       await until(() => pending.ready());
@@ -397,6 +403,40 @@ if (hasScript) {
       assert.doesNotMatch(status.textContent, /[Vv]erifying|確認しています/);
     } finally {
       if (!cleaned) await pending.cleanup();
+    }
+  });
+
+  test("harness restores globals before rejecting a script-load failure", async () => {
+    const keys = ["document", "fetch", "crypto"];
+    const before = new Map(keys.map(key => [
+      key,
+      Object.getOwnPropertyDescriptor(globalThis, key),
+    ]));
+    const setupFailure = new Error("injected script-load failure");
+    const restored = () => keys.every(key => {
+      const expected = before.get(key);
+      const actual = Object.getOwnPropertyDescriptor(globalThis, key);
+      if (expected === undefined || actual === undefined) return actual === expected;
+      return Object.keys(expected).every(
+        property => Object.is(actual[property], expected[property]),
+      );
+    });
+
+    try {
+      await assert.rejects(
+        async () => harness({
+          loadScript: () => {
+            const statusNode = globalThis.document.getElementById("changelog-status");
+            statusNode.textContent = "Verifying";
+            setImmediate(() => { statusNode.textContent = "Verified"; });
+            throw setupFailure;
+          },
+        }),
+        error => error === setupFailure,
+      );
+      assert.equal(restored(), true, "globals must be restored before setup rejects");
+    } finally {
+      if (!restored()) await until(restored, "harness globals to be restored");
     }
   });
 }
