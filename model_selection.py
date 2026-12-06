@@ -120,12 +120,12 @@ def rows(data, key, version=1):
     return out
 
 
-def _registered_targets():
-    return compass.index(compass.read_json(ROOT / "registry/targets.json"))
+def _registered_targets(root=ROOT):
+    return compass.index(compass.read_json(Path(root) / "registry/targets.json"))
 
 
-def _trusted_indexes():
-    return discovery.load_indexes(_registered_targets())
+def _trusted_indexes(root=ROOT):
+    return discovery.load_indexes(_registered_targets(root), root)
 
 
 def _model_target_matches(model_id, model, targets):
@@ -212,13 +212,13 @@ def _validate_source_v2(sid, source, models, indexes, targets):
     ), "discovery source model scope")
 
 
-def validate_sources(sources, models, version=1, targets=None, indexes=None):
+def validate_sources(sources, models, version=1, targets=None, indexes=None, root=ROOT):
     require(isinstance(sources, dict) and isinstance(models, dict), "source registry")
     if version == 2:
         if targets is None:
-            targets = _registered_targets()
+            targets = _registered_targets(root)
         if indexes is None:
-            indexes = discovery.load_indexes(targets)
+            indexes = discovery.load_indexes(targets, root)
     else:
         targets, indexes = None, {}
     for sid, s in sources.items():
@@ -328,7 +328,7 @@ def validate_benchmarks(benchmarks):
         day(b["inspected"])
 
 
-def validate(data):
+def validate(data, root=ROOT):
     require_fields(data, REGISTRY_FIELDS, "registry")
     require(type(data["schema_version"]) is int and data["schema_version"] in {1, 2},
             "schema")
@@ -338,15 +338,15 @@ def validate(data):
     require(type(policy["max_age_days"]) is int and policy["max_age_days"] == 90
             and policy["ranking"] == "disabled"
             and text_fields(policy, ("admission", "required_confirmation")), "policy")
-    targets = _registered_targets() if version == 2 else None
-    indexes = discovery.load_indexes(targets) if version == 2 else None
+    targets = _registered_targets(root) if version == 2 else None
+    indexes = discovery.load_indexes(targets, root) if version == 2 else None
     tasks, models, sources, evidence, benchmarks = (
         rows(data, k, version) for k in ("tasks", "models", "sources", "evidence", "benchmarks"))
     for t in tasks.values():
         require(all(isinstance(t[k], str) and t[k].strip() for k in ("ja", "en")), "task label")
     for m in models.values():
         require(all(isinstance(m[k], str) and m[k].strip() for k in ("family", "name")), "model identity")
-    validate_sources(sources, models, version, targets=targets, indexes=indexes)
+    validate_sources(sources, models, version, targets=targets, indexes=indexes, root=root)
     validate_evidence(evidence, sources, tasks, version)
     validate_benchmarks(benchmarks)
     # No numerical evaluation has been admitted. Until a separate comparison
@@ -379,8 +379,10 @@ def migrate_v1(data):
     return validate(result)
 
 
-def load():
-    return validate(json.loads((ROOT / "registry/model-selection.json").read_text(encoding="utf-8")))
+def load(root=ROOT):
+    return validate(json.loads((Path(root) / "registry/model-selection.json").read_text(
+        encoding="utf-8",
+    )), root)
 
 
 def _today_utc(today):

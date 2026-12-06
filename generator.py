@@ -13,8 +13,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def load_generation(targets, practices):
-    data = json.loads((ROOT / "registry/generation.json").read_text(encoding="utf-8"))
+def load_generation(targets, practices, root=ROOT):
+    data = json.loads((Path(root) / "registry/generation.json").read_text(encoding="utf-8"))
     require(data["schema_version"] == 1, "unsupported generation schema")
     for key, row in data["harnesses"].items():
         require(key in targets and targets[key]["kind"] == "harness", "invalid generator harness")

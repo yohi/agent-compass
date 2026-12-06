@@ -158,9 +158,37 @@ class SiteTests(unittest.TestCase):
                 build_site,
                 "attribution_commit",
                 side_effect=[first, second],
-            ):
+            ), patch.object(build_site, "registry_snapshot", return_value=build_site.ROOT):
                 with self.assertRaisesRegex(ValueError, "changed during"):
                     build_site.build(Path(tmp) / "raced")
+
+    def test_registry_snapshot_reads_the_pinned_commit_not_worktree(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            (repo / "registry").mkdir(parents=True)
+            for relative in build_site.REGISTRY_INPUTS:
+                path = repo / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('[{"id":"committed"}]\n')
+            for args in (["init", "-q"], ["config", "user.email", "t@invalid"],
+                         ["config", "user.name", "T"]):
+                subprocess.run(["git", "-C", str(repo), *args], check=True)
+            subprocess.run(["git", "-C", str(repo), "add", "registry"],
+                           check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "seed"],
+                           cwd=repo, check=True)
+            commit = subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "HEAD"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            (repo / "registry" / "practices.json").write_text('[{"id":"worktree"}]\n')
+
+            snapshot = build_site.registry_snapshot(repo, commit, Path(tmp) / "snapshot")
+
+            self.assertEqual(
+                (snapshot / "registry" / "practices.json").read_text(),
+                '[{"id":"committed"}]\n',
+            )
 
 
 if __name__ == "__main__":

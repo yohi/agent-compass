@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import tempfile
 
 import agent_exports
 import auditor
@@ -18,6 +19,15 @@ import model_selection
 ROOT = Path(__file__).resolve().parent
 ASSETS = ("index.html", "style.css", "app.js", "audit.js")
 ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}\Z", re.ASCII)
+REGISTRY_INPUTS = (
+    "registry/practices.json",
+    "registry/sources.json",
+    "registry/targets.json",
+    "registry/generation.json",
+    "registry/model-selection.json",
+    "registry/audit.json",
+    "registry/discovery.json",
+)
 
 
 def write_json(path, data):
@@ -48,14 +58,43 @@ def attribution_commit(repo=ROOT):
     return result.stdout.strip()
 
 
+def registry_snapshot(repo, commit, destination):
+    """Materialize build inputs from one immutable Git commit."""
+    repo = Path(repo)
+    destination = Path(destination)
+    for relative in REGISTRY_INPUTS:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "show", f"{commit}:{relative}"],
+            check=True, capture_output=True,
+        )
+        path = destination / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(result.stdout)
+    return destination
+
+
+def _load_registry_inputs(root, today_utc):
+    sources, targets, practices = compass.load_registry(root)
+    data = generator.load_generation(targets, practices, root)
+    rules = auditor.load_rules(practices, root)
+    selection = model_selection.snapshot(model_selection.load(root), today_utc)
+    return sources, targets, practices, data, rules, selection
+
+
 def build(output, *, today_utc=None, strict_history=True):
     source_commit = attribution_commit()
     if source_commit is None and strict_history:
         raise ValueError("strict public build requires registry data from an exact Git tree")
-    sources, targets, practices = compass.load_registry()
-    data = generator.load_generation(targets, practices)
-    rules = auditor.load_rules(practices)
-    selection = model_selection.snapshot(model_selection.load(), today_utc)
+    if source_commit is None:
+        sources, targets, practices, data, rules, selection = _load_registry_inputs(
+            ROOT, today_utc,
+        )
+    else:
+        with tempfile.TemporaryDirectory(prefix="agent-compass-registry-") as temporary:
+            registry_root = registry_snapshot(ROOT, source_commit, temporary)
+            sources, targets, practices, data, rules, selection = _load_registry_inputs(
+                registry_root, today_utc,
+            )
     if source_commit is not None and attribution_commit() != source_commit:
         if strict_history:
             raise ValueError("registry Git tree changed during strict public build")

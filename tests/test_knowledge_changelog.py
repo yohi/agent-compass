@@ -577,6 +577,35 @@ class KnowledgeChangelogTests(unittest.TestCase):
                           separators=(",", ":")) + "\n").encode("utf-8")
         self.assertLessEqual(len(raw), 2048)
 
+    def test_entry_limit_is_enforced_while_history_is_generated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            repo.baseline()
+            practices = [practice("BP-000")]
+            for index in range(1, 9):
+                practices.append(practice(f"BP-{index:03d}", text=f"Added guidance {index}."))
+                repo.write_json("registry/practices.json", practices)
+                head = repo.commit(
+                    f"Add guidance {index}",
+                    date=f"2026-12-{index + 1:02d}T12:00:00+00:00",
+                )
+
+            original_entry = changelog._entry
+            with patch.object(changelog, "MAX_ENTRIES", 2), patch.object(
+                changelog, "_entry", wraps=original_entry,
+            ) as build_entry:
+                with self.assertRaisesRegex(ValueError, "exceeds the configured bound"):
+                    changelog.history(repo.path, head, strict=True)
+                self.assertEqual(build_entry.call_count, 3)
+
+                preview = changelog.history(repo.path, head, strict=False)
+
+        self.assertFalse(preview["history_complete"])
+        self.assertEqual(
+            {row["record_id"] for row in preview["entries"]},
+            {"BP-007", "BP-008"},
+        )
+
     def test_generation_and_portal_share_the_serialized_byte_bound(self):
         self.assertEqual(changelog.MAX_SERIALIZED_BYTES, check_portal.MAX)
         self.assertGreater(changelog.MAX_SERIALIZED_BYTES, 0)

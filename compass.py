@@ -55,9 +55,9 @@ def safe_url(url, hosts):
     return url
 
 
-def load_registry():
+def load_registry(root=ROOT):
     sources, targets, practices = (
-        index(read_json(ROOT / "registry" / (name + ".json")))
+        index(read_json(Path(root) / "registry" / (name + ".json")))
         for name in ("sources", "targets", "practices")
     )
     for key, target in targets.items():

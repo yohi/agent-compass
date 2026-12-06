@@ -1,8 +1,10 @@
 """Deterministic software and committed-knowledge timelines from trusted Git objects."""
-from datetime import date, datetime, timezone
 import hashlib
+import heapq
 import json
 import os
+from datetime import date, datetime, timezone
+from itertools import count
 from pathlib import Path
 import re
 import subprocess
@@ -464,9 +466,9 @@ def _commit_utc(repo, commit):
     return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def software_entries(changelog_text):
+def _iter_software_entries(changelog_text):
     """Parse explicit CHANGELOG.md release labels; never date Unreleased."""
-    entries = []
+    ordinals = {}
     current = None
     for line in changelog_text.splitlines():
         heading = VERSION_HEADING.fullmatch(line.strip())
@@ -489,18 +491,22 @@ def software_entries(changelog_text):
         summary = " ".join(line[2:].split())
         if not summary:
             continue
-        ordinal = sum(1 for row in entries if row["version"] == current["version"])
+        ordinal = ordinals.get(current["version"], 0)
+        ordinals[current["version"]] = ordinal + 1
         identity = hashlib.sha256(_canonical({
             "version": current["version"], "ordinal": ordinal, "summary": summary,
         })).hexdigest()
-        entries.append({
+        yield {
             "id": identity,
             "timeline": "software",
             **current,
             "summary": {"en": summary, "ja": None},
             "summary_language": "en",
-        })
-    return entries
+        }
+
+
+def software_entries(changelog_text):
+    return list(_iter_software_entries(changelog_text))
 
 
 def _date_sort(entry):
@@ -552,6 +558,30 @@ def history(repo_path, head, strict=True):
                 raise ValueError("first-parent history has a missing parent")
 
     entries = []
+    retained = []
+    retained_bytes = 0
+    sequence = count()
+
+    def add_entry(entry):
+        nonlocal retained_bytes, incomplete
+        size = len(json.dumps(
+            entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8"))
+        if strict:
+            if len(entries) >= MAX_ENTRIES:
+                raise ValueError("knowledge changelog exceeds the configured bound")
+            if retained_bytes + size > MAX_SERIALIZED_BYTES:
+                raise ValueError("serialized knowledge changelog exceeds the portal byte bound")
+            entries.append(entry)
+            retained_bytes += size
+            return
+        heapq.heappush(retained, (_date_sort(entry), next(sequence), size, entry))
+        retained_bytes += size
+        while len(retained) > MAX_ENTRIES or retained_bytes > MAX_SERIALIZED_BYTES:
+            _, _, removed_size, _ = heapq.heappop(retained)
+            retained_bytes -= removed_size
+            incomplete = True
+
     latest_knowledge_commit = None
     if rows:
         oldest_commit = rows[-1][0]
@@ -624,7 +654,7 @@ def history(repo_path, head, strict=True):
                 if changes:
                     latest_knowledge_commit = commit
                 for actual_type, ident, change_type, before, after in changes:
-                    entries.append(_entry(
+                    add_entry(_entry(
                         repo, commit, parents, timestamp, actual_type, ident,
                         change_type, before, after, current, next_snapshot,
                     ))
@@ -648,21 +678,17 @@ def history(repo_path, head, strict=True):
             raise
         changelog_text = None
         incomplete = True
-    entries.extend(software_entries(changelog_text or ""))
-    if len(entries) > MAX_ENTRIES:
-        if strict:
-            raise ValueError("knowledge changelog exceeds the configured bound")
-        entries = sorted(entries, key=_date_sort, reverse=True)[:MAX_ENTRIES]
-        incomplete = True
+    for entry in _iter_software_entries(changelog_text or ""):
+        add_entry(entry)
+    if not strict:
+        entries = [row[3] for row in retained]
     knowledge = [entry for entry in entries if entry["timeline"] == "knowledge"]
     commit_counts = {}
-    change_counts = {}
     for entry in knowledge:
         commit = entry["commit"]
         key = (entry["record_type"], entry["change_type"])
         commit_counts.setdefault(commit, {})
         commit_counts[commit][key] = commit_counts[commit].get(key, 0) + 1
-        change_counts[entry["change_type"]] = change_counts.get(entry["change_type"], 0) + 1
     for entry in knowledge:
         entry["commit_change_counts"] = [
             {
@@ -675,55 +701,81 @@ def history(repo_path, head, strict=True):
         ]
     entries.sort(key=_date_sort, reverse=True)
     knowledge = [entry for entry in entries if entry["timeline"] == "knowledge"]
-    latest_entries = [
-        entry for entry in knowledge
-        if entry["commit"] == latest_knowledge_commit
-    ]
-    latest = latest_entries[0]["commit_utc"] if latest_entries else None
-    latest_summary = _summary_counts([
-        entry for entry in latest_entries
-    ]) if latest_entries else None
-    software_count = sum(entry["timeline"] == "software" for entry in entries)
+    change_counts = {}
+    for entry in knowledge:
+        change_counts[entry["change_type"]] = change_counts.get(entry["change_type"], 0) + 1
     result = {
         "schema_version": 1,
         "history_complete": not incomplete,
         "entries": entries,
-        "latest_knowledge_update": latest,
-        "latest_change_summary": latest_summary,
+        "latest_knowledge_update": None,
+        "latest_change_summary": None,
         "counts": {
             "knowledge": len(knowledge),
-            "software": software_count,
+            "software": sum(entry["timeline"] == "software" for entry in entries),
             "by_change_type": dict(sorted(change_counts.items())),
         },
     }
+
+    def update_latest():
+        latest_entries = [
+            entry for entry in result["entries"]
+            if entry["timeline"] == "knowledge"
+            and entry["commit"] == latest_knowledge_commit
+        ]
+        result["latest_knowledge_update"] = (
+            latest_entries[0]["commit_utc"] if latest_entries else None
+        )
+        result["latest_change_summary"] = (
+            _summary_counts(latest_entries) if latest_entries else None
+        )
+
+    update_latest()
+
     def encoded_size():
         return len((json.dumps(
             result, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
         ) + "\n").encode("utf-8"))
 
-    if encoded_size() > MAX_SERIALIZED_BYTES:
+    entry_sizes = [
+        len(json.dumps(
+            entry, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8"))
+        for entry in result["entries"]
+    ]
+    entry_bytes = sum(entry_sizes)
+
+    def projected_size():
+        empty = dict(result)
+        empty["entries"] = []
+        envelope_size = len((json.dumps(
+            empty, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ) + "\n").encode("utf-8"))
+        array_size = 2 + entry_bytes + max(0, len(entry_sizes) - 1)
+        return envelope_size - 2 + array_size
+
+    if projected_size() > MAX_SERIALIZED_BYTES:
         if strict:
             raise ValueError("serialized knowledge changelog exceeds the portal byte bound")
         result["history_complete"] = False
-        while result["entries"] and encoded_size() > MAX_SERIALIZED_BYTES:
-            result["entries"].pop()
-        retained_knowledge = [
-            entry for entry in result["entries"] if entry["timeline"] == "knowledge"
-        ]
-        retained_software = len(result["entries"]) - len(retained_knowledge)
-        counts = {}
-        for entry in retained_knowledge:
-            counts[entry["change_type"]] = counts.get(entry["change_type"], 0) + 1
-        result["counts"] = {
-            "knowledge": len(retained_knowledge),
-            "software": retained_software,
-            "by_change_type": dict(sorted(counts.items())),
-        }
-        if not any(entry["commit"] == latest_knowledge_commit for entry in retained_knowledge):
-            result["latest_knowledge_update"] = None
-            result["latest_change_summary"] = None
-        while encoded_size() > MAX_SERIALIZED_BYTES:
+        while result["entries"] and projected_size() > MAX_SERIALIZED_BYTES:
+            removed = result["entries"].pop()
+            entry_bytes -= entry_sizes.pop()
+            if removed["timeline"] == "knowledge":
+                knowledge = [entry for entry in result["entries"]
+                             if entry["timeline"] == "knowledge"]
+                counts = {}
+                for entry in knowledge:
+                    counts[entry["change_type"]] = counts.get(entry["change_type"], 0) + 1
+                result["counts"]["knowledge"] = len(knowledge)
+                result["counts"]["by_change_type"] = dict(sorted(counts.items()))
+            else:
+                result["counts"]["software"] -= 1
+            update_latest()
+        if projected_size() > MAX_SERIALIZED_BYTES:
             raise ValueError("serialized changelog metadata exceeds the portal byte bound")
+        if encoded_size() > MAX_SERIALIZED_BYTES:
+            raise ValueError("serialized changelog exceeds the portal byte bound")
     return result
 
 

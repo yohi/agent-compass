@@ -180,7 +180,9 @@ class ModelSelectionTests(unittest.TestCase):
         calls = []
         real = m._registered_targets
         with patch.object(m, "_registered_targets",
-                          side_effect=lambda: (calls.append("targets"), real())[1]):
+                          side_effect=lambda root=m.ROOT: (
+                              calls.append("targets"), real(root),
+                          )[1]):
             m.validate(data)
             self.assertEqual(len(calls), 1)
             calls.clear()
