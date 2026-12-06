@@ -117,10 +117,7 @@ class AutoAdoptionTests(unittest.TestCase):
         def gh(*args):
             calls.append(args)
             path = args[-1]
-            if path in {
-                f"{self.endpoint}/actions/runs/900/attempts/2",
-                f"{self.endpoint}/actions/runs/900",
-            }:
+            if path == f"{self.endpoint}/actions/runs/900/attempts/2":
                 return run
             if path == f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100":
                 return jobs
@@ -195,10 +192,7 @@ class AutoAdoptionTests(unittest.TestCase):
         def gh(*args):
             calls.append(args)
             path = args[-1]
-            if path in {
-                f"{self.endpoint}/actions/runs/900/attempts/2",
-                f"{self.endpoint}/actions/runs/900",
-            }:
+            if path == f"{self.endpoint}/actions/runs/900/attempts/2":
                 return run
             if path == f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100":
                 return jobs
@@ -289,10 +283,7 @@ class AutoAdoptionTests(unittest.TestCase):
 
                 def gh(*args):
                     calls.append(args[-1])
-                    if args[-1] in {
-                        f"{self.endpoint}/actions/runs/900/attempts/2",
-                        f"{self.endpoint}/actions/runs/900",
-                    }:
+                    if args[-1] == f"{self.endpoint}/actions/runs/900/attempts/2":
                         return selected_run
                     if args[-1] == (
                         f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100"

@@ -1005,6 +1005,10 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             entry for entry in prepared_entries
             if entry["candidate"]["operation_kind"] == "SUPPRESS"
         ]
+        self.assertIn(
+            "SUPPRESS",
+            {item["candidate"]["operation_kind"] for item in prepared_entries},
+        )
         files = knowledge_domains.refresh_cohort(
             fixture["source"], [fixture["evidence"]],
             {"entries": suppress_entries},
@@ -1012,22 +1016,22 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
                 fixture["registry"], observed_source, context, prepared_entries,
             ),
         )
-        if suppress_entries:
-            refreshed = json.loads(files["registry/model-selection.json"])
-            refreshed_evidence = next(
-                row for row in refreshed["evidence"]
-                if row["id"] == fixture["evidence"]["id"]
-            )
-            refreshed_source = next(
-                row for row in refreshed["sources"]
-                if row["id"] == fixture["source"]["id"]
-            )
-            self.assertEqual(refreshed_evidence["state"], "STALE")
-            self.assertEqual(
-                refreshed_evidence["state_reason"], "prior_decision_missing",
-            )
-            self.assertEqual(refreshed_evidence["reviewed"], "2026-09-05")
-            self.assertEqual(refreshed_source["inspected"], "2026-09-05")
+        refreshed = json.loads(files["registry/model-selection.json"])
+        refreshed_evidence = next(
+            row for row in refreshed["evidence"]
+            if row["id"] == fixture["evidence"]["id"]
+        )
+        refreshed_source = next(
+            row for row in refreshed["sources"]
+            if row["id"] == fixture["source"]["id"]
+        )
+        self.assertEqual(refreshed_evidence["state"], "STALE")
+        self.assertEqual(
+            refreshed_evidence["state_reason"], "prior_decision_missing",
+        )
+        self.assertEqual(refreshed_evidence["reviewed"], "2026-09-05")
+        self.assertEqual(refreshed_source["inspected"], "2026-09-05")
+        self.assertEqual(refreshed_source["verification_state"], "ACTIVE")
 
         merge_context = copy.deepcopy(context)
         merge_context["canonical_admissions"] = {

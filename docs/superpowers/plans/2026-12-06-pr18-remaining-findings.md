@@ -206,15 +206,15 @@ git commit -m "test: 上流workflow_runの環境変数対応を一対一で検�
 - Consumes: the existing registration candidate/assess helpers in `tests/test_knowledge_registration.py`.
 - Produces: a behavioral pin that the excerpt authenticates against the index snapshot only, plus operator-facing contract text.
 
-- [ ] **Step 1: Write the authority pin test.** Name `test_evidence_excerpt_binds_to_index_snapshot_and_not_a_linked_page_copy`. Build a valid registration candidate whose primary-evidence locator matches its `source_snapshots` entry, add a deliberately different `linked_page` entry to the context that validation must ignore, and assert the assessment is `READY`; then flip the snapshot content hash and assert the same assessment fails with an evidence-snapshot reason.
-- [ ] **Step 2: Run registration tests to verify the expected result.**
+- [x] **Step 1: Write the authority pin test.** Name `test_evidence_excerpt_binds_to_index_snapshot_and_not_a_linked_page_copy`. Build a valid registration candidate whose primary-evidence locator matches its `source_snapshots` entry, add a deliberately different `linked_page` entry to the context that validation must ignore, and assert the assessment is `READY`; then flip the snapshot content hash and assert the same assessment fails with an evidence-snapshot reason.
+- [x] **Step 2: Run registration tests to verify the expected result.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_registration.py' -v`
 
 Expected: PASS (characterization). A failure is a product defect to fix via RED→GREEN and to ledger.
 
-- [ ] **Step 3: Document the contracts.** In `docs/MODEL_SELECTION.md` under "Evidence and maintenance," add: evidence excerpts are authenticated against the exact normalized, hashed trusted-index snapshot the candidate cites; the official linked URL documents provenance and scope, and the linked page body is not a required second copy of the excerpt. In `docs/KNOWLEDGE_PIPELINE.md`, in the run-summaries/drain area, add one sentence: actual provider request starts are serialized within the process and across writer runs by the shared non-canceling `agent-compass-knowledge-writer` concurrency group, so the 15-second spacing contract holds without an additional distributed lock.
-- [ ] **Step 4: Commit.**
+- [x] **Step 3: Document the contracts.** In `docs/MODEL_SELECTION.md` under "Evidence and maintenance," add: evidence excerpts are authenticated against the exact normalized, hashed trusted-index snapshot the candidate cites; the official linked URL documents provenance and scope, and the linked page body is not a required second copy of the excerpt. In `docs/KNOWLEDGE_PIPELINE.md`, in the run-summaries/drain area, add one sentence: actual provider request starts are serialized within the process and across writer runs by the shared non-canceling `agent-compass-knowledge-writer` concurrency group, so the 15-second spacing contract holds without an additional distributed lock.
+- [x] **Step 4: Commit.**
 
 ```bash
 git add tests/test_knowledge_registration.py docs/MODEL_SELECTION.md docs/KNOWLEDGE_PIPELINE.md
@@ -223,11 +223,11 @@ git commit -m "docs: 証拠抜粋の正本をindex snapshotとして明文化"
 
 ## Final verification and delivery
 
-- [ ] Run the full Python suite, registry validation, render check, Node tests, and whitespace checks.
+- [x] Run the full Python suite, registry validation, render check, Node tests, and whitespace checks.
 
 Run: `python3 compass.py validate && python3 compass.py render --check && python3 -m unittest discover -s tests -v && node --test tests/*.cjs && git diff --check`
 
 Expected: all pass with `registry/knowledge-control.json` unchanged at `stopped/manual`, epoch 1.
 
-- [ ] Re-read the spec's triage mapping and confirm each of the ten findings now has its owning test or document change in the diff; record any ledger rulings and deferred minors.
-- [ ] Confirm the worktree is clean and the branch state matches `origin/feature/autonomous-knowledge-pipeline` head `b13bd95…` plus this plan's commits, without pushing.
+- [x] Re-read the spec's triage mapping and confirm each of the ten findings now has its owning test or document change in the diff; record any ledger rulings and deferred minors.
+- [x] Confirm the worktree is clean and the branch state matches `origin/feature/autonomous-knowledge-pipeline` head `b13bd95…` plus this plan's commits, without pushing.

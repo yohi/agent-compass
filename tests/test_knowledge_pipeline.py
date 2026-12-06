@@ -1178,6 +1178,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         # Master advances beyond the verified merge commit of this batch.
         endpoint.current_master = "d" * 40
         endpoint.control["commit_sha"] = "d" * 40
+        verified_merge = endpoint.canonical_merge_result
         endpoint.merge_calls = 0
         endpoint.dispatch_calls = 0
 
@@ -1207,6 +1208,20 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(alert["status"], "ALERT", alert)
         self.assertEqual(alert["reason"], "master_advanced_race")
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+        # A recorded marker that disagrees with the expected manifest of the
+        # verified merge is pending even when the live observation matches.
+        endpoint.canonical_merge_result = verified_merge
+        endpoint.observed_manifest = endpoint.verified_manifest
+        head, state = store.load()
+        state["batches"][batch_id]["publication_manifest_sha256"] = "a" * 64
+        store.commit(head, state)
+        stale_marker = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+        self.assertEqual(stale_marker["status"], "PUBLICATION_PENDING", stale_marker)
+        self.assertEqual(endpoint.merge_calls, 0)
         self.assertEqual(endpoint.dispatch_calls, 0)
 
     def test_unmarked_published_manifest_reconciles_read_only_after_master_advances(self):
@@ -1376,7 +1391,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         ):
             output = knowledge_pipeline.run(
                 "assisted",
-                CountingStore(),
+                store,
                 {
                     "discover_candidates": lambda *_: [candidate],
                     "curate": lambda *_: mismatch,
