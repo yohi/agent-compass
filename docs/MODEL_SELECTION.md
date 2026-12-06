@@ -46,6 +46,10 @@ features, access permissions, and budget before selecting it.
   a valid locator into the normalized source, an authenticated admission or
   unchanged-cohort refresh, and matching review/inspection dates. Freshness is
   capped at 90 days.
+- Evidence excerpts are authenticated against the exact normalized, hashed
+  trusted-index snapshot a candidate cites, not against any mirrored body.
+  The official linked URL documents provenance and scope; the linked page
+  body is not a required second copy of the excerpt.
 - Task 6 maintenance receipts are distinct from semantic `ADOPT`. A
   same-hash refresh may advance a source/evidence cohort only after the source
   and retained claims are revalidated together. A failed or unavailable fetch

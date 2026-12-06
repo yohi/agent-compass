@@ -81,7 +81,10 @@ For a separately authorized operational stop:
 The shared writer group serializes maintenance, advisory, auto-adoption,
 registration, adoption and the new pipeline, without cancelling an active
 writer. Read-only validation, monitoring, portal health and Pages publication
-are intentionally independent.
+are intentionally independent. Actual provider request starts are serialized
+within the process and across writer runs by the shared non-canceling
+`agent-compass-knowledge-writer` concurrency group, so the 15-second spacing
+contract holds without an additional distributed lock.
 
 ## Separately authorized activation and rollback
 
@@ -117,8 +120,10 @@ IDs, and receipt digest), quota reconciliation status, batch/publication status,
 manifest digest and source commit together. `PUBLISHED` requires the exact
 expected manifest digest after the committed merge; otherwise treat publication
 as pending or held and reconcile without repeating inference or merge. If master
-has advanced while a batch is still recorded as `MERGED`, keep it held; do not
-redispatch publication for that older merge.
+has advanced while a batch is still recorded as `MERGED`, verify the live
+publication read-only against the exact verified merge: report `PUBLISHED`
+only when the observed manifest matches the expected manifest of that merge,
+and never redispatch the older merge or write state against the new master.
 
 Offline verification:
 

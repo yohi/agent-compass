@@ -292,6 +292,45 @@ class KnowledgeRegistrationTests(unittest.TestCase):
 
         self.assertNotEqual(result["disposition"], "READY")
 
+    def test_evidence_excerpt_binds_to_index_snapshot_and_not_a_linked_page_copy(self):
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["state"] = "CURATED"
+        candidate["attempts"]["curation"] = 1
+        context = registration_context(candidate, self.index, observed)
+        receipt = make_curator_result(candidate, context)
+
+        pristine = assess(candidate, receipt, context)
+
+        self.assertEqual(pristine["disposition"], "READY")
+        self.assertEqual(pristine["reason"], "authenticated_adopt")
+
+        # The linked page body is not a required second copy of the excerpt:
+        # registration only requires the linked snapshot to be self-consistent,
+        # while the excerpt is authenticated against the cited index snapshot.
+        linked_page = context["registration_snapshots"][LINK]
+        linked_text = "Deliberately divergent live page body for fixture tests."
+        linked_page["normalized_content"] = linked_text
+        linked_page["sha256"] = hashlib.sha256(
+            linked_text.encode("utf-8")
+        ).hexdigest()
+        diverged = assess(candidate, receipt, context)
+
+        self.assertEqual(diverged["disposition"], "READY", diverged)
+        self.assertEqual(diverged["reason"], "authenticated_adopt")
+
+        # Flipping the cited index snapshot hash invalidates the excerpt.
+        context["source_snapshots"][INDEX_ID]["sha256"] = "0" * 64
+        flipped = assess(candidate, receipt, context)
+
+        self.assertEqual(flipped["disposition"], "RECOVERABLE", flipped)
+        self.assertEqual(flipped["reason"], "evidence_snapshot_changed")
+
     def test_related_source_and_model_materialize_together_as_allowlisted_bytes(self):
         observed = index_observation(self.index)
         candidates = [
