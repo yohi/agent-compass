@@ -30,6 +30,24 @@ def practice(ident, *, status="recommended", text=None):
     }
 
 
+def _can_verify_repository_history(repository, head):
+    shallow = subprocess.run(
+        ["git", "-C", str(repository), "rev-parse", "--is-shallow-repository"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    if shallow != "false":
+        return False
+    commits = subprocess.run(
+        ["git", "-C", str(repository), "rev-list", "--first-parent", head],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.splitlines()
+    return set(changelog.VERIFIED_PR_MERGES) <= set(commits)
+
+
 class GitFixture:
     def __init__(self, parent):
         self.path = Path(parent) / "repo"
@@ -115,6 +133,12 @@ class GitFixture:
 class KnowledgeChangelogTests(unittest.TestCase):
     def setUp(self):
         self.assertIsNotNone(changelog, "knowledge_changelog module is required")
+
+    def test_repository_history_guard_requires_verified_merge_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = GitFixture(tmp)
+            head = repo.baseline()
+            self.assertFalse(_can_verify_repository_history(repo.path, head))
 
     def test_root_inventory_is_baseline_and_first_parent_merge_counts_each_add_once(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -233,6 +257,9 @@ class KnowledgeChangelogTests(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout.strip()
+
+        if not _can_verify_repository_history(repository, head):
+            self.skipTest("verified merge bootstrap integration requires complete history")
 
         result = changelog.history(repository, head)
         by_commit = {}
