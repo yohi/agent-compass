@@ -173,6 +173,88 @@ def authenticated_maintenance_result(receipt):
     }
 
 
+def expired_cohort_registry_fixture():
+    """ACTIVE source+evidence pair from the selection registry, EXPIRED log context."""
+    selection_registry = model_selection.load()
+    registry_source = copy.deepcopy(next(
+        row for row in selection_registry["sources"]
+        if row["id"] == "openai-selection"
+    ))
+    registry_source.update({
+        "verification_state": "ACTIVE",
+        "content_sha256": CONTENT_SHA,
+        "inspected": "2026-09-05",
+        "expires": "2026-12-03",
+        "last_attempt_at": "2026-09-05T00:00:00Z",
+        "last_error": None,
+    })
+    registry_evidence = copy.deepcopy(next(
+        row for row in selection_registry["evidence"]
+        if row["source"] == registry_source["id"]
+    ))
+    registry_evidence.update({
+        "state": "ACTIVE",
+        "state_reason": None,
+        "reviewed": registry_source["inspected"],
+        "source_sha256": CONTENT_SHA,
+        "evidence_locator": {
+            "unit": "unicode-codepoint",
+            "start": 0,
+            "end": len(CONTENT),
+            "excerpt_sha256": CONTENT_SHA,
+        },
+    })
+    selection_registry["sources"] = [
+        registry_source if row["id"] == registry_source["id"] else row
+        for row in selection_registry["sources"]
+    ]
+    selection_registry["evidence"] = [
+        registry_evidence if row["id"] == registry_evidence["id"]
+        else row
+        for row in selection_registry["evidence"]
+        if row["source"] != registry_source["id"]
+        or row["id"] == registry_evidence["id"]
+    ]
+    source = {
+        **registry_source,
+        "target": registry_evidence["model"],
+        "checked": registry_source["inspected"],
+        "format": "html",
+    }
+    evidence = [registry_evidence]
+    context = context_for(source, evidence)
+    context["receipt_log_status"] = "EXPIRED"
+    context["source_decision_pointers"] = {}
+    return {
+        "registry": selection_registry,
+        "source": registry_source,
+        "evidence": registry_evidence,
+        "observed_source": source,
+        "context": context,
+    }
+
+
+def maintenance_cohort_context(selection_registry, observed_source, context, entries):
+    receipts = {}
+    candidate_contexts = {}
+    for entry in entries:
+        candidate = entry["candidate"]
+        if candidate["operation_kind"] == "SEMANTIC":
+            continue
+        receipt = knowledge_domains.maintenance_receipt(
+            candidate, entry["observation"], context, AUTHORITY,
+        )
+        receipts[candidate["candidate_id"]] = authenticated_maintenance_result(receipt)
+        candidate_contexts[candidate["candidate_id"]] = (
+            maintenance_assessment_context(observed_source, candidate, context)
+        )
+    return {
+        "selection_registry": selection_registry,
+        "receipts": receipts,
+        "candidate_contexts": candidate_contexts,
+    }
+
+
 def semantic_assessment_context(source, candidate, context, content):
     content_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
     return {
@@ -830,6 +912,157 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             "REFRESH", {item["candidate"]["operation_kind"] for item in prepared}
         )
         self.assertIn("SEMANTIC", {item["candidate"]["operation_kind"] for item in prepared})
+
+    def test_expired_log_canonical_merge_proof_applies_cohort_via_refresh_cohort(self):
+        fixture = expired_cohort_registry_fixture()
+        observed_source = fixture["observed_source"]
+        context = fixture["context"]
+        context["canonical_admissions"] = {
+            fixture["evidence"]["id"]: {
+                "status": "MERGED",
+                "ancestor": True,
+                "merge_sha": "a" * 40,
+                "source_sha256": CONTENT_SHA,
+                "record_sha256": digest(fixture["evidence"]),
+                "policy_identity": context["policy_identity"],
+                "prior_decision_pointer": copy.deepcopy(POINTER),
+            },
+            observed_source["id"]: {
+                "status": "MERGED",
+                "ancestor": True,
+                "merge_sha": "b" * 40,
+                "source_sha256": CONTENT_SHA,
+                "record_sha256": digest(observed_source),
+                "policy_identity": context["policy_identity"],
+                "prior_decision_pointer": copy.deepcopy(POINTER),
+            },
+        }
+
+        entries = knowledge_domains.observe_source(
+            observed_source, fetched("VERIFIED_UNCHANGED", observed_source),
+            context, TODAY,
+        )
+        candidates = [item["candidate"] for item in entries]
+        groups = knowledge_domains.dependency_groups(candidates, {})
+        self.assertEqual(len(groups), 1)
+        ordered = knowledge_domains._ordered_group(groups[0])
+        self.assertEqual(ordered[0]["type"], "SOURCE_UPDATE")
+        self.assertEqual(
+            [item["type"] for item in ordered[1:]],
+            ["SELECTION_EVIDENCE_UPDATE"],
+        )
+
+        cohort_context = maintenance_cohort_context(
+            fixture["registry"], observed_source, context, entries,
+        )
+        files = knowledge_domains.refresh_cohort(
+            fixture["source"], [fixture["evidence"]], {"entries": entries},
+            cohort_context,
+        )
+        refreshed = json.loads(files["registry/model-selection.json"])
+        refreshed_source = next(
+            row for row in refreshed["sources"]
+            if row["id"] == fixture["source"]["id"]
+        )
+        refreshed_evidence = next(
+            row for row in refreshed["evidence"]
+            if row["id"] == fixture["evidence"]["id"]
+        )
+        self.assertEqual(refreshed_source["verification_state"], "ACTIVE")
+        self.assertEqual(refreshed_source["inspected"], "2026-12-04")
+        self.assertEqual(refreshed_source["expires"], "2027-03-04")
+        self.assertEqual(refreshed_source["content_sha256"], CONTENT_SHA)
+        self.assertEqual(refreshed_evidence["state"], "ACTIVE")
+        self.assertEqual(refreshed_evidence["reviewed"], "2026-12-04")
+        self.assertEqual(refreshed_evidence["source_sha256"], CONTENT_SHA)
+
+    def test_expired_log_unproved_or_partial_proof_never_materializes_evidence_only_refresh(self):
+        fixture = expired_cohort_registry_fixture()
+        observed_source = fixture["observed_source"]
+        context = fixture["context"]
+        prepared_admission = {
+            "status": "PREPARED",
+            "ancestor": True,
+            "merge_sha": "a" * 40,
+            "source_sha256": CONTENT_SHA,
+            "record_sha256": digest(fixture["evidence"]),
+            "policy_identity": context["policy_identity"],
+            "prior_decision_pointer": copy.deepcopy(POINTER),
+        }
+        context["canonical_admissions"] = {
+            fixture["evidence"]["id"]: prepared_admission,
+        }
+
+        prepared_entries = knowledge_domains.observe_source(
+            observed_source, fetched("VERIFIED_UNCHANGED", observed_source),
+            context, TODAY,
+        )
+        self.assertNotIn(
+            "REFRESH",
+            {item["candidate"]["operation_kind"] for item in prepared_entries},
+        )
+        suppress_entries = [
+            entry for entry in prepared_entries
+            if entry["candidate"]["operation_kind"] == "SUPPRESS"
+        ]
+        files = knowledge_domains.refresh_cohort(
+            fixture["source"], [fixture["evidence"]],
+            {"entries": suppress_entries},
+            maintenance_cohort_context(
+                fixture["registry"], observed_source, context, prepared_entries,
+            ),
+        )
+        if suppress_entries:
+            refreshed = json.loads(files["registry/model-selection.json"])
+            refreshed_evidence = next(
+                row for row in refreshed["evidence"]
+                if row["id"] == fixture["evidence"]["id"]
+            )
+            refreshed_source = next(
+                row for row in refreshed["sources"]
+                if row["id"] == fixture["source"]["id"]
+            )
+            self.assertEqual(refreshed_evidence["state"], "STALE")
+            self.assertEqual(
+                refreshed_evidence["state_reason"], "prior_decision_missing",
+            )
+            self.assertEqual(refreshed_evidence["reviewed"], "2026-09-05")
+            self.assertEqual(refreshed_source["inspected"], "2026-09-05")
+
+        merge_context = copy.deepcopy(context)
+        merge_context["canonical_admissions"] = {
+            fixture["evidence"]["id"]: {
+                **prepared_admission,
+                "status": "MERGED",
+            },
+            observed_source["id"]: {
+                "status": "MERGED",
+                "ancestor": True,
+                "merge_sha": "b" * 40,
+                "source_sha256": CONTENT_SHA,
+                "record_sha256": digest(observed_source),
+                "policy_identity": merge_context["policy_identity"],
+                "prior_decision_pointer": copy.deepcopy(POINTER),
+            },
+        }
+        merged_entries = knowledge_domains.observe_source(
+            observed_source, fetched("VERIFIED_UNCHANGED", observed_source),
+            merge_context, TODAY,
+        )
+        source_only = [
+            entry for entry in merged_entries
+            if entry["candidate"]["type"] == "SOURCE_UPDATE"
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "selection_cohort_evidence_incomplete",
+        ):
+            knowledge_domains.refresh_cohort(
+                fixture["source"], [fixture["evidence"]],
+                {"entries": source_only},
+                maintenance_cohort_context(
+                    fixture["registry"], observed_source, context, merged_entries,
+                ),
+            )
 
     def test_expired_receipt_log_never_emits_evidence_only_refresh(self):
         source = source_row()
