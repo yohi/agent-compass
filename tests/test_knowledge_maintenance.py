@@ -139,26 +139,9 @@ def candidates(entries):
 
 
 def maintenance_assessment_context(source, candidate, context):
-    return {
-        "verified_evidence": copy.deepcopy(candidate["evidence"]),
-        "evidence_digest": digest(candidate["evidence"]),
-        "context_digest": context["context_digest"],
-        "policy_identity": context["policy_identity"],
-        "master_sha": context["master_sha"],
-        "workflow_blob_sha": context["workflow_blob_sha"],
-        "control_epoch": context["control_epoch"],
-        "sources": {source["id"]: copy.deepcopy(source)},
-        "targets": {"codex": {"id": "codex", "kind": "harness", "name": "Codex"}},
-        "source_snapshots": {
-            source["id"]: {
-                "final_url": source["url"],
-                "normalized_content": CONTENT,
-                "complete": True,
-                "sha256": CONTENT_SHA,
-            },
-        },
-        "verified_prior_decision_pointer": copy.deepcopy(POINTER),
-    }
+    context_payload = semantic_assessment_context(source, candidate, context, CONTENT)
+    context_payload["verified_prior_decision_pointer"] = copy.deepcopy(POINTER)
+    return context_payload
 
 
 def authenticated_maintenance_result(receipt):
@@ -173,8 +156,8 @@ def authenticated_maintenance_result(receipt):
     }
 
 
-def expired_cohort_registry_fixture():
-    """ACTIVE source+evidence pair from the selection registry, EXPIRED log context."""
+def expired_cohort_ingredients():
+    """ACTIVE source+evidence pair from the selection registry, fresh log context."""
     selection_registry = model_selection.load()
     registry_source = copy.deepcopy(next(
         row for row in selection_registry["sources"]
@@ -223,6 +206,13 @@ def expired_cohort_registry_fixture():
     }
     evidence = [registry_evidence]
     context = context_for(source, evidence)
+    return selection_registry, registry_source, registry_evidence, source, context
+
+
+def expired_cohort_registry_fixture():
+    """ACTIVE source+evidence pair from the selection registry, EXPIRED log context."""
+    (selection_registry, registry_source, registry_evidence,
+     source, context) = expired_cohort_ingredients()
     context["receipt_log_status"] = "EXPIRED"
     context["source_decision_pointers"] = {}
     return {
@@ -253,6 +243,63 @@ def maintenance_cohort_context(selection_registry, observed_source, context, ent
         "receipts": receipts,
         "candidate_contexts": candidate_contexts,
     }
+
+
+def unavailable_suppression_entry(source_update=None):
+    """Observe an UNAVAILABLE locator-free selection source and keep the entry."""
+    selection_registry = model_selection.load()
+    registry_source = next(
+        row for row in selection_registry["sources"]
+        if row["id"] == "openai-selection"
+    )
+    if source_update is not None:
+        registry_source.update(source_update)
+    selection_registry["evidence"] = [
+        row for row in selection_registry["evidence"]
+        if row["source"] != registry_source["id"]
+    ]
+    source = {**registry_source, "target": "codex"}
+    context = context_for(source, [])
+    context["source_decision_pointers"] = {}
+    entries = knowledge_domains.observe_source(
+        source, fetched("UNAVAILABLE", source, None, error="timeout"),
+        context, TODAY,
+    )
+    entry = next(
+        item for item in entries
+        if item["candidate"]["type"] == "SOURCE_UPDATE"
+    )
+    return selection_registry, registry_source, context, entry
+
+
+def refresh_suppressed_selection_source(
+    selection_registry, registry_source, context, entry,
+):
+    """Authenticate the receipt, refresh the cohort, return the materialized row."""
+    candidate = entry["candidate"]
+    candidate["expected_record_digest"] = digest(registry_source)
+    receipt = knowledge_domains.maintenance_receipt(
+        candidate, entry["observation"], context, AUTHORITY,
+    )
+    cohort_context = {
+        "selection_registry": selection_registry,
+        "receipts": {
+            candidate["candidate_id"]: authenticated_maintenance_result(receipt),
+        },
+        "candidate_contexts": {
+            candidate["candidate_id"]: maintenance_assessment_context(
+                registry_source, candidate, context,
+            ),
+        },
+    }
+    files = knowledge_domains.refresh_cohort(
+        registry_source, [], {"entries": [entry]}, cohort_context,
+    )
+    materialized = json.loads(files["registry/model-selection.json"])
+    return next(
+        row for row in materialized["sources"]
+        if row["id"] == registry_source["id"]
+    )
 
 
 def semantic_assessment_context(source, candidate, context, content):
@@ -451,54 +498,8 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         self.assertEqual(ordered[1]["source_id"], source["id"])
 
     def test_expired_evidence_refreshes_atomically_or_holds_incomplete_cohort(self):
-        selection_registry = model_selection.load()
-        registry_source = copy.deepcopy(next(
-            row for row in selection_registry["sources"]
-            if row["id"] == "openai-selection"
-        ))
-        registry_source.update({
-            "verification_state": "ACTIVE",
-            "content_sha256": CONTENT_SHA,
-            "inspected": "2026-09-05",
-            "expires": "2026-12-03",
-            "last_attempt_at": "2026-09-05T00:00:00Z",
-            "last_error": None,
-        })
-        registry_evidence = copy.deepcopy(next(
-            row for row in selection_registry["evidence"]
-            if row["source"] == registry_source["id"]
-        ))
-        registry_evidence.update({
-            "state": "ACTIVE",
-            "state_reason": None,
-            "reviewed": registry_source["inspected"],
-            "source_sha256": CONTENT_SHA,
-            "evidence_locator": {
-                "unit": "unicode-codepoint",
-                "start": 0,
-                "end": len(CONTENT),
-                "excerpt_sha256": CONTENT_SHA,
-            },
-        })
-        selection_registry["sources"] = [
-            registry_source if row["id"] == registry_source["id"] else row
-            for row in selection_registry["sources"]
-        ]
-        selection_registry["evidence"] = [
-            registry_evidence if row["id"] == registry_evidence["id"]
-            else row
-            for row in selection_registry["evidence"]
-            if row["source"] != registry_source["id"]
-            or row["id"] == registry_evidence["id"]
-        ]
-        source = {
-            **registry_source,
-            "target": registry_evidence["model"],
-            "checked": registry_source["inspected"],
-            "format": "html",
-        }
-        evidence = [registry_evidence]
-        context = context_for(source, evidence)
+        (selection_registry, registry_source, registry_evidence,
+         source, context) = expired_cohort_ingredients()
         entries = knowledge_domains.observe_source(
             source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
         )
@@ -532,7 +533,7 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         }
 
         files = knowledge_domains.refresh_cohort(
-            registry_source, evidence, {"entries": entries}, cohort_context,
+            registry_source, [registry_evidence], {"entries": entries}, cohort_context,
         )
         refreshed = json.loads(files["registry/model-selection.json"])
         refreshed_source = next(
@@ -556,7 +557,7 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             ValueError, "selection_cohort_evidence_incomplete",
         ):
             knowledge_domains.refresh_cohort(
-                registry_source, evidence, {"entries": incomplete},
+                registry_source, [registry_evidence], {"entries": incomplete},
                 cohort_context,
             )
 
@@ -1148,83 +1149,22 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         self.assertEqual(assessed_source["expires"], source["expires"])
 
     def test_locator_free_suppression_materialization_preserves_last_good_source_fields(self):
-        selection_registry = model_selection.load()
-        registry_source = next(
-            row for row in selection_registry["sources"]
-            if row["id"] == "openai-selection"
+        (selection_registry, registry_source, context, entry) = (
+            unavailable_suppression_entry()
         )
-        selection_registry["evidence"] = [
-            row for row in selection_registry["evidence"]
-            if row["source"] != registry_source["id"]
-        ]
-        source = {**registry_source, "target": "codex"}
-        context = context_for(source, [])
-        context["source_decision_pointers"] = {}
-
-        entries = knowledge_domains.observe_source(
-            source, fetched("UNAVAILABLE", source, None, error="timeout"),
-            context, TODAY,
-        )
-        entry = next(
-            item for item in entries
-            if item["candidate"]["type"] == "SOURCE_UPDATE"
-        )
-        candidate = entry["candidate"]
-        candidate["expected_record_digest"] = digest(registry_source)
-        receipt = knowledge_domains.maintenance_receipt(
-            candidate, entry["observation"], context, AUTHORITY,
-        )
-        policy_context = maintenance_assessment_context(
-            registry_source, candidate, context,
-        )
-        cohort_context = {
-            "selection_registry": selection_registry,
-            "receipts": {
-                candidate["candidate_id"]: authenticated_maintenance_result(receipt),
-            },
-            "candidate_contexts": {
-                candidate["candidate_id"]: policy_context,
-            },
-        }
-
-        files = knowledge_domains.refresh_cohort(
-            registry_source, [], {"entries": [entry]}, cohort_context,
-        )
-
-        materialized = json.loads(files["registry/model-selection.json"])
-        result_source = next(
-            row for row in materialized["sources"]
-            if row["id"] == registry_source["id"]
+        result_source = refresh_suppressed_selection_source(
+            selection_registry, registry_source, context, entry,
         )
         self.assertEqual(result_source["verification_state"], "UNAVAILABLE")
         for field in ("content_sha256", "inspected", "expires"):
             self.assertEqual(result_source[field], registry_source[field], field)
 
     def test_no_locator_failure_records_attempt_stamp_and_preserves_last_good_fields(self):
-        selection_registry = model_selection.load()
-        registry_source = next(
-            row for row in selection_registry["sources"]
-            if row["id"] == "openai-selection"
-        )
-        registry_source.update({
-            "inspected": "2026-11-01",
-            "expires": "2027-01-30",
-        })
-        selection_registry["evidence"] = [
-            row for row in selection_registry["evidence"]
-            if row["source"] != registry_source["id"]
-        ]
-        source = {**registry_source, "target": "codex"}
-        context = context_for(source, [])
-        context["source_decision_pointers"] = {}
-
-        entries = knowledge_domains.observe_source(
-            source, fetched("UNAVAILABLE", source, None, error="timeout"),
-            context, TODAY,
-        )
-        entry = next(
-            item for item in entries
-            if item["candidate"]["type"] == "SOURCE_UPDATE"
+        (selection_registry, registry_source, context, entry) = (
+            unavailable_suppression_entry({
+                "inspected": "2026-11-01",
+                "expires": "2027-01-30",
+            })
         )
         candidate = entry["candidate"]
         self.assertEqual(candidate["operation_kind"], "SUPPRESS")
@@ -1236,31 +1176,8 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         for field in ("content_sha256", "inspected", "expires"):
             self.assertNotIn(field, candidate["proposed"], field)
 
-        candidate["expected_record_digest"] = digest(registry_source)
-        receipt = knowledge_domains.maintenance_receipt(
-            candidate, entry["observation"], context, AUTHORITY,
-        )
-        policy_context = maintenance_assessment_context(
-            registry_source, candidate, context,
-        )
-        cohort_context = {
-            "selection_registry": selection_registry,
-            "receipts": {
-                candidate["candidate_id"]: authenticated_maintenance_result(receipt),
-            },
-            "candidate_contexts": {
-                candidate["candidate_id"]: policy_context,
-            },
-        }
-
-        files = knowledge_domains.refresh_cohort(
-            registry_source, [], {"entries": [entry]}, cohort_context,
-        )
-
-        materialized = json.loads(files["registry/model-selection.json"])
-        result_source = next(
-            row for row in materialized["sources"]
-            if row["id"] == registry_source["id"]
+        result_source = refresh_suppressed_selection_source(
+            selection_registry, registry_source, context, entry,
         )
         self.assertEqual(result_source["verification_state"], "UNAVAILABLE")
         self.assertEqual(result_source["last_error"], "timeout")

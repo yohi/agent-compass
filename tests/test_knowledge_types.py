@@ -1,63 +1,18 @@
 import copy
 import unittest
 
+from knowledge_pipeline_fixtures import typed_candidate
+
 from knowledge_types import canonical, revision_digest, validate_candidate
 
 
 def candidate():
-    source_hash = "b" * 64
-    return {
-        "schema_version": 1,
-        "candidate_id": "a" * 64,
-        "revision": 1,
-        "type": "PRACTICE_ADD",
-        "operation_kind": "SEMANTIC",
-        "target": "common",
-        "source_id": "official-docs",
-        "source_sha256": source_hash,
-        "evidence": [{
-            "source_id": "official-docs",
-            "source_sha256": source_hash,
-            "locator": {
-                "unit": "unicode-codepoint",
-                "start": 10,
-                "end": 34,
-                "excerpt_sha256": "c" * 64,
-            },
-        }],
-        "proposed": {
-            "en": "Fixture guidance.",
-            "ja": "検証用の指針。",
-            "scope": "Synthetic fixture only.",
-        },
-        "expected_record_digest": None,
-        "dependencies": [],
-        "risk": "LOW",
-        "state": "VALIDATED",
-        "attempts": {
-            "extraction": 1,
-            "curation": 0,
-            "recovery": 0,
-            "revision": 0,
-            "evidence": 0,
-        },
-        "provenance": {
-            "origin": "synthetic",
-            "source_snapshot": {
-                "sha256": source_hash,
-                "chunk": {"start": 0, "end": 64},
-            },
-            "registry_sha256": "d" * 64,
-            "checked_at": "2026-12-04T00:00:00Z",
-            "model_route": {"provider": "fixture", "model": "fixture-only"},
-            "parent_revision_digest": None,
-        },
-    }
+    return typed_candidate(extraction=1, scope="Synthetic fixture only.")
 
 
 class KnowledgeTypesTests(unittest.TestCase):
     def test_canonical_is_compact_sorted_utf8_json(self):
-        self.assertEqual(canonical({"z": "雪", "a": 1}), '{"a":1,"z":"雪"}'.encode("utf-8"))
+        self.assertEqual(canonical({"z": "雪", "a": 1}), '{"a":1,"z":"雪"}'.encode())
 
     def test_canonical_rejects_unsupported_or_non_json_values(self):
         for value in ({"a": object()}, {"a": float("nan")}, {1: "not a string key"}):

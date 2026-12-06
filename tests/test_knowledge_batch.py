@@ -235,6 +235,45 @@ def validation_contexts(context):
     return result
 
 
+def batch_endpoint_snapshot(plan, context, base_tree, head_tree):
+    """Snapshot payload for a prepared batch branch served by the git endpoint."""
+    filled_head_tree = copy.deepcopy(head_tree)
+    for path, content in plan["files"].items():
+        filled_head_tree[path] = ("100644", "blob", auto_adoption.blob_id(content))
+    return {
+        "master_sha": plan["base"],
+        "base": plan["base"],
+        "head": "b" * 40,
+        "branch": f"knowledge-batches/{plan['batch_id']}",
+        "protected": True,
+        "checks": {
+            "head_sha": "b" * 40,
+            "required": ["validate"],
+            "runs": {
+                "validate": {"head_sha": "b" * 40, "conclusion": "success"}
+            },
+        },
+        "run": {
+            "repository": "yohi/agent-compass",
+            "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
+            "workflow_blob_sha": "a" * 40,
+            "run_id": 42,
+            "run_attempt": 1,
+            "job_id": 43,
+            "control_epoch": plan["control_epoch"],
+            "master_sha": plan["base"],
+            "event": "workflow_dispatch",
+            "branch": "master",
+            "status": "in_progress",
+        },
+        "tree": plan["files"],
+        "base_tree": base_tree,
+        "head_tree": filled_head_tree,
+        "shared_context": shared_batch_context(context),
+        "contexts": validation_contexts(context),
+    }
+
+
 def registration_component():
     """Return one curated SOURCE_REGISTER candidate with its binding context."""
     canonical_registry = registry_context()
@@ -589,40 +628,7 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         endpoint = BatchEndpoint()
         base_tree = {"README.md": ("100644", "blob", "1" * 40)}
         head_tree = copy.deepcopy(base_tree)
-        for path, content in plan["files"].items():
-            head_tree[path] = ("100644", "blob", auto_adoption.blob_id(content))
-        endpoint.snapshot = {
-            "master_sha": plan["base"],
-            "base": plan["base"],
-            "head": "b" * 40,
-            "branch": f"knowledge-batches/{plan['batch_id']}",
-            "protected": True,
-            "checks": {
-                "head_sha": "b" * 40,
-                "required": ["validate"],
-                "runs": {
-                    "validate": {"head_sha": "b" * 40, "conclusion": "success"}
-                },
-            },
-            "run": {
-                "repository": "yohi/agent-compass",
-                "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
-                "workflow_blob_sha": "a" * 40,
-                "run_id": 42,
-                "run_attempt": 1,
-                "job_id": 43,
-                "control_epoch": plan["control_epoch"],
-                "master_sha": plan["base"],
-                "event": "workflow_dispatch",
-                "branch": "master",
-                "status": "in_progress",
-            },
-            "tree": plan["files"],
-            "base_tree": base_tree,
-            "head_tree": head_tree,
-            "shared_context": shared_batch_context(context),
-            "contexts": validation_contexts(context),
-        }
+        endpoint.snapshot = batch_endpoint_snapshot(plan, context, base_tree, head_tree)
         endpoint.current_batch_head = "b" * 40
         endpoint.merge = lambda *_args, **_kwargs: self.fail("validator must not merge")
         authority = batch_authority(plan)
@@ -936,41 +942,10 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         endpoint = BatchEndpoint()
         base_tree = {"README.md": ("100644", "blob", "1" * 40)}
         head_tree = copy.deepcopy(base_tree)
-        for path, content in plan["files"].items():
-            head_tree[path] = ("100644", "blob", auto_adoption.blob_id(content))
-        head_tree["evil.py"] = ("100644", "blob", auto_adoption.blob_id("print('evil')\n"))
-        endpoint.snapshot = {
-            "master_sha": plan["base"],
-            "base": plan["base"],
-            "head": "b" * 40,
-            "branch": f"knowledge-batches/{plan['batch_id']}",
-            "protected": True,
-            "checks": {
-                "head_sha": "b" * 40,
-                "required": ["validate"],
-                "runs": {
-                    "validate": {"head_sha": "b" * 40, "conclusion": "success"}
-                },
-            },
-            "run": {
-                "repository": "yohi/agent-compass",
-                "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
-                "workflow_blob_sha": "a" * 40,
-                "run_id": 42,
-                "run_attempt": 1,
-                "job_id": 43,
-                "control_epoch": plan["control_epoch"],
-                "master_sha": plan["base"],
-                "event": "workflow_dispatch",
-                "branch": "master",
-                "status": "in_progress",
-            },
-            "tree": plan["files"],
-            "base_tree": base_tree,
-            "head_tree": head_tree,
-            "shared_context": shared_batch_context(context),
-            "contexts": validation_contexts(context),
-        }
+        endpoint.snapshot = batch_endpoint_snapshot(plan, context, base_tree, head_tree)
+        endpoint.snapshot["head_tree"]["evil.py"] = (
+            "100644", "blob", auto_adoption.blob_id("print('evil')\n"),
+        )
         endpoint.current_batch_head = "b" * 40
         authority = batch_authority(plan)
         with patch("knowledge_batch.authenticate_receipt",
@@ -1008,41 +983,8 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         endpoint = BatchEndpoint()
         base_tree = {"README.md": ("100644", "blob", "1" * 40)}
         head_tree = copy.deepcopy(base_tree)
-        for path, content in plan["files"].items():
-            head_tree[path] = ("100644", "blob", auto_adoption.blob_id(content))
         endpoint.current_batch_head = "b" * 40
-        endpoint.snapshot = {
-            "master_sha": plan["base"],
-            "base": plan["base"],
-            "head": "b" * 40,
-            "branch": f"knowledge-batches/{plan['batch_id']}",
-            "protected": True,
-            "checks": {
-                "head_sha": "b" * 40,
-                "required": ["validate"],
-                "runs": {
-                    "validate": {"head_sha": "b" * 40, "conclusion": "success"}
-                },
-            },
-            "run": {
-                "repository": "yohi/agent-compass",
-                "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
-                "workflow_blob_sha": "a" * 40,
-                "run_id": 42,
-                "run_attempt": 1,
-                "job_id": 43,
-                "control_epoch": plan["control_epoch"],
-                "master_sha": plan["base"],
-                "event": "workflow_dispatch",
-                "branch": "master",
-                "status": "in_progress",
-            },
-            "tree": plan["files"],
-            "base_tree": base_tree,
-            "head_tree": head_tree,
-            "shared_context": shared_batch_context(context),
-            "contexts": validation_contexts(context),
-        }
+        endpoint.snapshot = batch_endpoint_snapshot(plan, context, base_tree, head_tree)
         authority = batch_authority(plan)
         with patch(
             "knowledge_batch.authenticate_receipt",

@@ -102,6 +102,54 @@ def make_candidate(
     return value
 
 
+def typed_candidate(*, extraction=0, curation=0, scope=None):
+    """Typed PRACTICE_ADD candidate shared by the schema-v2 offline tests."""
+    proposed = {"en": "Fixture guidance.", "ja": "検証用の指針。"}
+    if scope is not None:
+        proposed["scope"] = scope
+    source_hash = "b" * 64
+    return {
+        "schema_version": 1,
+        "candidate_id": "a" * 64,
+        "revision": 1,
+        "type": "PRACTICE_ADD",
+        "operation_kind": "SEMANTIC",
+        "target": "common",
+        "source_id": "official-docs",
+        "source_sha256": source_hash,
+        "evidence": [{
+            "source_id": "official-docs",
+            "source_sha256": source_hash,
+            "locator": {
+                "unit": "unicode-codepoint",
+                "start": 10,
+                "end": 34,
+                "excerpt_sha256": "c" * 64,
+            },
+        }],
+        "proposed": proposed,
+        "expected_record_digest": None,
+        "dependencies": [],
+        "risk": "LOW",
+        "state": "VALIDATED",
+        "attempts": {
+            "extraction": extraction,
+            "curation": curation,
+            "recovery": 0,
+            "revision": 0,
+            "evidence": 0,
+        },
+        "provenance": {
+            "origin": "synthetic",
+            "source_snapshot": {"sha256": source_hash, "chunk": {"start": 0, "end": 64}},
+            "registry_sha256": "d" * 64,
+            "checked_at": "2026-12-04T00:00:00Z",
+            "model_route": {"provider": "fixture", "model": "fixture-only"},
+            "parent_revision_digest": None,
+        },
+    }
+
+
 def _registry():
     source_rows, target_rows, practice_rows = compass.load_registry()
     sources = copy.deepcopy(source_rows)

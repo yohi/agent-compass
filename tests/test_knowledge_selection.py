@@ -175,6 +175,33 @@ def _maintenance_case(*, status="VERIFIED_UNCHANGED", with_prior=True):
     return data, selection_source, source_evidence, entries, planning_context
 
 
+def selection_candidate_common():
+    """Lifecycle tail shared by the selection test candidate fixtures."""
+    return {
+        "dependencies": [],
+        "risk": "LOW",
+        "state": "CURATED",
+        "attempts": {
+            "extraction": 1,
+            "curation": 1,
+            "recovery": 0,
+            "revision": 0,
+            "evidence": 0,
+        },
+        "provenance": {
+            "origin": "selection-fixture",
+            "source_snapshot": {
+                "sha256": CONTENT_SHA,
+                "chunk": {"start": 0, "end": len(CONTENT)},
+            },
+            "registry_sha256": "1" * 64,
+            "checked_at": TODAY + "T00:00:00Z",
+            "model_route": {"provider": "fixture", "model": "offline-test"},
+            "parent_revision_digest": None,
+        },
+    }
+
+
 def _new_model_selection_candidate():
     model_id = "gpt-6-astra"
     source_id = "openai-gpt-6-astra"
@@ -247,27 +274,7 @@ def _new_model_selection_candidate():
             "evidence_record": evidence_record,
         },
         "expected_record_digest": None,
-        "dependencies": [],
-        "risk": "LOW",
-        "state": "CURATED",
-        "attempts": {
-            "extraction": 1,
-            "curation": 1,
-            "recovery": 0,
-            "revision": 0,
-            "evidence": 0,
-        },
-        "provenance": {
-            "origin": "selection-fixture",
-            "source_snapshot": {
-                "sha256": CONTENT_SHA,
-                "chunk": {"start": 0, "end": len(CONTENT)},
-            },
-            "registry_sha256": "1" * 64,
-            "checked_at": TODAY + "T00:00:00Z",
-            "model_route": {"provider": "fixture", "model": "offline-test"},
-            "parent_revision_digest": None,
-        },
+        **selection_candidate_common(),
     }
     assessment_context = {
         "verified_evidence": copy.deepcopy(candidate["evidence"]),
@@ -359,27 +366,7 @@ def _existing_source_selection_candidate():
             "evidence_record": evidence_record,
         },
         "expected_record_digest": digest(old_evidence),
-        "dependencies": [],
-        "risk": "LOW",
-        "state": "CURATED",
-        "attempts": {
-            "extraction": 1,
-            "curation": 1,
-            "recovery": 0,
-            "revision": 0,
-            "evidence": 0,
-        },
-        "provenance": {
-            "origin": "selection-fixture",
-            "source_snapshot": {
-                "sha256": CONTENT_SHA,
-                "chunk": {"start": 0, "end": len(CONTENT)},
-            },
-            "registry_sha256": "1" * 64,
-            "checked_at": TODAY + "T00:00:00Z",
-            "model_route": {"provider": "fixture", "model": "offline-test"},
-            "parent_revision_digest": None,
-        },
+        **selection_candidate_common(),
     }
     target = model_selection._registered_targets()[model_id]
     assessment_context = {

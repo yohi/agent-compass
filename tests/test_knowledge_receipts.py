@@ -10,6 +10,7 @@ from knowledge_state import (
     recover_receipt_with_pointer,
 )
 from knowledge_types import canonical, revision_digest
+from knowledge_pipeline_fixtures import typed_candidate
 
 
 REPOSITORY = "yohi/agent-compass"
@@ -21,41 +22,7 @@ TIME = "2026-12-04T12:00:00Z"
 
 
 def candidate():
-    source_hash = "b" * 64
-    return {
-        "schema_version": 1,
-        "candidate_id": "a" * 64,
-        "revision": 1,
-        "type": "PRACTICE_ADD",
-        "operation_kind": "SEMANTIC",
-        "target": "common",
-        "source_id": "official-docs",
-        "source_sha256": source_hash,
-        "evidence": [{
-            "source_id": "official-docs",
-            "source_sha256": source_hash,
-            "locator": {
-                "unit": "unicode-codepoint",
-                "start": 10,
-                "end": 34,
-                "excerpt_sha256": "c" * 64,
-            },
-        }],
-        "proposed": {"en": "Fixture guidance.", "ja": "検証用の指針。"},
-        "expected_record_digest": None,
-        "dependencies": [],
-        "risk": "LOW",
-        "state": "VALIDATED",
-        "attempts": {"extraction": 0, "curation": 1, "recovery": 0, "revision": 0, "evidence": 0},
-        "provenance": {
-            "origin": "synthetic",
-            "source_snapshot": {"sha256": source_hash, "chunk": {"start": 0, "end": 64}},
-            "registry_sha256": "d" * 64,
-            "checked_at": "2026-12-04T00:00:00Z",
-            "model_route": {"provider": "fixture", "model": "fixture-only"},
-            "parent_revision_digest": None,
-        },
-    }
+    return typed_candidate(curation=1)
 
 
 def authority():

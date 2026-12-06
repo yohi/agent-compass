@@ -192,6 +192,30 @@ def patch_shared_snapshot_context(endpoint, candidate, context):
     return contexts
 
 
+def share_snapshot_contexts(endpoint, candidates, contexts):
+    endpoint.snapshot["context"]["candidate_contexts"] = contexts
+    for field in (
+        "sources", "targets", "practices", "generation", "audit",
+        "source_snapshots", "today_utc",
+    ):
+        endpoint.snapshot["context"][field] = copy.deepcopy(
+            contexts[candidates[0]["candidate_id"]][field],
+        )
+    return contexts
+
+
+def two_validated_candidates(endpoint):
+    """Two independent VALIDATED pipeline candidates with isolated contexts."""
+    candidates = []
+    contexts = {}
+    for ident in ("c" * 64, "d" * 64):
+        candidate = make_candidate(candidate_id=ident)
+        candidate["state"] = "VALIDATED"
+        candidates.append(candidate)
+        contexts[ident] = make_context(candidate)
+    return candidates, share_snapshot_contexts(endpoint, candidates, contexts)
+
+
 class BatchPipelineEndpoint(PipelineEndpoint):
     def __init__(self, context, store):
         super().__init__(sources=[])
@@ -1458,21 +1482,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
     def test_provider_exception_does_not_block_independent_candidate(self):
         endpoint = PipelineEndpoint(sources=[])
-        candidates = []
-        contexts = {}
-        for ident in ("c" * 64, "d" * 64):
-            candidate = make_candidate(candidate_id=ident)
-            candidate["state"] = "VALIDATED"
-            candidates.append(candidate)
-            contexts[ident] = make_context(candidate)
-        endpoint.snapshot["context"]["candidate_contexts"] = contexts
-        for field in (
-            "sources", "targets", "practices", "generation", "audit",
-            "source_snapshots", "today_utc",
-        ):
-            endpoint.snapshot["context"][field] = copy.deepcopy(
-                contexts[candidates[0]["candidate_id"]][field],
-            )
+        candidates, contexts = two_validated_candidates(endpoint)
 
         def curate(candidate, *_):
             if candidate["candidate_id"] == "c" * 64:
@@ -1495,21 +1505,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
     def test_state_read_failure_is_candidate_local(self):
         endpoint = PipelineEndpoint(sources=[])
-        candidates = []
-        contexts = {}
-        for ident in ("c" * 64, "d" * 64):
-            candidate = make_candidate(candidate_id=ident)
-            candidate["state"] = "VALIDATED"
-            candidates.append(candidate)
-            contexts[ident] = make_context(candidate)
-        endpoint.snapshot["context"]["candidate_contexts"] = contexts
-        for field in (
-            "sources", "targets", "practices", "generation", "audit",
-            "source_snapshots", "today_utc",
-        ):
-            endpoint.snapshot["context"][field] = copy.deepcopy(
-                contexts[candidates[0]["candidate_id"]][field],
-            )
+        candidates, contexts = two_validated_candidates(endpoint)
 
         class FlakyStore(CountingStore):
             completed_commit = False

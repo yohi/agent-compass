@@ -12,6 +12,48 @@ import generator
 import maintenance
 
 
+def upstream_advisory_fixture(master_sha, *, mutate=None, omit_attempt=False):
+    run = {
+        "id": 900,
+        "workflow_id": 501,
+        "name": "Independent adoption advisory",
+        "path": ".github/workflows/advisory.yml",
+        "run_attempt": 2,
+        "event": "schedule",
+        "status": "completed",
+        "conclusion": "success",
+        "head_branch": "master",
+        "head_sha": master_sha,
+        "repository": {"full_name": a.REPO},
+        "head_repository": {"full_name": a.REPO},
+        "actor": {"login": "yohi"},
+        "triggering_actor": {"login": "yohi"},
+    }
+    jobs = {
+        "total_count": 1,
+        "jobs": [{
+            "id": 901,
+            "run_id": 900,
+            "run_attempt": 2,
+            "head_sha": master_sha,
+            "name": "advisory",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [{
+                "name": "Evaluate public candidate PRs",
+                "status": "completed",
+                "conclusion": "success",
+            }],
+        }],
+    }
+    if omit_attempt:
+        run.pop("run_attempt")
+        jobs["jobs"][0].pop("run_attempt")
+    if mutate is not None:
+        mutate(run, jobs)
+    return run, jobs
+
+
 class AutoAdoptionTests(unittest.TestCase):
     def setUp(self):
         self.s, self.t, self.p = compass.load_registry()
@@ -66,40 +108,7 @@ class AutoAdoptionTests(unittest.TestCase):
                 a.run(a.REPO, self.master, {"KNOWLEDGE_ADOPTION_MODE": "conservative"}, "workflow_run")
             gh.assert_not_called()
 
-    def test_workflow_run_verifies_exact_advisory_run_attempt_and_evaluator_job(self):
-        run = {
-            "id": 900,
-            "workflow_id": 501,
-            "name": "Independent adoption advisory",
-            "path": ".github/workflows/advisory.yml",
-            "run_attempt": 2,
-            "event": "schedule",
-            "status": "completed",
-            "conclusion": "success",
-            "head_branch": "master",
-            "head_sha": self.master,
-            "repository": {"full_name": a.REPO},
-            "head_repository": {"full_name": a.REPO},
-            "actor": {"login": "yohi"},
-            "triggering_actor": {"login": "yohi"},
-        }
-        jobs = {
-            "total_count": 1,
-            "jobs": [{
-                "id": 901,
-                "run_id": 900,
-                "run_attempt": 2,
-                "head_sha": self.master,
-                "name": "advisory",
-                "status": "completed",
-                "conclusion": "success",
-                "steps": [{
-                    "name": "Evaluate public candidate PRs",
-                    "status": "completed",
-                    "conclusion": "success",
-                }],
-            }],
-        }
+    def run_upstream_workflow_run(self, run, jobs):
         env = {
             "KNOWLEDGE_ADOPTION_MODE": "conservative",
             "UPSTREAM_BRANCH": "master",
@@ -138,116 +147,17 @@ class AutoAdoptionTests(unittest.TestCase):
                 f"{self.endpoint}/pulls?state=open&base=master&per_page=100",
             ],
         )
+
+    def test_workflow_run_verifies_exact_advisory_run_attempt_and_evaluator_job(self):
+        run, jobs = upstream_advisory_fixture(self.master)
+        self.run_upstream_workflow_run(run, jobs)
 
     def test_workflow_run_accepts_omitted_optional_run_attempt_fields(self):
-        run = {
-            "id": 900,
-            "workflow_id": 501,
-            "name": "Independent adoption advisory",
-            "path": ".github/workflows/advisory.yml",
-            "run_attempt": 2,
-            "event": "schedule",
-            "status": "completed",
-            "conclusion": "success",
-            "head_branch": "master",
-            "head_sha": self.master,
-            "repository": {"full_name": a.REPO},
-            "head_repository": {"full_name": a.REPO},
-            "actor": {"login": "yohi"},
-            "triggering_actor": {"login": "yohi"},
-        }
-        run.pop("run_attempt")
-        jobs = {
-            "total_count": 1,
-            "jobs": [{
-                "id": 901,
-                "run_id": 900,
-                "run_attempt": 2,
-                "head_sha": self.master,
-                "name": "advisory",
-                "status": "completed",
-                "conclusion": "success",
-                "steps": [{
-                    "name": "Evaluate public candidate PRs",
-                    "status": "completed",
-                    "conclusion": "success",
-                }],
-            }],
-        }
-        jobs["jobs"][0].pop("run_attempt")
-        env = {
-            "KNOWLEDGE_ADOPTION_MODE": "conservative",
-            "UPSTREAM_BRANCH": "master",
-            "UPSTREAM_REPO": a.REPO,
-            "UPSTREAM_CONCLUSION": "success",
-            "UPSTREAM_RUN_ID": "900",
-            "UPSTREAM_RUN_ATTEMPT": "2",
-            "UPSTREAM_WORKFLOW_ID": "501",
-            "UPSTREAM_EVENT": "schedule",
-            "UPSTREAM_HEAD_SHA": self.master,
-            "UPSTREAM_REPOSITORY": a.REPO,
-        }
-        calls = []
-
-        def gh(*args):
-            calls.append(args)
-            path = args[-1]
-            if path == f"{self.endpoint}/actions/runs/900/attempts/2":
-                return run
-            if path == f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100":
-                return jobs
-            if path == f"{self.endpoint}/pulls?state=open&base=master&per_page=100":
-                return [[]]
-            self.fail(f"unexpected GitHub API call: {path}")
-
-        with patch.object(a, "gh", side_effect=gh), \
-                patch.object(adoption, "current_ref", return_value=self.master):
-            result = a.run(a.REPO, self.master, env, "workflow_run")
-
-        self.assertEqual(result, 0)
-        self.assertEqual(
-            [call[-1] for call in calls],
-            [
-                f"{self.endpoint}/actions/runs/900/attempts/2",
-                f"{self.endpoint}/actions/runs/900/attempts/2/jobs?per_page=100",
-                f"{self.endpoint}/pulls?state=open&base=master&per_page=100",
-            ],
-        )
+        run, jobs = upstream_advisory_fixture(self.master, omit_attempt=True)
+        self.run_upstream_workflow_run(run, jobs)
 
     def test_workflow_run_rejects_untrusted_upstream_identity_or_job(self):
-        run = {
-            "id": 900,
-            "workflow_id": 501,
-            "name": "Independent adoption advisory",
-            "path": ".github/workflows/advisory.yml",
-            "run_attempt": 2,
-            "event": "schedule",
-            "status": "completed",
-            "conclusion": "success",
-            "head_branch": "master",
-            "head_sha": self.master,
-            "repository": {"full_name": a.REPO},
-            "head_repository": {"full_name": a.REPO},
-            "actor": {"login": "yohi"},
-            "triggering_actor": {"login": "yohi"},
-        }
-        jobs = {
-            "total_count": 1,
-            "jobs": [{
-                "id": 901,
-                "run_id": 900,
-                "run_attempt": 2,
-                "head_sha": self.master,
-                "name": "advisory",
-                "status": "completed",
-                "conclusion": "success",
-                "steps": [{
-                    "name": "Evaluate public candidate PRs",
-                    "status": "completed",
-                    "conclusion": "success",
-                }],
-            }],
-        }
+        run, jobs = upstream_advisory_fixture(self.master)
         cases = (
             ("workflow id", lambda r, _j: r.update(workflow_id=502)),
             ("workflow path", lambda r, _j: r.update(path=".github/workflows/other.yml")),
