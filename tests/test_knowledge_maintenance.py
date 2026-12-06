@@ -343,6 +343,141 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             for item in entries
         ))
 
+    def test_expired_source_refreshes_source_and_dependent_evidence_as_one_cohort(self):
+        source = source_row(expires="2026-12-03")
+        evidence = [evidence_row(source)]
+        context = context_for(source, evidence)
+        context["quota_available"] = False
+
+        entries = knowledge_domains.observe_source(
+            source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
+        )
+        candidates = [item["candidate"] for item in entries]
+        groups = knowledge_domains.dependency_groups(candidates, {})
+
+        self.assertEqual(
+            [(candidate["type"], candidate["operation_kind"]) for candidate in candidates],
+            [
+                ("SOURCE_UPDATE", "REFRESH"),
+                ("SELECTION_EVIDENCE_UPDATE", "REFRESH"),
+            ],
+        )
+        self.assertEqual(len(groups), 1)
+        ordered = knowledge_domains._ordered_group(groups[0])
+        self.assertEqual(ordered[0]["type"], "SOURCE_UPDATE")
+        self.assertEqual(ordered[1]["type"], "SELECTION_EVIDENCE_UPDATE")
+        self.assertEqual(ordered[1]["source_id"], source["id"])
+
+    def test_expired_evidence_refreshes_atomically_or_holds_incomplete_cohort(self):
+        selection_registry = model_selection.load()
+        registry_source = copy.deepcopy(next(
+            row for row in selection_registry["sources"]
+            if row["id"] == "openai-selection"
+        ))
+        registry_source.update({
+            "verification_state": "ACTIVE",
+            "content_sha256": CONTENT_SHA,
+            "inspected": "2026-09-05",
+            "expires": "2026-12-03",
+            "last_attempt_at": "2026-09-05T00:00:00Z",
+            "last_error": None,
+        })
+        registry_evidence = copy.deepcopy(next(
+            row for row in selection_registry["evidence"]
+            if row["source"] == registry_source["id"]
+        ))
+        registry_evidence.update({
+            "state": "ACTIVE",
+            "state_reason": None,
+            "reviewed": registry_source["inspected"],
+            "source_sha256": CONTENT_SHA,
+            "evidence_locator": {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(CONTENT),
+                "excerpt_sha256": CONTENT_SHA,
+            },
+        })
+        selection_registry["sources"] = [
+            registry_source if row["id"] == registry_source["id"] else row
+            for row in selection_registry["sources"]
+        ]
+        selection_registry["evidence"] = [
+            registry_evidence if row["id"] == registry_evidence["id"]
+            else row
+            for row in selection_registry["evidence"]
+            if row["source"] != registry_source["id"]
+            or row["id"] == registry_evidence["id"]
+        ]
+        source = {
+            **registry_source,
+            "target": registry_evidence["model"],
+            "checked": registry_source["inspected"],
+            "format": "html",
+        }
+        evidence = [registry_evidence]
+        context = context_for(source, evidence)
+        entries = knowledge_domains.observe_source(
+            source, fetched("VERIFIED_UNCHANGED", source), context, TODAY,
+        )
+        candidates = [entry["candidate"] for entry in entries]
+        source_candidate = next(
+            candidate for candidate in candidates
+            if candidate["type"] == "SOURCE_UPDATE"
+            and candidate["operation_kind"] == "REFRESH"
+        )
+        receipts = {}
+        candidate_contexts = {}
+        for entry in entries:
+            candidate = entry["candidate"]
+            if candidate["operation_kind"] != "REFRESH":
+                continue
+            receipt = knowledge_domains.maintenance_receipt(
+                candidate, entry["observation"], context, AUTHORITY,
+            )
+            receipts[candidate["candidate_id"]] = authenticated_maintenance_result(
+                receipt,
+            )
+            candidate_contexts[candidate["candidate_id"]] = (
+                maintenance_assessment_context(
+                    source, candidate, context,
+                )
+            )
+        cohort_context = {
+            "selection_registry": selection_registry,
+            "receipts": receipts,
+            "candidate_contexts": candidate_contexts,
+        }
+
+        files = knowledge_domains.refresh_cohort(
+            registry_source, evidence, {"entries": entries}, cohort_context,
+        )
+        refreshed = json.loads(files["registry/model-selection.json"])
+        refreshed_source = next(
+            row for row in refreshed["sources"]
+            if row["id"] == registry_source["id"]
+        )
+        refreshed_evidence = next(
+            row for row in refreshed["evidence"]
+            if row["id"] == registry_evidence["id"]
+        )
+        self.assertEqual(refreshed_source["inspected"], TODAY)
+        self.assertEqual(refreshed_source["expires"], "2027-03-04")
+        self.assertEqual(refreshed_evidence["reviewed"], TODAY)
+        self.assertEqual(refreshed_evidence["source_sha256"], CONTENT_SHA)
+
+        incomplete = [
+            entry for entry in entries
+            if entry["candidate"]["type"] == "SOURCE_UPDATE"
+        ]
+        with self.assertRaisesRegex(
+            ValueError, "selection_cohort_evidence_incomplete",
+        ):
+            knowledge_domains.refresh_cohort(
+                registry_source, evidence, {"entries": incomplete},
+                cohort_context,
+            )
+
     def test_source_and_dependent_evidence_updates_form_one_ordered_component(self):
         source = source_row()
         evidence = [
@@ -682,6 +817,15 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
                 "SELECTION_EVIDENCE_UPDATE": "REFRESH",
             },
         )
+        refresh_candidates = [item["candidate"] for item in merged]
+        refresh_groups = knowledge_domains.dependency_groups(refresh_candidates, {})
+        self.assertEqual(len(refresh_groups), 1)
+        ordered_refresh = knowledge_domains._ordered_group(refresh_groups[0])
+        self.assertEqual(ordered_refresh[0]["type"], "SOURCE_UPDATE")
+        self.assertEqual(
+            [item["type"] for item in ordered_refresh[1:]],
+            ["SELECTION_EVIDENCE_UPDATE"],
+        )
         self.assertNotIn(
             "REFRESH", {item["candidate"]["operation_kind"] for item in prepared}
         )
@@ -737,6 +881,87 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         self.assertNotIn("content_sha256", source_candidate["proposed"])
         self.assertNotIn("inspected", source_candidate["proposed"])
         self.assertNotIn("expires", source_candidate["proposed"])
+        receipt = knowledge_domains.maintenance_receipt(
+            source_candidate, next(
+                item["observation"] for item in entries
+                if item["candidate"] is source_candidate
+            ), context, AUTHORITY,
+        )
+        policy_context = maintenance_assessment_context(
+            source, source_candidate, context,
+        )
+        unauthenticated = assess(
+            source_candidate,
+            {**authenticated_maintenance_result(receipt), "authenticated": False},
+            policy_context,
+        )
+        self.assertNotEqual(unauthenticated["disposition"], "READY")
+
+        result = assess(
+            source_candidate,
+            authenticated_maintenance_result(receipt),
+            policy_context,
+        )
+
+        self.assertEqual(result["disposition"], "READY")
+        assessed_source = policy_context["sources"][source["id"]]
+        self.assertEqual(assessed_source["content_sha256"], source["content_sha256"])
+        self.assertEqual(assessed_source["checked"], source["checked"])
+        self.assertEqual(assessed_source["inspected"], source["inspected"])
+        self.assertEqual(assessed_source["expires"], source["expires"])
+
+    def test_locator_free_suppression_materialization_preserves_last_good_source_fields(self):
+        selection_registry = model_selection.load()
+        registry_source = next(
+            row for row in selection_registry["sources"]
+            if row["id"] == "openai-selection"
+        )
+        selection_registry["evidence"] = [
+            row for row in selection_registry["evidence"]
+            if row["source"] != registry_source["id"]
+        ]
+        source = {**registry_source, "target": "codex"}
+        context = context_for(source, [])
+        context["source_decision_pointers"] = {}
+
+        entries = knowledge_domains.observe_source(
+            source, fetched("UNAVAILABLE", source, None, error="timeout"),
+            context, TODAY,
+        )
+        entry = next(
+            item for item in entries
+            if item["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        candidate = entry["candidate"]
+        candidate["expected_record_digest"] = digest(registry_source)
+        receipt = knowledge_domains.maintenance_receipt(
+            candidate, entry["observation"], context, AUTHORITY,
+        )
+        policy_context = maintenance_assessment_context(
+            registry_source, candidate, context,
+        )
+        cohort_context = {
+            "selection_registry": selection_registry,
+            "receipts": {
+                candidate["candidate_id"]: authenticated_maintenance_result(receipt),
+            },
+            "candidate_contexts": {
+                candidate["candidate_id"]: policy_context,
+            },
+        }
+
+        files = knowledge_domains.refresh_cohort(
+            registry_source, [], {"entries": [entry]}, cohort_context,
+        )
+
+        materialized = json.loads(files["registry/model-selection.json"])
+        result_source = next(
+            row for row in materialized["sources"]
+            if row["id"] == registry_source["id"]
+        )
+        self.assertEqual(result_source["verification_state"], "UNAVAILABLE")
+        for field in ("content_sha256", "inspected", "expires"):
+            self.assertEqual(result_source[field], registry_source[field], field)
 
     def test_maintenance_receipt_is_exact_authenticated_kind_and_attestation(self):
         source = source_row()

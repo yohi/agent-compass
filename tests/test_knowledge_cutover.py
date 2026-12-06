@@ -430,6 +430,38 @@ class KnowledgeCutoverTests(unittest.TestCase):
             current, current["epoch"], "legacy_auto_adoption", verified,
         ))
 
+    def test_workflow_run_environment_maps_to_upstream_authority(self):
+        current = control("legacy", "manual")
+        values = {
+            "GITHUB_REPOSITORY": REPOSITORY,
+            "GITHUB_REF": MASTER,
+            "GITHUB_SHA": "a" * 40,
+            "GITHUB_EVENT_NAME": "workflow_run",
+            "GITHUB_ACTOR": "github-actions[bot]",
+            "KNOWLEDGE_CONTROL_TRIGGERING_ACTOR": "yohi",
+            "KNOWLEDGE_CONTROL_MODE": "legacy",
+            "KNOWLEDGE_CONTROL_ENABLED": "true",
+            "KNOWLEDGE_CONTROL_EVIDENCE_REVIEWED": "false",
+            "KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW": "Independent adoption advisory",
+            "KNOWLEDGE_CONTROL_UPSTREAM_CONCLUSION": "success",
+            "KNOWLEDGE_CONTROL_UPSTREAM_BRANCH": "master",
+            "KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY": REPOSITORY,
+            "KNOWLEDGE_CONTROL_UPSTREAM_VERIFIED": "true",
+        }
+
+        with patch.dict(os.environ, values, clear=False):
+            mapped = knowledge_pipeline._legacy_runtime_from_environment()
+
+        self.assertEqual(mapped["event"], "workflow_run")
+        self.assertEqual(mapped["upstream_workflow"], values["KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW"])
+        self.assertEqual(mapped["upstream_conclusion"], "success")
+        self.assertEqual(mapped["upstream_head_branch"], "master")
+        self.assertEqual(mapped["upstream_repository"], REPOSITORY)
+        self.assertTrue(mapped["upstream_verified"])
+        self.assertTrue(knowledge_pipeline.authorize_mutation(
+            current, current["epoch"], "legacy_auto_adoption", mapped,
+        ))
+
     def test_epoch_changed_before_reserve_inference_write_or_merge_denies_effect(self):
         current = control("pipeline", "assisted")
         endpoint = ControlEndpoint(current)

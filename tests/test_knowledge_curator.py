@@ -2,9 +2,11 @@ import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import threading
 import unittest
 from unittest.mock import patch
 
+import knowledge_curator
 from knowledge_curator import (
     CuratorProvider,
     advance_state,
@@ -13,7 +15,12 @@ from knowledge_curator import (
     curator_payload_for,
     parse_decisions,
 )
-from knowledge_state import InMemoryStore, empty_state, reserve
+from knowledge_state import (
+    InMemoryStore,
+    empty_state,
+    recover_receipt_with_pointer,
+    reserve,
+)
 from knowledge_types import canonical, revision_digest, validate_candidate
 
 
@@ -88,6 +95,21 @@ def raw_envelope(*decisions):
 
 class KnowledgeCuratorTests(unittest.TestCase):
     def setUp(self):
+        with knowledge_curator._provider_request_lock:
+            knowledge_curator._last_provider_request_at = None
+        self._fake_monotonic = [1000.0]
+        self._monotonic_patch = patch(
+            "knowledge_curator.time.monotonic",
+            side_effect=lambda: self._fake_monotonic[0],
+        )
+        self._sleep_patch = patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: self._fake_monotonic.__setitem__(
+                0, self._fake_monotonic[0] + seconds,
+            ),
+        )
+        self._monotonic_patch.start()
+        self._sleep_patch.start()
         self.candidate = candidate()
         self.endpoint = ReceiptEndpoint()
         self.provider = MockProvider(self.endpoint)
@@ -98,6 +120,10 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.authority = trusted_authority()
         self.context = context_for(self.candidate)
         self.fetch_calls = []
+
+    def tearDown(self):
+        self._sleep_patch.stop()
+        self._monotonic_patch.stop()
 
     def run_curate(self, value=None, context=None, fetch=None, run_id=900):
         return curate(
@@ -145,6 +171,75 @@ class KnowledgeCuratorTests(unittest.TestCase):
 
         self.assertEqual(len(sends), 1)
         self.assertGreaterEqual(sends[0], 115.0)
+
+    def test_concurrent_curator_requests_are_spaced_from_actual_send(self):
+        fake_time = [0.0]
+        send_times = []
+        active = [0]
+        max_active = [0]
+        guard = threading.Lock()
+        failures = []
+
+        def answer(route, prompt):
+            with guard:
+                active[0] += 1
+                max_active[0] = max(max_active[0], active[0])
+                send_times.append(fake_time[0])
+            threading.Event().wait(0.05)
+            with guard:
+                active[0] -= 1
+            return raw_envelope(decision_for(self.candidate))
+
+        self.provider.answer_items = answer
+        stores = [
+            InMemoryStore({
+                **empty_state(),
+                "candidates": {self.candidate["candidate_id"]: copy.deepcopy(self.candidate)},
+            })
+            for _ in range(2)
+        ]
+
+        def run(store, run_id):
+            try:
+                curate(
+                    self.candidate,
+                    self.context,
+                    store,
+                    self.provider,
+                    self.fetch_evidence,
+                    TestClock(),
+                    {
+                        **self.authority,
+                        "run_id": run_id,
+                        "run_attempt": 1,
+                        "job_id": run_id + 1,
+                    },
+                )
+            except Exception as exc:
+                failures.append(exc)
+
+        threads = [
+            threading.Thread(target=run, args=(stores[0], 1100)),
+            threading.Thread(target=run, args=(stores[1], 1200)),
+        ]
+        with patch(
+            "knowledge_curator.time.monotonic", side_effect=lambda: fake_time[0],
+        ), patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: fake_time.__setitem__(
+                0, fake_time[0] + seconds,
+            ),
+        ):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=2)
+
+        self.assertEqual(failures, [])
+        self.assertTrue(all(not thread.is_alive() for thread in threads))
+        self.assertEqual(len(send_times), 2)
+        self.assertEqual(max_active[0], 1)
+        self.assertGreaterEqual(send_times[1] - send_times[0], 15.0)
 
     def test_batched_candidate_without_receipt_is_held_without_inference(self):
         batched = copy.deepcopy(self.candidate)
@@ -347,6 +442,83 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(resumed["pointer"], pending["pointer"])
         self.assertEqual(self.provider.calls, 1)
 
+    def test_recovery_authenticates_prior_run_bindings_and_consumes_durable_reservation(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.assertEqual(pending["reason"], "attestation_pending")
+        reservation_id = pending["receipt"]["reservation_id"]
+        attempt_context = {**self.context, "reservation_id": reservation_id}
+
+        _, state = self.store.load()
+        self.assertEqual(
+            state["attempts"][reservation_id]["status"], "RESERVED",
+        )
+        self.assertEqual(
+            state["candidates"][self.candidate["candidate_id"]]
+            ["attempts"]["curation"],
+            1,
+        )
+        self.attest(pending)
+
+        recovered = recover_receipt_with_pointer(
+            pending["candidate"], reservation_id, attempt_context,
+            self.endpoint, self.authority,
+        )
+        self.assertEqual(recovered["status"], "AUTHENTICATED")
+        self.assertEqual(recovered["receipt"]["run_id"], 900)
+        self.assertEqual(recovered["receipt"]["run_attempt"], 1)
+        self.assertEqual(recovered["receipt"]["job_id"], 901)
+        self.assertEqual(recovered["receipt"]["reservation_id"], reservation_id)
+        self.assertEqual(
+            recovered["receipt"]["policy_identity"], self.context["policy_identity"],
+        )
+
+        self.endpoint.runs[900]["run_attempt"] = 2
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+        self.endpoint.runs[900]["run_attempt"] = 1
+        self.endpoint.jobs[(900, 1)]["jobs"][0]["id"] = 902
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+        self.endpoint.jobs[(900, 1)]["jobs"][0]["id"] = 901
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], "f" * 64, attempt_context,
+                self.endpoint, self.authority,
+            )["status"],
+            "MISSING",
+        )
+        changed_policy = {**attempt_context, "policy_identity": "0" * 64}
+        self.assertEqual(
+            recover_receipt_with_pointer(
+                pending["candidate"], reservation_id, changed_policy,
+                self.endpoint, self.authority,
+            )["status"],
+            "UNAUTHENTICATED",
+        )
+
+        resumed = self.run_curate(pending["candidate"], run_id=910)
+        self.assertEqual(resumed["state"], "CURATED")
+        self.assertEqual(resumed["receipt"]["reservation_id"], reservation_id)
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        self.assertEqual(state["attempts"][reservation_id]["status"], "CONSUMED")
+        self.assertEqual(
+            state["candidates"][self.candidate["candidate_id"]]
+            ["attempts"]["curation"],
+            1,
+        )
+
     def test_unattested_adopt_not_curated(self):
         self.provider.responses = [
             raw_envelope(decision_for(self.candidate)),
@@ -515,6 +687,44 @@ class KnowledgeCuratorTests(unittest.TestCase):
         )
         self.assertEqual(completed["state"], "CURATED")
         self.assertEqual(completed["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertEqual(self.provider.calls, 2)
+
+    def test_need_evidence_during_confirmation_requires_owner_review(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(
+                self.candidate, verdict="REVISE", revision_or_null=revised,
+            )),
+            raw_envelope(decision_for(
+                revised,
+                verdict="NEED_EVIDENCE",
+                evidence_requests=["適用範囲を確認してください。"],
+            )),
+        ]
+        first = self.run_curate()
+        self.attest(first)
+        confirmation = self.run_curate(first["candidate"], run_id=971)
+        self.assertEqual(confirmation["state"], "RECOVERABLE")
+        self.attest(confirmation)
+        fetch_calls = []
+
+        def unexpected_fetch(value, requests):
+            fetch_calls.append((value, requests))
+            raise AssertionError("confirmation must not trigger evidence expansion")
+
+        result = self.run_curate(
+            confirmation["candidate"],
+            context_for(revised),
+            fetch=unexpected_fetch,
+            run_id=972,
+        )
+
+        self.assertEqual(result["state"], "OWNER_REQUIRED")
+        self.assertEqual(result["reason"], "confirmation_requires_evidence")
+        self.assertEqual(fetch_calls, [])
         self.assertEqual(self.provider.calls, 2)
 
     def test_revision_evidence_failure_resumes_before_confirmation_without_double_charge(self):

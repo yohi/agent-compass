@@ -551,29 +551,38 @@ def _has_domain_conflict(candidate, context):
     if not isinstance(conflicts, list):
         return True
     proposed = candidate.get("proposed", {})
+    identity_values = [
+        candidate.get("candidate_id"),
+        candidate.get("source_id"),
+        candidate.get("target"),
+    ]
+    proposed_fields = (
+        "source_id", "source_url", "target_id", "candidate_value", "practice_id",
+    )
+    if isinstance(proposed, dict):
+        identity_values.extend(proposed.get(field) for field in proposed_fields)
+    if any(value is not None and not isinstance(value, str) for value in identity_values):
+        return True
     identities = {
         candidate.get("candidate_id"),
         candidate.get("source_id"),
         candidate.get("target"),
     }
     if isinstance(proposed, dict):
-        identities.update(
-            proposed.get(field)
-            for field in (
-                "source_id", "source_url", "target_id", "candidate_value",
-                "practice_id",
-            )
-        )
+        identities.update(proposed.get(field) for field in proposed_fields)
     identities.discard(None)
     for conflict in conflicts:
         if not isinstance(conflict, dict):
             return True
+        scope_fields = (
+            "candidate_id", "source_id", "source_url", "url", "target",
+            "target_id", "model_id", "record_id", "practice_id",
+        )
+        scope_values = [conflict.get(field) for field in scope_fields]
+        if any(value is not None and not isinstance(value, str) for value in scope_values):
+            return True
         scope = {
-            conflict.get(field)
-            for field in (
-                "candidate_id", "source_id", "source_url", "url",
-                "target", "target_id", "model_id", "record_id", "practice_id",
-            )
+            conflict.get(field) for field in scope_fields
         }
         scope.discard(None)
         if not scope or identities.intersection(scope):

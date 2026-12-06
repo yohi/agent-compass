@@ -67,6 +67,9 @@ For a separately authorized operational stop:
    legacy writer workflow names as well as the shared
    `agent-compass-knowledge-writer` group; runs created before the shared group
    was deployed may use older groups.
+   The Python `drain_writer_runs()` helper is not wired to a workflow or CLI;
+   this documented Actions procedure is an operator action, not an invocation
+   of that helper.
 3. Wait until each run is terminal. Reconcile ambiguous issue/comment writes,
    inference reservations, candidate PR/ref writes, merges and publication
    dispatches against their actual GitHub state. A successful API response is
@@ -113,7 +116,9 @@ candidate IDs, authenticated receipt identities (candidate, kind, issue/comment
 IDs, and receipt digest), quota reconciliation status, batch/publication status,
 manifest digest and source commit together. `PUBLISHED` requires the exact
 expected manifest digest after the committed merge; otherwise treat publication
-as pending or held and reconcile without repeating inference or merge.
+as pending or held and reconcile without repeating inference or merge. If master
+has advanced while a batch is still recorded as `MERGED`, keep it held; do not
+redispatch publication for that older merge.
 
 Offline verification:
 

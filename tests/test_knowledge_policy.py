@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from knowledge_policy import assess
+from knowledge_policy import _has_domain_conflict, assess
 from knowledge_types import canonical, revision_digest
 from knowledge_pipeline_fixtures import (
     digest,
@@ -71,6 +71,16 @@ class KnowledgePolicyTests(unittest.TestCase):
             wrong["decision"][field] = value
             wrong["pointer"]["receipt_sha256"] = digest(canonical(wrong["decision"]))
             self.assertNotEqual(assess(self.candidate, wrong, self.context)["disposition"], "READY")
+
+    def test_unhashable_registration_identity_is_fail_closed(self):
+        for field, value in (
+            ("source_id", ["not", "a", "string"]),
+            ("target_id", {"not": "a string"}),
+        ):
+            candidate = copy.deepcopy(self.candidate)
+            candidate["proposed"][field] = value
+            with self.subTest(field=field):
+                self.assertTrue(_has_domain_conflict(candidate, {}))
 
     def test_unknown_receipt_risk_is_not_usable(self):
         unknown = copy.deepcopy(self.receipt)

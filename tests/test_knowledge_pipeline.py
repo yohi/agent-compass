@@ -669,6 +669,34 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(authentication[0][1]["run_attempt"], 1)
         self.assertEqual(authentication[0][1]["job_id"], 102)
 
+    def test_pipeline_receipt_check_uses_real_prior_run_authentication(self):
+        candidate = receipt_candidate()
+        candidate["state"] = "CURATED"
+        context = receipt_context(candidate)
+        authority = receipt_authority()
+        decision = curator_decision_receipt(
+            candidate, run_id=201, run_attempt=1, job_id=202,
+        )
+        endpoint = ReceiptEndpoint()
+        pointer = knowledge_state.publish_receipt(decision, endpoint, authority)
+        endpoint.attest(decision)
+        result = {
+            "authenticated": True,
+            "state": "CURATED",
+            "candidate": candidate,
+            "decision": decision,
+            "pointer": pointer,
+        }
+
+        self.assertTrue(knowledge_pipeline._candidate_result(
+            candidate, result, context, {}, endpoint, authority,
+        ))
+
+        endpoint.runs[201]["run_attempt"] = 2
+        self.assertFalse(knowledge_pipeline._candidate_result(
+            candidate, result, context, {}, endpoint, authority,
+        ))
+
     def test_authenticated_maintenance_receipt_is_summarized_and_batched(self):
         endpoint = PipelineEndpoint(sources=[source("fixture-source")])
         endpoint.snapshot["context"]["practices"] = {}
@@ -1169,6 +1197,33 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(alert["status"], "ALERT", alert)
         self.assertEqual(alert["reason"], "master_advanced_race")
         self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_unmarked_publication_holds_after_master_advances_without_redispatch(self):
+        result, store, endpoint = self._run_autonomous_flow()
+        self.assertEqual(result["status"], "PUBLISHED")
+        batch_id = endpoint.plan["batch_id"]
+        head, state = store.load()
+        batch = state["batches"][batch_id]
+        batch["status"] = "MERGED"
+        batch.pop("publication_manifest_sha256", None)
+        store.commit(head, state)
+        authorized = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+        endpoint.current_master = "d" * 40
+        endpoint.control["commit_sha"] = "d" * 40
+        endpoint.merge_calls = 0
+        endpoint.dispatch_calls = 0
+
+        resumed = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=authorized,
+        )
+
+        self.assertEqual(resumed["status"], "HOLD")
+        self.assertEqual(resumed["reason"], "merge_master_identity_mismatch")
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        persisted = store.load()[1]["batches"][batch_id]
+        self.assertEqual(persisted["status"], "MERGED")
+        self.assertNotIn("publication_manifest_sha256", persisted)
 
     def test_exact_manifest_mismatch_never_marks_batch_published(self):
         result, store, endpoint = self._run_autonomous_flow(
