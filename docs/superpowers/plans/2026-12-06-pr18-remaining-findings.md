@@ -181,14 +181,14 @@ git commit -m "test: receipt digestとpolicy identityの不一致を単独条件
 - Consumes: the auto-adopt workflow text and the existing `test_auto_adopt_workflow_passes_upstream_run_identity_for_api_verification`.
 - Produces: a per-variable pairing assertion with exact expressions.
 
-- [ ] **Step 1: Write the mapping test.** Name `test_auto_adopt_workflow_maps_upstream_event_fields_to_intended_env_vars`. Define the mapping `{"UPSTREAM_RUN_ID": "workflow_run.id", "UPSTREAM_RUN_ATTEMPT": "workflow_run.run_attempt", "UPSTREAM_WORKFLOW_ID": "workflow_run.workflow_id", "UPSTREAM_EVENT": "workflow_run.event", "UPSTREAM_HEAD_SHA": "workflow_run.head_sha", "UPSTREAM_REPOSITORY": "workflow_run.repository.full_name", "UPSTREAM_BRANCH": "workflow_run.head_branch", "UPSTREAM_REPO": "workflow_run.head_repository.full_name", "UPSTREAM_CONCLUSION": "workflow_run.conclusion", "KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW": "workflow_run.name", "KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY": "workflow_run.repository.full_name"}` and for each pair assert exactly one line of the form `VAR: ${{ github.event.EXPR }}` matches in `.github/workflows/auto-adopt.yml` (regex with an anchored capture), reporting each variable as a subtest.
-- [ ] **Step 2: Run the focused module to verify GREEN.**
+- [x] **Step 1: Write the mapping test.** Name `test_auto_adopt_workflow_maps_upstream_event_fields_to_intended_env_vars`. Define the mapping `{"UPSTREAM_RUN_ID": "workflow_run.id", "UPSTREAM_RUN_ATTEMPT": "workflow_run.run_attempt", "UPSTREAM_WORKFLOW_ID": "workflow_run.workflow_id", "UPSTREAM_EVENT": "workflow_run.event", "UPSTREAM_HEAD_SHA": "workflow_run.head_sha", "UPSTREAM_REPOSITORY": "workflow_run.repository.full_name", "UPSTREAM_BRANCH": "workflow_run.head_branch", "UPSTREAM_REPO": "workflow_run.head_repository.full_name", "UPSTREAM_CONCLUSION": "workflow_run.conclusion", "KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW": "workflow_run.name", "KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY": "workflow_run.repository.full_name"}` and for each pair assert exactly one line of the form `VAR: ${{ github.event.EXPR }}` matches in `.github/workflows/auto-adopt.yml` (regex with an anchored capture), reporting each variable as a subtest.
+- [x] **Step 2: Run the focused module to verify GREEN.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v`
 
 Expected: PASS (characterization of the current correct mapping).
 
-- [ ] **Step 3: Commit.**
+- [x] **Step 3: Commit.**
 
 ```bash
 git add tests/test_knowledge_cutover.py

@@ -1183,6 +1183,35 @@ class KnowledgeCutoverTests(unittest.TestCase):
             with self.subTest(field=field):
                 self.assertIn("${{ github.event." + field + " }}", text)
 
+    def test_auto_adopt_workflow_maps_upstream_event_fields_to_intended_env_vars(self):
+        text = (ROOT / ".github/workflows/auto-adopt.yml").read_text(
+            encoding="utf-8",
+        )
+        mapping = {
+            "UPSTREAM_RUN_ID": "workflow_run.id",
+            "UPSTREAM_RUN_ATTEMPT": "workflow_run.run_attempt",
+            "UPSTREAM_WORKFLOW_ID": "workflow_run.workflow_id",
+            "UPSTREAM_EVENT": "workflow_run.event",
+            "UPSTREAM_HEAD_SHA": "workflow_run.head_sha",
+            "UPSTREAM_REPOSITORY": "workflow_run.repository.full_name",
+            "UPSTREAM_BRANCH": "workflow_run.head_branch",
+            "UPSTREAM_REPO": "workflow_run.head_repository.full_name",
+            "UPSTREAM_CONCLUSION": "workflow_run.conclusion",
+            "KNOWLEDGE_CONTROL_UPSTREAM_WORKFLOW": "workflow_run.name",
+            "KNOWLEDGE_CONTROL_UPSTREAM_REPOSITORY": "workflow_run.repository.full_name",
+        }
+        for variable, expression in mapping.items():
+            with self.subTest(variable=variable):
+                # Exactly one env line pairs this variable with this exact
+                # upstream expression; no stray or duplicated mappings.
+                expected_line = (
+                    f"          {variable}: ${{{{ github.event.{expression} }}}}"
+                )
+                pattern = re.compile(
+                    r"^" + re.escape(expected_line) + r"$", re.MULTILINE,
+                )
+                self.assertEqual(pattern.findall(text), [expected_line])
+
     def test_monitor_and_committed_pages_continue_while_stopped(self):
         stopped = control("stopped", "manual")
         for operation in ("monitor", "pages_publish"):
