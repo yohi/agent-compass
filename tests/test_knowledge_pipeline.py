@@ -1283,7 +1283,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["held_candidate_ids"], ["d" * 64])
         self.assertEqual(store.failed_once, True)
 
-    def test_lost_effect_response_reports_reconcile_required_without_rechecking_control(self):
+    def test_lost_effect_response_rechecks_control_before_reconciliation(self):
         endpoint = PipelineEndpoint(sources=[])
         control_reads = []
         original_control = endpoint.read_master_control
@@ -1309,10 +1309,28 @@ class KnowledgePipelineTests(unittest.TestCase):
             effect=applied_but_lost,
         )
 
-        self.assertEqual(result["status"], "RECONCILE_REQUIRED")
+        self.assertEqual(result["status"], "RECONCILED")
         self.assertIsNone(result.get("value"))
         self.assertEqual(reconciled, ["state_write"])
-        self.assertEqual(len(control_reads), 1)
+        self.assertEqual(len(control_reads), 2)
+
+    def test_lost_effect_with_changed_control_cannot_be_reported_reconciled(self):
+        endpoint = PipelineEndpoint(sources=[])
+        endpoint.reconcile_effect = lambda _operation: {"status": "RECONCILED"}
+
+        def applied_then_control_changed():
+            endpoint.control["commit_sha"] = "a" * 40
+            raise OSError("lost response")
+
+        result = knowledge_pipeline.execute_fenced_effect(
+            endpoint,
+            expected_epoch=7,
+            operation="state_write",
+            runtime=endpoint.runtime_context(),
+            effect=applied_then_control_changed,
+        )
+
+        self.assertEqual(result["status"], "RECONCILE_REQUIRED")
 
     def test_receipt_endpoint_b_writes_receipts_while_control_reads_endpoint_a(self):
         control_reads = []

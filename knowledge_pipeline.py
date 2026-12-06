@@ -469,12 +469,26 @@ def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effec
     try:
         value = effect()
     except Exception:
+        try:
+            after = load_live_control(endpoint)
+        except (TypeError, ValueError):
+            after = None
+        control_unchanged = after is not None and all(
+            after.get(field) == before.get(field)
+            for field in (
+                "epoch", "writer_authority", "pipeline_mode", "control_blob_sha",
+                "master_sha",
+            )
+        ) and authorize_mutation(after, expected_epoch, operation, runtime)
         reconciler = getattr(endpoint, "reconcile_effect", None)
         if callable(reconciler):
             try:
-                reconciler(operation)
+                reconciled = reconciler(operation)
             except Exception:
-                pass
+                reconciled = None
+            if control_unchanged and isinstance(reconciled, dict) \
+                    and reconciled.get("status") == "RECONCILED":
+                return {"status": "RECONCILED"}
         return {"status": "RECONCILE_REQUIRED"}
     try:
         after = load_live_control(endpoint)
@@ -668,7 +682,7 @@ def _validated_drain_obligations(obligations):
 
 
 def drain_writer_runs(
-    endpoint, *, owner, actor, triggering_actor, obligations=None,
+    endpoint, *, owner, actor, triggering_actor, obligations=None, store=None,
 ):
     """Cancel and reconcile active/queued shared and pre-cutover writers.
 
@@ -678,6 +692,30 @@ def drain_writer_runs(
     """
     if owner != "yohi" or actor != owner or triggering_actor != owner:
         return {"status": "DENIED", "runs": [], "obligations": {}}
+    state_head = None
+    state = None
+    if store is not None:
+        try:
+            state_head, state = store.load()
+            persisted = state.get("drain_obligations", {})
+        except Exception:
+            return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
+        if obligations is not None and obligations != persisted:
+            return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": persisted}
+        obligations = persisted
+
+    def save_obligations(value):
+        nonlocal state_head, state
+        if store is None:
+            return True
+        try:
+            state_head, state = store.load()
+            state["drain_obligations"] = deepcopy(value)
+            state_head = store.commit(state_head, state)
+            return True
+        except Exception:
+            return False
+
     carried = _validated_drain_obligations(obligations)
     if carried is None:
         return {"status": "DRAIN_REQUIRED", "runs": [], "obligations": {}}
@@ -714,6 +752,10 @@ def drain_writer_runs(
                 "run_id": row["id"], "workflow_id": row["workflow_id"],
             }
     active = sorted(active_ids)
+    if not save_obligations(pending):
+        return {
+            "status": "DRAIN_REQUIRED", "runs": active, "obligations": pending,
+        }
     try:
         for run_id in active:
             endpoint.cancel_run(run_id)
@@ -747,6 +789,12 @@ def drain_writer_runs(
                 pending[str(row["id"])] = {
                     "run_id": row["id"], "workflow_id": row["workflow_id"],
                 }
+            if not save_obligations(pending):
+                return {
+                    "status": "DRAIN_REQUIRED",
+                    "runs": sorted(set(active) | remaining_ids),
+                    "obligations": pending,
+                }
             return {
                 "status": "DRAIN_REQUIRED",
                 "runs": sorted(set(active) | remaining_ids),
@@ -770,6 +818,12 @@ def drain_writer_runs(
             }
         reconciled.append(pending[key]["run_id"])
         pending.pop(key)
+        if not save_obligations(pending):
+            return {
+                "status": "RECONCILIATION_REQUIRED",
+                "runs": sorted(value["run_id"] for value in pending.values()),
+                "obligations": pending,
+            }
     return {"status": "DRAINED", "runs": reconciled, "obligations": pending}
 
 

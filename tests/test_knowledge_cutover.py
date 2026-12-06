@@ -892,6 +892,50 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(endpoint.reconcile_attempts, 2)
         self.assertEqual(second["obligations"], {})
 
+    def test_drain_persists_obligation_before_cancel_and_loads_it_on_retry(self):
+        import knowledge_state
+
+        class Runs:
+            def __init__(self):
+                self.rows = [{"id": 41, "status": "in_progress", "workflow_id": 401}]
+                self.store = knowledge_state.InMemoryStore()
+                self.persisted_at_cancel = None
+                self.reconcile_attempts = 0
+
+            def list_writer_runs(self, _group):
+                if self.reconcile_attempts:
+                    return []
+                return list(self.rows)
+
+            def cancel_run(self, run_id):
+                self.persisted_at_cancel = self.store.load()[1]["drain_obligations"]
+                self.rows[0].update({"status": "completed", "conclusion": "cancelled"})
+
+            def reconcile_run_effects(self, run_id):
+                self.reconcile_attempts += 1
+                if self.reconcile_attempts == 1:
+                    raise OSError("retry reconciliation")
+                return {"status": "RECONCILED", "run_id": run_id}
+
+        endpoint = Runs()
+        first = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            store=endpoint.store,
+        )
+        self.assertEqual(first["status"], "RECONCILIATION_REQUIRED")
+        self.assertEqual(
+            endpoint.persisted_at_cancel,
+            {"41": {"run_id": 41, "workflow_id": 401}},
+        )
+
+        second = knowledge_pipeline.drain_writer_runs(
+            endpoint, owner="yohi", actor="yohi", triggering_actor="yohi",
+            store=endpoint.store,
+        )
+        self.assertEqual(second["status"], "DRAINED")
+        self.assertEqual(second["obligations"], {})
+        self.assertEqual(endpoint.store.load()[1]["drain_obligations"], {})
+
     def test_active_and_queued_runs_are_drained_before_rollback(self):
         class Runs:
             def __init__(self):
