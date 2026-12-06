@@ -73,14 +73,14 @@ git commit -m "test: 期限切れreceiptログの回復をコホート適用ま�
 - Consumes: `observe_source` with `fetched("UNAVAILABLE", source, None, error="timeout")` and an emptied `source_decision_pointers`; `refresh_cohort` as in `test_locator_free_suppression_materialization_preserves_last_good_source_fields`.
 - Produces: an observation test pinning that the protective suppression proposes `last_attempt_at` for today and `last_error` for the failure, and that materialization preserves `content_sha256`, `inspected`, and `expires` while advancing nothing else.
 
-- [ ] **Step 1: Write the failing (or characterization) test.** Name `test_no_locator_failure_records_attempt_stamp_and_preserves_last_good_fields`. Use `source_row()` with explicit older `inspected`/`expires` (e.g. `2026-11-01` / `2027-01-30`), observe the `UNAVAILABLE` fetch, find the `SOURCE_UPDATE` supply-candidate, and assert `last_attempt_at == TODAY + "T00:00:00Z"`, `last_error == "timeout"`, and that `content_sha256`, `inspected`, and `expires` are absent from `proposed`. Then materialize through `refresh_cohort` exactly as `test_locator_free_surpression_materialization_preserves_last_good_source_fields` does and assert the preserved fields equal the originals.
-- [ ] **Step 2: Run the focused module to verify the expected result.**
+- [x] **Step 1: Write the failing (or characterization) test.** Name `test_no_locator_failure_records_attempt_stamp_and_preserves_last_good_fields`. Use `source_row()` with explicit older `inspected`/`expires` (e.g. `2026-11-01` / `2027-01-30`), observe the `UNAVAILABLE` fetch, find the `SOURCE_UPDATE` supply-candidate, and assert `last_attempt_at == TODAY + "T00:00:00Z"`, `last_error == "timeout"`, and that `content_sha256`, `inspected`, and `expires` are absent from `proposed`. Then materialize through `refresh_cohort` exactly as `test_locator_free_surpression_materialization_preserves_last_good_source_fields` does and assert the preserved fields equal the originals.
+- [x] **Step 2: Run the focused module to verify the expected result.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_maintenance.py' -v`
 
 Expected: PASS against current code (the assertion adds the missing attempt-stamp pin); any failure is a product defect to fix via RED→GREEN and to ledger.
 
-- [ ] **Step 3: Commit.**
+- [x] **Step 3: Commit.**
 
 ```bash
 git add tests/test_knowledge_maintenance.py

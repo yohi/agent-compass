@@ -1196,6 +1196,74 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         for field in ("content_sha256", "inspected", "expires"):
             self.assertEqual(result_source[field], registry_source[field], field)
 
+    def test_no_locator_failure_records_attempt_stamp_and_preserves_last_good_fields(self):
+        selection_registry = model_selection.load()
+        registry_source = next(
+            row for row in selection_registry["sources"]
+            if row["id"] == "openai-selection"
+        )
+        registry_source.update({
+            "inspected": "2026-11-01",
+            "expires": "2027-01-30",
+        })
+        selection_registry["evidence"] = [
+            row for row in selection_registry["evidence"]
+            if row["source"] != registry_source["id"]
+        ]
+        source = {**registry_source, "target": "codex"}
+        context = context_for(source, [])
+        context["source_decision_pointers"] = {}
+
+        entries = knowledge_domains.observe_source(
+            source, fetched("UNAVAILABLE", source, None, error="timeout"),
+            context, TODAY,
+        )
+        entry = next(
+            item for item in entries
+            if item["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        candidate = entry["candidate"]
+        self.assertEqual(candidate["operation_kind"], "SUPPRESS")
+        self.assertEqual(candidate["proposed"]["verification_state"], "UNAVAILABLE")
+        self.assertEqual(
+            candidate["proposed"]["last_attempt_at"], "2026-12-04T00:00:00Z",
+        )
+        self.assertEqual(candidate["proposed"]["last_error"], "timeout")
+        for field in ("content_sha256", "inspected", "expires"):
+            self.assertNotIn(field, candidate["proposed"], field)
+
+        candidate["expected_record_digest"] = digest(registry_source)
+        receipt = knowledge_domains.maintenance_receipt(
+            candidate, entry["observation"], context, AUTHORITY,
+        )
+        policy_context = maintenance_assessment_context(
+            registry_source, candidate, context,
+        )
+        cohort_context = {
+            "selection_registry": selection_registry,
+            "receipts": {
+                candidate["candidate_id"]: authenticated_maintenance_result(receipt),
+            },
+            "candidate_contexts": {
+                candidate["candidate_id"]: policy_context,
+            },
+        }
+
+        files = knowledge_domains.refresh_cohort(
+            registry_source, [], {"entries": [entry]}, cohort_context,
+        )
+
+        materialized = json.loads(files["registry/model-selection.json"])
+        result_source = next(
+            row for row in materialized["sources"]
+            if row["id"] == registry_source["id"]
+        )
+        self.assertEqual(result_source["verification_state"], "UNAVAILABLE")
+        self.assertEqual(result_source["last_error"], "timeout")
+        self.assertEqual(result_source["last_attempt_at"], "2026-12-04T00:00:00Z")
+        for field in ("content_sha256", "inspected", "expires"):
+            self.assertEqual(result_source[field], registry_source[field], field)
+
     def test_maintenance_receipt_is_exact_authenticated_kind_and_attestation(self):
         source = source_row()
         evidence = [evidence_row(source)]
