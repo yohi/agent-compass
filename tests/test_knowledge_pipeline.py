@@ -181,6 +181,17 @@ def authenticate_pipeline_fixture(pointer, candidate, context, *_):
     return result["decision"]
 
 
+def patch_shared_snapshot_context(endpoint, candidate, context):
+    contexts = {candidate["candidate_id"]: context}
+    endpoint.snapshot["context"]["candidate_contexts"] = contexts
+    for field in (
+        "sources", "targets", "practices", "generation", "audit",
+        "selection_registry", "source_snapshots", "today_utc",
+    ):
+        endpoint.snapshot["context"][field] = copy.deepcopy(context[field])
+    return contexts
+
+
 class BatchPipelineEndpoint(PipelineEndpoint):
     def __init__(self, context, store):
         super().__init__(sources=[])
@@ -1326,6 +1337,106 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted", store, providers, endpoint, Clock(),
         )
 
+        self.assertEqual(output["ready_candidate_ids"], [])
+        self.assertEqual(output["held_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(store.load()[1]["batches"], {})
+
+    def test_receipt_digest_mismatch_alone_holds_the_candidate(self):
+        endpoint = PipelineEndpoint(sources=[])
+        store = CountingStore()
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        context = make_context(candidate)
+        patch_shared_snapshot_context(endpoint, candidate, context)
+
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            ready = knowledge_pipeline.run(
+                "assisted",
+                CountingStore(),
+                {
+                    "discover_candidates": lambda *_: [candidate],
+                    "curate": lambda *_: make_curator_result(candidate, context),
+                },
+                endpoint,
+                Clock(),
+            )
+        self.assertEqual(ready["ready_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(ready["held_candidate_ids"], [])
+
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        mismatch = make_curator_result(candidate, context)
+        mismatch["pointer"]["receipt_sha256"] = "f" * 64
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            output = knowledge_pipeline.run(
+                "assisted",
+                CountingStore(),
+                {
+                    "discover_candidates": lambda *_: [candidate],
+                    "curate": lambda *_: mismatch,
+                },
+                endpoint,
+                Clock(),
+            )
+        self.assertEqual(output["ready_candidate_ids"], [])
+        self.assertEqual(output["held_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(store.load()[1]["batches"], {})
+
+    def test_policy_identity_mismatch_holds_even_with_self_consistent_pointer(self):
+        endpoint = PipelineEndpoint(sources=[])
+        store = CountingStore()
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        context = make_context(candidate)
+        patch_shared_snapshot_context(endpoint, candidate, context)
+
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            control = knowledge_pipeline.run(
+                "assisted",
+                CountingStore(),
+                {
+                    "discover_candidates": lambda *_: [candidate],
+                    "curate": lambda *_: make_curator_result(candidate, context),
+                },
+                endpoint,
+                Clock(),
+            )
+        self.assertEqual(control["ready_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(control["held_candidate_ids"], [])
+
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        mutated = make_curator_result(candidate, context)
+        mutated["decision"]["policy_identity"] = "0" * 64
+        mutated["pointer"]["receipt_sha256"] = (
+            hashlib.sha256(canonical(mutated["decision"])).hexdigest()
+        )
+        self.assertNotEqual(
+            mutated["decision"]["policy_identity"], context["policy_identity"],
+        )
+        with patch(
+            "knowledge_state.authenticate_receipt",
+            side_effect=authenticate_pipeline_fixture,
+        ):
+            output = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "discover_candidates": lambda *_: [candidate],
+                    "curate": lambda *_: mutated,
+                },
+                endpoint,
+                Clock(),
+            )
         self.assertEqual(output["ready_candidate_ids"], [])
         self.assertEqual(output["held_candidate_ids"], [candidate["candidate_id"]])
         self.assertEqual(store.load()[1]["batches"], {})

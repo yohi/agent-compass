@@ -158,14 +158,14 @@ git commit -m "fix: 試行指定endpointでrun_attempt省略の検証を許容�
 - Consumes: `make_curator_result`, `make_context`, `make_candidate`, the `knowledge_state.authenticate_receipt` fixture patch, and the imports of `hashlib`/`canonical` already present in this test module.
 - Produces: two single-condition tests that vary exactly one input from a valid result.
 
-- [ ] **Step 1: Write the isolated mismatch tests.** `test_receipt_digest_mismatch_alone_holds_the_candidate`: run the untouched valid result for the ready control, then rerun with `pointer["receipt_sha256"]` replaced by another full SHA-256 hex value; assert ready vs `held_candidate_ids` and empty persisted batches for the mismatch. `test_policy_identity_mismatch_holds_even_with_self_consistent_pointer`: set `decision["policy_identity"]` to an unrelated 64-hex value AND recompute `pointer["receipt_sha256"] = sha256(canonical(decision))`, then assert held and no batches; a matching-identity recomputation control stays ready.
-- [ ] **Step 2: Run the focused module to verify the expected result.**
+- [x] **Step 1: Write the isolated mismatch tests.** `test_receipt_digest_mismatch_alone_holds_the_candidate`: run the untouched valid result for the ready control, then rerun with `pointer["receipt_sha256"]` replaced by another full SHA-256 hex value; assert ready vs `held_candidate_ids` and empty persisted batches for the mismatch. `test_policy_identity_mismatch_holds_even_with_self_consistent_pointer`: set `decision["policy_identity"]` to an unrelated 64-hex value AND recompute `pointer["receipt_sha256"] = sha256(canonical(decision))`, then assert held and no batches; a matching-identity recomputation control stays ready.
+- [x] **Step 2: Run the focused module to verify the expected result.**
 
 Run: `python3 -m unittest discover -s tests -p 'test_knowledge_pipeline.py' -v`
 
 Expected: the new tests PASS (characterization); a failure would mean the rejection triggers only via the stale digest, which is a product defect to fix via RED→GREEN and to ledger.
 
-- [ ] **Step 3: Commit.**
+- [x] **Step 3: Commit.**
 
 ```bash
 git add tests/test_knowledge_pipeline.py
