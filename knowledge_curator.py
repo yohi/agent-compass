@@ -3,6 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 import re
+import time
 
 import advisory
 from knowledge_state import (
@@ -513,10 +514,15 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
     if technical_retry:
         state_candidate["attempts"]["recovery"] = min(4, state_candidate["attempts"]["recovery"] + 1)
     state_candidate["state"] = "RECOVERABLE"
+    request_window_started = now.timestamp()
     store.commit(head, state)
     candidate = deepcopy(state_candidate)
 
     try:
+        sent_at = clock()
+        remaining_spacing = 15 - (sent_at.timestamp() - request_window_started)
+        if remaining_spacing > 0:
+            time.sleep(remaining_spacing)
         raw = provider.answer_items(route, prompt)
         if isinstance(raw, dict):
             raw = canonical(raw).decode("utf-8")

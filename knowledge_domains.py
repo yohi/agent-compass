@@ -293,6 +293,8 @@ def discover_candidates(indexes: dict, observations: list[dict], canonical: dict
         if not isinstance(observation, dict):
             raise ValueError("registration_observation")
         index_id = observation.get("id")
+        if not isinstance(index_id, str):
+            raise ValueError("registration_observation_index")
         index = indexes.get(index_id)
         if index is None:
             raise ValueError("registration_observation_index")

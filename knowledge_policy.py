@@ -479,7 +479,10 @@ def _maintenance_assessment(candidate, receipt, context, policy):
                 return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_suppression_unverified")
             if any(field in proposed for field in {
                 "content_sha256", "checked", "inspected", "expires",
-            }) or source_record.get("content_sha256") != source_hash:
+            }) or (
+                source_hash is not None
+                and source_record.get("content_sha256") != source_hash
+            ):
                 return _result(candidate["risk"], "OWNER_REQUIRED", "maintenance_last_good_changed")
         return _result(candidate["risk"], "READY", "verified_suppression")
 
@@ -775,6 +778,8 @@ def _selection_evidence_assessment(candidate, decision, context, policy):
     existing_identity = candidate["type"] == "SELECTION_EVIDENCE_UPDATE" \
         and set(proposed) == {"source_record", "evidence_record"}
     if not (new_identity or existing_identity):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_shape")
+    if new_identity and not isinstance(proposed.get("model_record"), dict):
         return _result(candidate["risk"], "OWNER_REQUIRED", "selection_add_shape")
     registry = context.get("selection_registry")
     if not isinstance(registry, dict) or registry.get("schema_version") != 2:

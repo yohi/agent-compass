@@ -172,6 +172,38 @@ class KnowledgePolicyTests(unittest.TestCase):
 
         self.assertNotEqual(result["disposition"], "READY")
 
+    def test_no_locator_suppression_preserves_existing_last_good_hash(self):
+        candidate = make_candidate(
+            kind="SOURCE_UPDATE",
+            operation_kind="SUPPRESS",
+        )
+        candidate["source_sha256"] = None
+        candidate["evidence"] = []
+        candidate["provenance"]["source_snapshot"] = {"sha256": None, "chunk": None}
+        candidate["proposed"] = {
+            "verification_state": "UNAVAILABLE",
+            "last_attempt_at": "2026-12-04T00:00:00Z",
+            "last_error": "network_or_io_error",
+        }
+        context = make_context(candidate)
+        source_record = context["sources"][candidate["source_id"]]
+        source_record["content_sha256"] = "b" * 64
+        source_record["inspected"] = "2026-11-01"
+        source_record["expires"] = "2027-01-30"
+        candidate["expected_record_digest"] = digest(canonical(source_record))
+        receipt = _maintenance_result(candidate, context, operation="SUPPRESS")
+
+        result = assess(candidate, receipt, context)
+
+        self.assertEqual(result["disposition"], "READY")
+        self.assertEqual(source_record["content_sha256"], "b" * 64)
+        self.assertEqual(source_record["inspected"], "2026-11-01")
+        self.assertEqual(source_record["expires"], "2027-01-30")
+        self.assertEqual(candidate["proposed"]["verification_state"], "UNAVAILABLE")
+        self.assertEqual(
+            candidate["proposed"]["last_attempt_at"], "2026-12-04T00:00:00Z",
+        )
+
     def test_non_string_maintenance_status_is_held_without_type_error(self):
         candidate = make_candidate(
             kind="SELECTION_EVIDENCE_UPDATE",
@@ -234,6 +266,58 @@ class KnowledgePolicyTests(unittest.TestCase):
         result = assess(candidate, receipt, context)
 
         self.assertNotEqual(result["disposition"], "READY")
+
+    def test_missing_selection_model_record_is_rejected_without_exception(self):
+        candidate = make_candidate(
+            candidate_id="b" * 64,
+            kind="SELECTION_EVIDENCE_ADD",
+            target="new-model",
+        )
+        source_record = {
+            "id": candidate["source_id"],
+            "publisher": "Fixture",
+            "url": "https://fixture.example/models",
+            "model_ids": ["new-model"],
+            "kind": "official_recommendation",
+            "inspected": "2026-12-04",
+            "expires": "2027-03-04",
+            "content_sha256": candidate["source_sha256"],
+            "verification_state": "ACTIVE",
+            "last_attempt_at": "2026-12-04T00:00:00Z",
+            "last_error": None,
+            "trust_anchor_id": "fixture-anchor",
+            "observed_link": "https://fixture.example/models",
+        }
+        evidence_record = {
+            "id": "new-evidence",
+            "source": candidate["source_id"],
+            "model": "new-model",
+            "tasks": [],
+            "kind": "official_recommendation",
+            "locator": {},
+            "ja": "検証用",
+            "en": "Fixture",
+            "effort": "low",
+            "limitations": [],
+            "reviewed": "2026-12-04",
+            "state": "ACTIVE",
+            "state_reason": "verified",
+            "source_sha256": candidate["source_sha256"],
+            "evidence_locator": {},
+        }
+        candidate["proposed"] = {
+            "model_record": None,
+            "source_record": source_record,
+            "evidence_record": evidence_record,
+        }
+        context = make_context(candidate)
+        context["sources"][candidate["source_id"]]["target"] = "new-model"
+        context["targets"]["new-model"] = {"kind": "model", "name": "New Model"}
+        receipt = make_curator_result(candidate, context)
+
+        result = assess(candidate, receipt, context)
+
+        self.assertEqual(result["reason"], "selection_add_shape")
 
 
 def _maintenance_result(candidate, context, *, operation):

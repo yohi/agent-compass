@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
+from unittest.mock import patch
 
 from knowledge_curator import (
     CuratorProvider,
@@ -108,6 +109,42 @@ class KnowledgeCuratorTests(unittest.TestCase):
             self.clock,
             {**self.authority, "run_id": run_id, "run_attempt": 1, "job_id": run_id + 1},
         )
+
+    def test_slow_reservation_commit_waits_before_provider_send(self):
+        ticks = [100.0]
+        sends = []
+        class FixedClock:
+            instant = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+            def __call__(inner_self):
+                return inner_self.instant
+
+        fixed_clock = FixedClock()
+        self.clock = fixed_clock
+        original_answer = self.provider.answer_items
+
+        def answer(route, prompt):
+            sends.append(ticks[0])
+            return original_answer(route, prompt)
+
+        self.provider.answer_items = answer
+
+        class SlowStore(InMemoryStore):
+            def commit(inner_self, *args):
+                ticks[0] += 10
+                fixed_clock.instant += timedelta(seconds=10)
+                return super().commit(*args)
+
+        self.store = SlowStore(self.store.load()[1])
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        with patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: ticks.__setitem__(0, ticks[0] + seconds),
+        ):
+            self.run_curate()
+
+        self.assertEqual(len(sends), 1)
+        self.assertGreaterEqual(sends[0], 115.0)
 
     def fetch_evidence(self, value, requests):
         self.fetch_calls.append((copy.deepcopy(value), list(requests)))

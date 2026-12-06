@@ -145,6 +145,15 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         self.index = self.indexes[INDEX_ID]
         self.indexes = {INDEX_ID: self.index}
 
+    def test_discovery_rejects_non_string_observation_index_id(self):
+        observed = index_observation(self.index)
+        observed["id"] = []
+
+        with self.assertRaisesRegex(ValueError, "registration_observation_index"):
+            knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+
     def test_discovery_builds_stable_untrusted_source_and_model_candidates(self):
         observed = [index_observation(self.index)]
 
