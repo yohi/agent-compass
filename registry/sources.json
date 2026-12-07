@@ -313,5 +313,23 @@
     "kind": "official-docs",
     "checked": "2026-11-27",
     "format": "html"
+  },
+  {
+    "id": "claude-always-on-agents",
+    "publisher": "Anthropic",
+    "url": "https://claude.com/resources/articles/building-always-on-agents",
+    "target": "common",
+    "kind": "official-blog",
+    "checked": "2026-12-07",
+    "format": "html"
+  },
+  {
+    "id": "anthropic-context-engineering",
+    "publisher": "Anthropic",
+    "url": "https://www.anthropic.com/research/effective-context-engineering-for-ai-agents",
+    "target": "common",
+    "kind": "official-blog",
+    "checked": "2026-12-07",
+    "format": "html"
   }
 ]
