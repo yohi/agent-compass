@@ -898,6 +898,79 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(outcomes[0]["reason"], "candidate_not_validated")
         self.assertEqual(calls, ["curate"])
 
+    def test_saved_candidate_advances_only_with_revision_bound_evidence(self):
+        for saved_state in ("DISCOVERED", "EXTRACTED"):
+            with self.subTest(state=saved_state):
+                candidate = make_candidate()
+                candidate["state"] = saved_state
+                binding = make_context(candidate)
+                item = candidate["evidence"][0]
+                snapshot = binding["source_snapshots"][item["source_id"]]
+                locator = item["locator"]
+                binding["source_context"] = [{
+                    "source_id": item["source_id"],
+                    "source_sha256": item["source_sha256"],
+                    "complete": True,
+                    "url": snapshot["final_url"],
+                    "excerpt": snapshot["normalized_content"][locator["start"]:locator["end"]][:2000],
+                }]
+                binding["candidate_revision_digest"] = revision_digest(candidate)
+                context = pipeline_context()
+                context["candidate_contexts"] = {candidate["candidate_id"]: binding}
+                self.assertTrue(knowledge_pipeline._staged_evidence_matches(candidate, binding, context))
+                corrupted = copy.deepcopy(binding)
+                corrupted["candidate_revision_digest"] = "0" * 64
+                self.assertFalse(knowledge_pipeline._staged_evidence_matches(candidate, corrupted, context))
+                corrupted = copy.deepcopy(binding)
+                corrupted["source_snapshots"][item["source_id"]]["normalized_content"] += "tampered"
+                self.assertFalse(knowledge_pipeline._staged_evidence_matches(candidate, corrupted, context))
+                corrupted = copy.deepcopy(binding)
+                corrupted["master_sha"] = "a" * 40
+                self.assertFalse(knowledge_pipeline._staged_evidence_matches(candidate, corrupted, context))
+                state = empty_state()
+                state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+                store = CountingStore(state)
+                endpoint = ReceiptPipelineEndpoint()
+                endpoint.snapshot["context"] = context
+                provider = StaticCuratorProvider(endpoint)
+                provider.routes = []
+                outcomes = []
+
+                def curate(*args):
+                    result = knowledge_curator.curate(*args)
+                    outcomes.append(result)
+                    return result
+
+                result = knowledge_pipeline.run(
+                    "assisted", store, {"curate": curate, "curator_provider": provider},
+                    endpoint, Clock(), stage="curate",
+                )
+                self.assertTrue(outcomes, result)
+                self.assertNotEqual(outcomes[0].get("reason"), "candidate_not_validated")
+                self.assertNotEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], saved_state)
+
+    def test_staged_candidate_accepts_reobservation_only_when_content_matches(self):
+        candidate = make_candidate()
+        candidate["state"] = "DISCOVERED"
+        reobserved = copy.deepcopy(candidate)
+        reobserved["provenance"]["checked_at"] = "2026-12-05T00:00:00Z"
+        binding = make_context(candidate)
+        evidence = candidate["evidence"][0]
+        snapshot = binding["source_snapshots"][evidence["source_id"]]
+        locator = evidence["locator"]
+        binding["source_context"] = [{
+            "source_id": evidence["source_id"], "source_sha256": evidence["source_sha256"],
+            "complete": True, "url": snapshot["final_url"],
+            "excerpt": snapshot["normalized_content"][locator["start"]:locator["end"]][:2000],
+        }]
+        binding["candidate_revision_digest"] = revision_digest(reobserved)
+        binding["candidate_reobservation_digest"] = knowledge_pipeline._reobservation_digest(reobserved)
+        context = pipeline_context()
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(candidate, binding, context))
+        changed = copy.deepcopy(candidate)
+        changed["proposed"]["en"] = "Different proposed content"
+        self.assertFalse(knowledge_pipeline._staged_evidence_matches(changed, binding, context))
+
     def test_discovery_candidate_context_survives_until_curation(self):
         candidate = make_candidate()
         candidate["state"] = "VALIDATED"
@@ -1227,6 +1300,79 @@ class KnowledgePipelineTests(unittest.TestCase):
                 endpoint, Clock(), stage="maintenance",
             )
         self.assertEqual(fetched, [candidate["source_id"]])
+
+    def test_stale_maintenance_same_day_observation_reaches_maintainer(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        maintained = []
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": candidate["source_id"]}]):
+            knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": lambda *_: {
+                        "status": "UNAVAILABLE", "error": "fixture_unavailable",
+                    },
+                    "maintain": lambda value, *_: maintained.append(value["candidate_id"]),
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertIn(candidate["candidate_id"], maintained)
+
+    def test_current_maintenance_receipt_wins_over_authenticated_old_master(self):
+        candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
+        context = copy.deepcopy(endpoint.snapshot["context"])
+        context["master_sha"] = "c" * 40
+        source_row = context["sources"][candidate["source_id"]]
+        binding = knowledge_pipeline._maintenance_candidate_context(
+            context, candidate, observation, source_row, None, "2026-12-05",
+        )
+        authority = pipeline_authority(endpoint)
+        receipt = knowledge_domains.maintenance_receipt(candidate, observation, binding, authority)
+        knowledge_state.publish_receipt(receipt, endpoint, authority)
+        endpoint.attest(receipt)
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, binding, endpoint, authority,
+        )
+        self.assertEqual(recovered["status"], "AUTHENTICATED")
+        self.assertEqual(recovered["receipt"]["master_sha"], "c" * 40)
+
+    def test_stale_same_id_receipt_is_reissued_and_recovered(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        receipts = []
+
+        def maintain(value, observation, context, _store, fenced, _clock, authority):
+            receipt = knowledge_domains.maintenance_receipt(value, observation, context, authority)
+            pointer = knowledge_state.publish_receipt(receipt, fenced, authority)
+            receipts.append(receipt)
+            return {"candidate": value, "pointer": pointer}
+
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": candidate["source_id"]}]):
+            staged = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda *_: {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+                 "maintain": maintain},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(staged.get("attestation_pending_candidate_ids"), [candidate["candidate_id"]])
+        self.assertEqual(len(receipts), 1)
+        endpoint.attest(receipts[0])
+        with patch.object(knowledge_pipeline, "_prepare_and_publish"):
+            recovered = knowledge_pipeline.run(
+                "assisted", store, {}, endpoint, Clock(), stage="curate",
+            )
+        self.assertIn(candidate["candidate_id"], recovered["ready_candidate_ids"], recovered)
 
     def test_maintenance_recovery_outage_never_triggers_new_observation(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

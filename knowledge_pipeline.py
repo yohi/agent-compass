@@ -1114,6 +1114,8 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
         targets = context.get("targets", {})
         practices = context.get("practices", {})
         return {
+            "candidate_revision_digest": revision_digest(value),
+            "candidate_reobservation_digest": _reobservation_digest(value),
             "verified_evidence": deepcopy(value["evidence"]),
             "evidence_digest": hashlib.sha256(
                 canonical(value["evidence"]),
@@ -1150,6 +1152,59 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
         }
     except (KeyError, TypeError, ValueError, UnicodeError):
         return None
+
+
+def _reobservation_digest(candidate):
+    """Bind all immutable candidate content except the observation timestamp."""
+    normalized = deepcopy(candidate)
+    normalized["provenance"]["checked_at"] = "2000-01-01T00:00:00Z"
+    return revision_digest(normalized)
+
+
+def _staged_evidence_matches(candidate, binding, context):
+    """Verify a revision-bound, complete evidence snapshot before promotion."""
+    try:
+        if not isinstance(binding, dict) \
+                or (binding.get("candidate_revision_digest") != revision_digest(candidate)
+                    and binding.get("candidate_reobservation_digest") != _reobservation_digest(candidate)) \
+                or binding.get("verified_evidence") != candidate["evidence"] \
+                or not candidate["evidence"] \
+                or binding.get("evidence_digest") != hashlib.sha256(
+                    canonical(candidate["evidence"]),
+                ).hexdigest():
+            return False
+        for field in ("context_digest", "policy_identity", "master_sha",
+                      "workflow_blob_sha", "control_epoch"):
+            if binding.get(field) != context.get(field):
+                return False
+        rows = binding.get("source_context")
+        snapshots = binding.get("source_snapshots")
+        if not isinstance(rows, list) or len(rows) != len(candidate["evidence"]) \
+                or not isinstance(snapshots, dict):
+            return False
+        for evidence, row in zip(candidate["evidence"], rows):
+            snapshot = snapshots[evidence["source_id"]]
+            content = snapshot["normalized_content"]
+            locator = evidence["locator"]
+            start, end = locator["start"], locator["end"]
+            if not isinstance(content, str) or snapshot.get("complete") is not True \
+                    or hashlib.sha256(content.encode("utf-8")).hexdigest() != evidence["source_sha256"] \
+                    or snapshot.get("sha256") != evidence["source_sha256"] \
+                    or locator.get("unit") != "unicode-codepoint" \
+                    or type(start) is not int or type(end) is not int \
+                    or start < 0 or end <= start or end > len(content) \
+                    or hashlib.sha256(content[start:end].encode("utf-8")).hexdigest() \
+                    != locator["excerpt_sha256"] \
+                    or not isinstance(row, dict) \
+                    or row.get("source_id") != evidence["source_id"] \
+                    or row.get("source_sha256") != evidence["source_sha256"] \
+                    or row.get("complete") is not True \
+                    or row.get("url") != snapshot.get("final_url") \
+                    or row.get("excerpt") != content[start:end][:2000]:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        return False
 
 
 def _candidate_result(candidate, result, context, runtime, endpoint, authority):
@@ -1630,6 +1685,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     maintenance_authority = _receipt_authority(
         providers, endpoint, control, runtime,
     )
+    stale_maintenance_ids = set()
     for source_id in list(ready_resume_source_ids):
         saved = [
             candidate for candidate in work
@@ -1659,6 +1715,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 statuses.append(None)
         if saved and all(status == "STALE_MASTER" for status in statuses):
             ready_resume_source_ids.remove(source_id)
+            stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
@@ -1703,9 +1760,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             }
         for item in items:
             candidate = item["candidate"]
-            if candidate["candidate_id"] in persisted_work_ids:
+            if candidate["candidate_id"] in persisted_work_ids \
+                    and candidate["candidate_id"] not in stale_maintenance_ids:
                 # The saved revision is the source of truth for this operation.
                 continue
+            if candidate["candidate_id"] in stale_maintenance_ids:
+                existing = state["candidates"].get(candidate["candidate_id"])
+                if not isinstance(existing, dict) \
+                        or revision_digest(existing) != revision_digest(candidate):
+                    result["held_candidate_ids"].append(candidate["candidate_id"])
+                    continue
             if candidate["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}:
                 if not callable(maintainer):
                     result["held_candidate_ids"].append(candidate["candidate_id"])
@@ -1975,6 +2039,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             )
             if not isinstance(candidate_context, dict):
                 candidate_context = context
+            if validated["state"] in {"DISCOVERED", "EXTRACTED"} \
+                    and _staged_evidence_matches(validated, candidate_context, context):
+                head, updated = store.load()
+                existing = updated["candidates"].get(ident)
+                if not isinstance(existing, dict) \
+                        or existing.get("state") != validated["state"] \
+                        or revision_digest(existing) != revision_digest(validated):
+                    raise ValueError("staged_candidate_revision_conflict")
+                validated["state"] = "VALIDATED"
+                updated["candidates"][ident] = deepcopy(validated)
+                _FencedStore(store, endpoint, control["epoch"], runtime).commit(head, updated)
             curated = curator(
                 validated,
                 candidate_context,

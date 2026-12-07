@@ -18,7 +18,7 @@ import knowledge_curator
 import knowledge_domains
 import knowledge_state
 import discovery
-from knowledge_types import canonical
+from knowledge_types import canonical, revision_digest
 from test_knowledge_receipts import candidate as receipt_candidate
 from test_knowledge_receipts import decision_receipt
 from knowledge_pipeline_fixtures import (
@@ -577,6 +577,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             base_context = endpoint.pipeline_snapshot()["context"]
         candidate = make_candidate()
         binding = make_context(candidate)
+        binding["candidate_revision_digest"] = revision_digest(candidate)
         for field in (
             "context_digest", "policy_identity", "master_sha",
             "workflow_blob_sha", "control_epoch",
@@ -961,6 +962,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         candidate = make_candidate()
         base_context = make_shared_context()
         binding = make_context(candidate)
+        reobserved = json.loads(json.dumps(candidate))
+        reobserved["provenance"]["checked_at"] = "2026-12-05T00:00:00Z"
+        binding["candidate_revision_digest"] = revision_digest(reobserved)
+        binding["candidate_reobservation_digest"] = knowledge_pipeline._reobservation_digest(reobserved)
         for field in (
             "context_digest", "policy_identity", "master_sha",
             "workflow_blob_sha", "control_epoch",

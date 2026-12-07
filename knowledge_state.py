@@ -1576,7 +1576,7 @@ def recover_maintenance_receipt_for_candidate(
                 return {"status": "CONFLICT"}
     except (ValueError, TypeError, KeyError):
         return {"status": "UNAVAILABLE"}
-    if len(authenticated) + len(stale_authenticated) > 1:
+    if not authenticated and len(stale_authenticated) > 1:
         return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, observation = authenticated[0]

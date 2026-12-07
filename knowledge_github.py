@@ -522,6 +522,8 @@ def build_providers(endpoint, *, env=None):
                 if isinstance(row, dict) and row.get("target") == candidate["target"]
             ][:25]
             candidate_context = {
+                "candidate_revision_digest": revision_digest(candidate),
+                "candidate_reobservation_digest": knowledge_pipeline._reobservation_digest(candidate),
                 "verified_evidence": evidence,
                 "evidence_digest": hashlib.sha256(canonical(evidence)).hexdigest(),
                 "context_digest": context["context_digest"],
@@ -3404,6 +3406,9 @@ def main(argv=None):
                         or candidate.get("candidate_id") != candidate_id \
                         or candidate.get("operation_kind") != "SEMANTIC" \
                         or not isinstance(binding, dict) \
+                        or (binding.get("candidate_revision_digest") != revision_digest(candidate)
+                            and binding.get("candidate_reobservation_digest")
+                            != knowledge_pipeline._reobservation_digest(candidate)) \
                         or binding.get("verified_evidence") != candidate.get("evidence") \
                         or binding.get("evidence_digest") != hashlib.sha256(
                             canonical(candidate["evidence"]),
