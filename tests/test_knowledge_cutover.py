@@ -1336,12 +1336,12 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "PAGES_BUILD_DATE: ${{ github.event.inputs.build_date }}",
             body,
         )
-        self.assertIn('if [ -n "$PAGES_BUILD_DATE" ]; then', body)
+        self.assertIn('build_date="${PAGES_BUILD_DATE:-$(date -u +%F)}"', body)
         self.assertIn(
-            'python build_site.py --output _site --today-utc "$PAGES_BUILD_DATE"',
+            'python build_site.py --output _site --public-build --today-utc "$build_date"',
             body,
         )
-        self.assertIn("python build_site.py --output _site", body)
+        self.assertIn('test "$BUILD_DATE" = "$(date -u +%F)"', text)
 
     def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(

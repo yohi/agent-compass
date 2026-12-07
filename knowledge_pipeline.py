@@ -2392,6 +2392,19 @@ def resume(batch, endpoint, store, runtime=None):
     if publication_row.get("status") == "PUBLISHED":
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
 
+    next_date_getter = getattr(endpoint, "next_publication_build_date", None)
+    if callable(next_date_getter):
+        try:
+            build_date = next_date_getter()
+            knowledge_state._valid_day(build_date, "publication_build_date")
+            expected_manifest = expected_getter(
+                batch_id, merge_sha, build_date=build_date,
+            )
+            if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest):
+                raise ValueError("publication_manifest")
+        except Exception:
+            return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+
     try:
         next_attempt = attempt_getter(batch_id, merge_sha)
         if type(next_attempt) is not int or next_attempt <= 0:

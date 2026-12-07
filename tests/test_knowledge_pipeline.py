@@ -2169,6 +2169,20 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.dispatch_calls, 1)
         self.assertEqual(store.load()[1]["batches"][batch_id]["publication_dispatch"], before)
 
+    def test_terminal_old_publication_intent_retries_using_current_build_date(self):
+        def setup(endpoint):
+            endpoint.publication_results = [
+                {"status": "NOT_FOUND"}, {"status": "IN_PROGRESS"}, {"status": "FAILED"},
+            ]
+            endpoint.next_publication_build_date = lambda: "2026-12-06"
+
+        _result, store, endpoint = self._run_autonomous_flow(endpoint_setup=setup)
+        batch_id = endpoint.plan["batch_id"]
+        result = knowledge_pipeline.resume(store.load()[1]["batches"][batch_id], endpoint, store)
+        self.assertEqual(endpoint.dispatch_calls, 2)
+        self.assertEqual(endpoint.dispatch_observed_intents[-1]["build_date"], "2026-12-06")
+        self.assertIn(result["status"], {"PUBLICATION_PENDING", "PUBLISHED"})
+
     def test_resume_publishes_pending_publication_with_explicit_runtime(self):
         result, store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),

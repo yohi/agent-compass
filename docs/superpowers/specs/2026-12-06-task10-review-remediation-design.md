@@ -63,8 +63,12 @@ publication boundary.
    intent but retain its build date with the published manifest digest for
    deterministic read-only reconciliation later. The `workflow_dispatch`
    input is `build_date`: omitted or empty means the current UTC day; a
-   nonempty value must be a real calendar date in exact `YYYY-MM-DD` format,
-   otherwise fail closed. Pass it through `PAGES_BUILD_DATE` and the quoted
+    nonempty value must be a real calendar date in exact `YYYY-MM-DD` format,
+    otherwise fail closed. A public build must use the current UTC day, and
+    deployment must reject the artifact if that day has passed. Historical
+    date builds remain permitted for local manifest reconciliation only. A
+    retry after a terminal failure uses a newly computed current-day intent.
+    Pass the input through `PAGES_BUILD_DATE` and the quoted
     `build_site.py --today-utc` argument, not shell interpolation.
 
    For a run without a dispatch intent, `published_build_date` is the UTC

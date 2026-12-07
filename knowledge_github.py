@@ -2790,6 +2790,10 @@ class GitHubPipelineEndpoint:
         )
         return len(runs) + 1
 
+    def next_publication_build_date(self):
+        """Use the current UTC day for a new public Pages build."""
+        return datetime.now(timezone.utc).date().isoformat()
+
     def expected_publication_manifest(
         self, batch_id, merge_sha, build_date=None,
     ):
