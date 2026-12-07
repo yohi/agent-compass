@@ -65,7 +65,7 @@ Evidence: [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/)
 
 Local evaluation: not_verified
 
-Monitored sources: [agents-md](https://agents.md/), [agent-skills](https://agentskills.io/specification), [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/), [superpowers](https://github.com/obra/superpowers/releases)
+Monitored sources: [agents-md](https://agents.md/), [agent-skills](https://agentskills.io/specification), [mcp](https://blog.modelcontextprotocol.io/posts/2026-07-28/), [superpowers](https://github.com/obra/superpowers/releases), [claude-always-on-agents](https://claude.com/resources/articles/building-always-on-agents), [anthropic-context-engineering](https://www.anthropic.com/research/effective-context-engineering-for-ai-agents)
 
 ## Codex (harness)
 
