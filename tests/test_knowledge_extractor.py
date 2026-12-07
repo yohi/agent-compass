@@ -32,6 +32,18 @@ class ExtractorReservationTests(unittest.TestCase):
             now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc),
         )
 
+    def _extract_fixture_observation(self, now, clock=None):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        options = {"clock": clock} if clock is not None else {}
+        return knowledge_extractor.extract_observation(
+            self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+            targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            **options,
+        )
+
     def test_missing_reservation_and_disabled_extractor_never_infer(self):
         with patch.object(maintenance, "_prepare_model_transport") as prepare:
             self.assertIsNone(self.call("f" * 64))
@@ -212,26 +224,15 @@ class ExtractorReservationTests(unittest.TestCase):
         self.assertEqual(state["extraction_progress"]["fixture"]["failure"]["code"], "schema")
 
     def test_interrupted_consumed_attempt_is_not_reserved_again_same_day(self):
-        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
-                  "url": "https://example.com/"}
-        text = "Agents use event-driven scheduling to handle external events."
-        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
         with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
-            )
+            self._extract_fixture_observation(now)
         head, state = self.store.load()
         reservation = state["extraction_progress"]["fixture"]["reservation_id"]
         state["attempts"][reservation]["status"] = "CONSUMED"
         self.store.commit(head, state)
         with patch.object(maintenance, "_prepare_model_transport") as prepare:
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                now + timedelta(seconds=15),
-            )
+            self._extract_fixture_observation(now + timedelta(seconds=15))
             prepare.assert_not_called()
         self.assertEqual(len(self.store.load()[1]["attempts"]), 1)
 
@@ -295,58 +296,30 @@ class ExtractorReservationTests(unittest.TestCase):
         self.assertEqual((result["status"], result["reason"]), ("WAIT_QUOTA", "extractor_inflight_unknown"))
 
     def test_spacing_is_measured_after_the_previous_request_finishes(self):
-        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
-                  "url": "https://example.com/"}
-        text = "Agents use event-driven scheduling to handle external events."
-        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
         with patch.object(maintenance, "_prepare_model_transport",
                           return_value=lambda: {"decision": "analyze", "reason": "fixture"}):
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
-                clock=lambda: now + timedelta(seconds=12, microseconds=900000),
+            self._extract_fixture_observation(
+                now, clock=lambda: now + timedelta(seconds=12, microseconds=900000),
             )
-            result = knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                now + timedelta(seconds=27),
-            )
+            result = self._extract_fixture_observation(now + timedelta(seconds=27))
         self.assertEqual(result["status"], "WAIT_QUOTA")
 
     def test_previous_day_reservation_cannot_pay_for_new_day_inference(self):
-        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
-                  "url": "https://example.com/"}
-        text = "Agents use event-driven scheduling to handle external events."
-        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
         with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
-            )
+            self._extract_fixture_observation(now)
         with patch.object(maintenance, "_prepare_model_transport",
                           return_value=lambda: {"decision": "no_action", "reason": "fixture"}):
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                now + timedelta(days=1),
-            )
+            self._extract_fixture_observation(now + timedelta(days=1))
         state = self.store.load()[1]
         self.assertEqual(len(state["attempts"]), 2)
         self.assertEqual(state["budgets"]["extractor"]["usage"]["gemini-3.5-flash-lite"], 1)
 
     def test_recovered_reservation_waits_after_newer_request(self):
-        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
-                  "url": "https://example.com/"}
-        text = "Agents use event-driven scheduling to handle external events."
-        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
         with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
-            knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
-            )
+            self._extract_fixture_observation(now)
         head, state = self.store.load()
         other = knowledge_state.register_extraction_work(state, "other", "c" * 64, 0, 10, "classify")
         reserved = knowledge_state.reserve(state, other, {
@@ -356,11 +329,7 @@ class ExtractorReservationTests(unittest.TestCase):
         state["attempts"][reserved["reservation_id"]]["status"] = "FINISHED"
         self.store.commit(head, state)
         with patch.object(maintenance, "_prepare_model_transport") as prepare:
-            result = knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                now + timedelta(seconds=20),
-            )
+            result = self._extract_fixture_observation(now + timedelta(seconds=20))
             self.assertEqual(result["status"], "WAIT_QUOTA")
             prepare.assert_not_called()
 
