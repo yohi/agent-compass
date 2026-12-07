@@ -235,7 +235,7 @@ Stage only `knowledge_state.py`, `knowledge_pipeline.py`, `knowledge_github.py`,
 - [x] Run `node --check web/app.js` and `node --check web/changelog.js`.
 - [x] Run `node --test tests/*.cjs`.
 - [x] Run `actionlint .github/workflows/knowledge-pipeline.yml .github/workflows/pages.yml`.
-- [x] Run `site_parent=$(mktemp -d /tmp/opencode/agent-compass-site.XXXXXX)` followed by `python3 build_site.py --output "$site_parent/site"`. Expect exit 0 and `$site_parent/site/api/v1/manifest.json`; strict history is the default (do not pass `--allow-incomplete-history`). The temporary directory may be retained for inspection.
+- [x] Run `site_parent=$(mktemp -d)` and, only if it succeeds, run `python3 build_site.py --output "$site_parent/site"`. Expect exit 0 and `$site_parent/site/api/v1/manifest.json`; strict history is the default (do not pass `--allow-incomplete-history`). The temporary directory may be retained for inspection.
 - [x] Run `python3 -m py_compile knowledge_github.py knowledge_pipeline.py knowledge_state.py build_site.py` and `git diff --check`.
 - [x] Review the complete branch diff against both specs, address any Critical/Important findings with TDD, and rerun the affected tests.
 - [x] Update `.superpowers/sdd/2026-12-06-task10-review-remediation/progress.md` with task commits, verification commands/results, review decisions, and PR update; it is a local ignored ledger, not a deliverable to commit. Commit only intended files, push the existing branch, and update PR #26. Stop before merge and all live acceptance actions.
