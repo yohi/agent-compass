@@ -25,6 +25,10 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("portal redirect refused")
 
 
+class PublishedManifestMismatch(ValueError):
+    """The fetched manifest differs from the expected build."""
+
+
 def fetch(path):
     if path.startswith("/") or ".." in path.split("/") or ":" in path or "\\" in path:
         raise ValueError("invalid portal path")
@@ -42,7 +46,7 @@ def verify(get=fetch, expected=None):
     if manifest["schema_version"] != 1 or manifest["base_url"] != BASE:
         raise ValueError("manifest schema/base mismatch")
     if expected is not None and raw != expected:
-        raise ValueError("published snapshot differs from expected build")
+        raise PublishedManifestMismatch("published snapshot differs from expected build")
     files = manifest["files"]
     for path in ENDPOINTS:
         content = get(path)

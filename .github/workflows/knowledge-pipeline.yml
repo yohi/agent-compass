@@ -66,9 +66,12 @@ jobs:
       group: agent-compass-knowledge-writer
       cancel-in-progress: false
     permissions:
-      actions: read
-      contents: read
+      actions: write
+      checks: read
+      contents: write
       issues: write
+      pull-requests: write
+      statuses: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -81,9 +84,36 @@ jobs:
         run: python compass.py validate
       - name: Maintain and attest evidence
         if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' || vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
+          KNOWLEDGE_ATTESTATION_STEP: Maintain and attest evidence
         run: |
-          echo "Live maintenance adapter is intentionally unavailable until Task 10 authorization."
+          echo "KNOWLEDGE_STEP_LOG_BEGIN Maintain and attest evidence"
+          python knowledge_github.py --stage maintenance
+          echo "KNOWLEDGE_STEP_LOG_END Maintain and attest evidence"
       - name: Curate and attest decision
         if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' || vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
+          KNOWLEDGE_ATTESTATION_STEP: Curate and attest decision
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          NVIDIA_FREE_TIER_CONFIRMED: ${{ vars.NVIDIA_FREE_TIER_CONFIRMED }}
+          NVIDIA_PROTOTYPE_USE_CONFIRMED: ${{ vars.NVIDIA_PROTOTYPE_USE_CONFIRMED }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_FREE_TIER_CONFIRMED: ${{ vars.OPENROUTER_FREE_TIER_CONFIRMED }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_FREE_TIER_CONFIRMED: ${{ vars.GROQ_FREE_TIER_CONFIRMED }}
+          NVIDIA_PRIMARY_MODEL: ${{ vars.NVIDIA_PRIMARY_MODEL }}
+          NVIDIA_FALLBACK_MODEL: ${{ vars.NVIDIA_FALLBACK_MODEL }}
+          OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
         run: |
-          echo "Live inference and receipt adapters are intentionally unavailable until Task 10 authorization."
+          echo "KNOWLEDGE_STEP_LOG_BEGIN Curate and attest decision"
+          python knowledge_github.py --stage curate
+          echo "KNOWLEDGE_STEP_LOG_END Curate and attest decision"

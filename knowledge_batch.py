@@ -729,7 +729,7 @@ def _validation_authority(plan: dict, base: str, authority: dict) -> tuple[dict,
             or receipt["control_epoch"] != plan.get("control_epoch"):
         raise ValueError("batch_epoch_changed")
     if validation["repository"] != receipt["repository"] \
-            or validation["workflow_path"] != ".github/workflows/validate-knowledge-batch.yml" \
+            or validation["workflow_path"] != ".github/workflows/validate.yml" \
             or not isinstance(validation["workflow_blob_sha"], str) \
             or not _GIT_SHA.fullmatch(validation["workflow_blob_sha"]):
         raise ValueError("batch_workflow_authority")
@@ -835,8 +835,8 @@ def _validate_validation_snapshot(plan, base, head, endpoint, authority):
         "job_id": validation["job_id"],
         "control_epoch": validation["control_epoch"],
         "master_sha": base,
-        "event": "workflow_dispatch",
-        "branch": "master",
+        "event": "pull_request",
+        "branch": branch,
     }
     if not isinstance(run, dict) or any(run.get(key) != value
                                        for key, value in run_fields.items()):
@@ -845,8 +845,8 @@ def _validate_validation_snapshot(plan, base, head, endpoint, authority):
         "run_id", "run_attempt", "job_id", "control_epoch",
     )):
         raise ValueError("batch_validation_run_identity")
-    if run.get("status") not in {"in_progress", "completed"} \
-            or run.get("status") == "completed" and run.get("conclusion") != "success":
+    if run.get("status") != "completed" \
+            or run.get("conclusion") != "success":
         raise ValueError("batch_validation_run_status")
 
     tree = snapshot.get("tree")

@@ -180,7 +180,7 @@ def batch_authority(plan, *, validation_epoch=None, receipt_master_sha=None):
         },
         "validation": {
             "repository": "yohi/agent-compass",
-            "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
+            "workflow_path": ".github/workflows/validate.yml",
             "workflow_blob_sha": "a" * 40,
             "run_id": 42,
             "run_attempt": 1,
@@ -209,16 +209,17 @@ def valid_validation_snapshot(plan, context, *, head="b" * 40):
         },
         "run": {
             "repository": "yohi/agent-compass",
-            "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
+            "workflow_path": ".github/workflows/validate.yml",
             "workflow_blob_sha": "a" * 40,
             "run_id": 42,
             "run_attempt": 1,
             "job_id": 43,
             "control_epoch": plan["control_epoch"],
             "master_sha": plan["base"],
-            "event": "workflow_dispatch",
-            "branch": "master",
-            "status": "in_progress",
+            "event": "pull_request",
+            "branch": f"knowledge-batches/{plan['batch_id']}",
+            "status": "completed",
+            "conclusion": "success",
         },
         "tree": plan["files"],
         "base_tree": base_tree,
@@ -255,16 +256,17 @@ def batch_endpoint_snapshot(plan, context, base_tree, head_tree):
         },
         "run": {
             "repository": "yohi/agent-compass",
-            "workflow_path": ".github/workflows/validate-knowledge-batch.yml",
+            "workflow_path": ".github/workflows/validate.yml",
             "workflow_blob_sha": "a" * 40,
             "run_id": 42,
             "run_attempt": 1,
             "job_id": 43,
             "control_epoch": plan["control_epoch"],
             "master_sha": plan["base"],
-            "event": "workflow_dispatch",
-            "branch": "master",
-            "status": "in_progress",
+            "event": "pull_request",
+            "branch": f"knowledge-batches/{plan['batch_id']}",
+            "status": "completed",
+            "conclusion": "success",
         },
         "tree": plan["files"],
         "base_tree": base_tree,
@@ -338,6 +340,58 @@ def resign_plan(plan):
 
 
 class KnowledgeBatchPlanningTests(unittest.TestCase):
+    def test_validation_authority_accepts_exact_pull_request_ci_workflow(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        authority = batch_authority(plan)
+        authority["validation"]["workflow_path"] = (
+            ".github/workflows/validate.yml"
+        )
+
+        receipt, validation = knowledge_batch._validation_authority(
+            plan, plan["base"], authority,
+        )
+
+        self.assertEqual(receipt["repository"], "yohi/agent-compass")
+        self.assertEqual(
+            validation["workflow_path"], ".github/workflows/validate.yml",
+        )
+
+    def test_validation_snapshot_requires_exact_pull_request_run_identity(self):
+        candidates, context = batch_fixture(1)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        head = "b" * 40
+        endpoint = BatchEndpoint()
+        endpoint.current_master = plan["base"]
+        endpoint.current_batch_head = head
+        endpoint.snapshot = valid_validation_snapshot(plan, context, head=head)
+        endpoint.snapshot["run"].update({
+            "workflow_path": ".github/workflows/validate.yml",
+            "event": "pull_request",
+            "branch": f"knowledge-batches/{plan['batch_id']}",
+            "status": "completed",
+            "conclusion": "success",
+        })
+        authority = batch_authority(plan)
+        authority["validation"]["workflow_path"] = (
+            ".github/workflows/validate.yml"
+        )
+        pair = knowledge_batch._validation_authority(
+            plan, plan["base"], authority,
+        )
+
+        snapshot, _contexts, _shared = (
+            knowledge_batch._validate_validation_snapshot(
+                plan, plan["base"], head, endpoint, pair,
+            )
+        )
+
+        self.assertEqual(snapshot["run"]["event"], "pull_request")
+        self.assertEqual(
+            snapshot["run"]["branch"],
+            f"knowledge-batches/{plan['batch_id']}",
+        )
+
     def test_26_independent_candidates_select_first_25_deterministically(self):
         candidates, context = batch_fixture(26)
         expected = sorted(item["candidate_id"] for item in candidates)[:25]

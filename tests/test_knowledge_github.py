@@ -1,0 +1,2898 @@
+import base64
+from contextlib import redirect_stdout
+import io
+import unittest
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest import mock
+
+import knowledge_github
+import knowledge_batch
+import knowledge_pipeline
+import knowledge_curator
+import knowledge_domains
+import knowledge_state
+import discovery
+from knowledge_types import canonical, revision_digest
+from test_knowledge_receipts import candidate as receipt_candidate
+from test_knowledge_receipts import decision_receipt
+from knowledge_pipeline_fixtures import (
+    make_candidate, make_context, make_curator_result, make_shared_context,
+)
+
+
+class RecordingAPI:
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def __call__(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        response = self.responses[path]
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+def receipt_batch_plan(base):
+    candidate = make_candidate()
+    candidate_context = make_context(candidate)
+    candidate_context.update({
+        "master_sha": base,
+        "policy_identity": "6" * 64,
+        "workflow_blob_sha": "7" * 40,
+        "control_epoch": 1,
+    })
+    context = dict(candidate_context)
+    context["receipts"] = {
+        candidate["candidate_id"]: make_curator_result(
+            candidate, candidate_context,
+        ),
+    }
+    context["candidate_contexts"] = {
+        candidate["candidate_id"]: candidate_context,
+    }
+    plan = knowledge_batch.plan_batch([candidate], context)
+    return plan
+
+
+def receipt_batch_files(base):
+    plan = receipt_batch_plan(base)
+    return plan["batch_id"], plan["files"], plan["expected_tree"]
+
+
+def publication_batch_fixture(base, merge_sha):
+    batch_id, files, expected_tree = receipt_batch_files(base)
+    receipt_path = f"adoptions/{batch_id}.json"
+    receipt = json.loads(files[receipt_path])
+    file_digests = {
+        path: hashlib.sha256(content.encode("utf-8")).hexdigest()
+        for path, content in files.items()
+    }
+    row = {
+        "batch_id": batch_id,
+        "status": "MERGED",
+        "base": base,
+        "head": "b" * 40,
+        "branch": f"knowledge-batches/{batch_id}",
+        "expected_tree": expected_tree,
+        "file_digests": file_digests,
+        "record_digests": receipt["record_digests"],
+        "receipt_path": receipt_path,
+        "policy_identity": receipt["policy_identity"],
+        "control_epoch": receipt["control_epoch"],
+        "merge_sha": merge_sha,
+    }
+    proof = {
+        "status": "MERGED",
+        "ancestor": True,
+        "base": base,
+        "batch_id": batch_id,
+        "tree_digest": expected_tree,
+        "receipt_digest": file_digests[receipt_path],
+        "record_digests": receipt["record_digests"],
+        "merge_sha": merge_sha,
+    }
+    return batch_id, row, proof
+
+
+class GitHubPipelineEndpointTests(unittest.TestCase):
+    def test_receipt_search_continues_after_full_page_without_marker(self):
+        issue = 77
+        page_size = knowledge_state.MAX_RECEIPT_LOOKUP
+        issue_url = f"https://api.github.com/repos/yohi/agent-compass/issues/{issue}"
+        first = [{"issue_url": issue_url, "body": "ordinary comment"}] * page_size
+        receipt = {"issue_url": issue_url, "body": knowledge_state.RECEIPT_MARKER}
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/issues/{issue}/comments?per_page={page_size}&page=1": first,
+            f"repos/yohi/agent-compass/issues/{issue}/comments?per_page={page_size}&page=2": [receipt],
+        })
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        comments = list(knowledge_state._iter_receipt_comments(endpoint, issue))
+        self.assertIn(receipt, comments)
+
+    def test_committed_workflow_blob_sha_returns_committed_file_blob(self):
+        master = "a" * 40
+        path = ".github/workflows/knowledge-pipeline.yml"
+        url = f"repos/yohi/agent-compass/contents/{path}?ref={master}"
+        api = RecordingAPI({
+            url: {"type": "file", "path": path, "sha": "b" * 40, "size": 64},
+        })
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        self.assertEqual(
+            endpoint.committed_workflow_blob_sha(master, path), "b" * 40,
+        )
+        self.assertEqual(api.calls, [("GET", url, None)])
+
+    def test_committed_workflow_blob_sha_fails_closed_for_wrong_shape_and_api_errors(self):
+        master = "a" * 40
+        path = ".github/workflows/knowledge-pipeline.yml"
+        url = f"repos/yohi/agent-compass/contents/{path}?ref={master}"
+        for broken in (
+            {"type": "directory", "path": path, "sha": "b" * 40},
+            {"type": "file", "path": "other/workflow.yml", "sha": "b" * 40},
+            {"type": "file", "path": path, "sha": "short"},
+            knowledge_github.GitHubAPIError(404),
+        ):
+            with self.subTest(response=type(broken).__name__):
+                endpoint = knowledge_github.GitHubPipelineEndpoint(
+                    api=RecordingAPI({url: broken}), env={},
+                )
+                with self.assertRaises(ValueError) as caught:
+                    endpoint.committed_workflow_blob_sha(master, path)
+                self.assertEqual(str(caught.exception), "workflow_blob_unavailable")
+
+    def require_endpoint(self):
+        self.assertIsNotNone(
+            knowledge_github,
+            "the production GitHub pipeline adapter must be available",
+        )
+        return knowledge_github.GitHubPipelineEndpoint
+
+    def test_required_commit_status_uses_combined_response_sha(self):
+        head = "a" * 40
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1": {
+                "total_count": 0, "check_runs": [],
+            },
+            f"repos/yohi/agent-compass/commits/{head}/status": {
+                "sha": head, "total_count": 1,
+                "statuses": [{"context": "external", "state": "success"}],
+            },
+        })
+        endpoint = self.require_endpoint()(api=api, env={})
+        result = endpoint._required_check_results(head, {
+            "required_status_checks": {"contexts": ["external"], "checks": []},
+        })
+        self.assertEqual(result["runs"]["external"], {
+            "head_sha": head, "conclusion": "success",
+        })
+
+    def test_pull_run_requires_matching_pull_number(self):
+        head, base, branch = "a" * 40, "b" * 40, "knowledge-batches/test"
+        pull = {"number": 71, "head": {"ref": branch, "sha": head},
+                "base": {"ref": "master", "sha": base}}
+        run = {
+            "workflow_id": 123, "path": ".github/workflows/validate.yml",
+            "event": "pull_request", "head_branch": branch, "head_sha": head,
+            "status": "completed", "conclusion": "success",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "pull_requests": [{"number": 72, "head": pull["head"],
+                               "base": pull["base"]}],
+        }
+        self.assertFalse(self.require_endpoint()._pull_run_matches(
+            run, pull, 123, branch, head,
+        ))
+
+    def _existing_batch_fixture(self, existing_tree_sha=None, parents=None):
+        endpoint_type = self.require_endpoint()
+        base = "a" * 40
+        batch_id = "c" * 64
+        branch = f"knowledge-batches/{batch_id}"
+        tree_sha, commit_sha = "d" * 40, "e" * 40
+        files = {
+            "registry/sources.json": "[]\n",
+            f"adoptions/{batch_id}.json": "{}\n",
+        }
+        file_digests = {
+            path: hashlib.sha256(value.encode("utf-8")).hexdigest()
+            for path, value in files.items()
+        }
+        expected_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        if existing_tree_sha is None:
+            existing_tree_sha = tree_sha
+        if parents is None:
+            parents = [{"sha": base}]
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/git/ref/heads/master": {
+                "ref": "refs/heads/master",
+                "object": {"type": "commit", "sha": base},
+            },
+            "repos/yohi/agent-compass/git/ref/heads/" + branch: {
+                "ref": "refs/heads/" + branch,
+                "object": {"type": "commit", "sha": commit_sha},
+            },
+            f"repos/yohi/agent-compass/git/commits/{base}": {
+                "sha": base,
+                "tree": {"sha": "b" * 40},
+            },
+            "repos/yohi/agent-compass/git/trees": {
+                "sha": tree_sha,
+            },
+            f"repos/yohi/agent-compass/git/commits/{commit_sha}": {
+                "sha": commit_sha,
+                "tree": {"sha": existing_tree_sha},
+                "parents": parents,
+            },
+            "repos/yohi/agent-compass/pulls": {
+                "number": 72,
+                "state": "open",
+                "draft": False,
+                "head": {
+                    "ref": branch,
+                    "sha": commit_sha,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+                "base": {
+                    "ref": "master",
+                    "sha": base,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        return (
+            endpoint, api, batch_id, base, branch, files, expected_tree,
+            commit_sha,
+        )
+
+    def test_state_ref_reader_uses_exact_repository_ref(self):
+        endpoint_type = self.require_endpoint()
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/git/ref/heads/knowledge-state/v1": {
+                "ref": "refs/heads/knowledge-state/v1",
+                "object": {"type": "commit", "sha": "a" * 40},
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        head = endpoint.get_ref("refs/heads/knowledge-state/v1")
+
+        self.assertEqual(head, "a" * 40)
+        self.assertEqual(
+            api.calls,
+            [(
+                "GET",
+                "repos/yohi/agent-compass/git/ref/heads/knowledge-state/v1",
+                None,
+            )],
+        )
+
+    def test_state_commit_builds_tree_then_fast_forward_commit(self):
+        endpoint_type = self.require_endpoint()
+        parent = "a" * 40
+        tree_sha = "b" * 40
+        commit_sha = "c" * 40
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/git/commits/{parent}": {
+                "sha": parent,
+                "tree": {"sha": "d" * 40},
+            },
+            "repos/yohi/agent-compass/git/trees": {
+                "sha": tree_sha,
+                "tree": [{"path": "state/meta.json", "sha": "e" * 40}],
+            },
+            "repos/yohi/agent-compass/git/commits": {
+                "sha": commit_sha,
+                "tree": {"sha": tree_sha},
+                "parents": [{
+                    "sha": parent,
+                    "url": f"https://api.github.com/repos/yohi/agent-compass/git/commits/{parent}",
+                    "html_url": f"https://github.com/yohi/agent-compass/commit/{parent}",
+                }],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        content = b'{"schema_version":1}\n'
+
+        result = endpoint.create_commit(parent, {"state/meta.json": content})
+
+        self.assertEqual(result, commit_sha)
+        self.assertEqual(
+            api.calls,
+            [
+                ("GET", f"repos/yohi/agent-compass/git/commits/{parent}", None),
+                (
+                    "POST",
+                    "repos/yohi/agent-compass/git/trees",
+                    {
+                        "base_tree": "d" * 40,
+                        "tree": [{
+                            "path": "state/meta.json",
+                            "mode": "100644",
+                            "type": "blob",
+                            "content": content.decode("utf-8"),
+                        }],
+                    },
+                ),
+                (
+                    "POST",
+                    "repos/yohi/agent-compass/git/commits",
+                    {
+                        "message": "Update knowledge pipeline state",
+                        "tree": tree_sha,
+                        "parents": [parent],
+                    },
+                ),
+            ],
+        )
+
+    def test_missing_trusted_receipt_ids_disable_receipt_authority_without_api_calls(self):
+        endpoint_type = self.require_endpoint()
+        api = RecordingAPI({})
+        endpoint = endpoint_type(api=api, env={})
+
+        authority = endpoint.receipt_authority()
+
+        self.assertIsNone(authority)
+        self.assertEqual(api.calls, [])
+
+    def test_state_reader_ignores_valid_git_tree_directories(self):
+        endpoint_type = self.require_endpoint()
+        tree_sha = "b" * 40
+        blob_sha = "e" * 40
+        content = b'{"schema_version":1}\n'
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/git/commits/{'a' * 40}": {
+                "tree": {"sha": tree_sha},
+            },
+            f"repos/yohi/agent-compass/git/trees/{tree_sha}?recursive=1": {
+                "truncated": False,
+                "tree": [
+                    {"path": "state", "mode": "040000", "type": "tree", "sha": "1" * 40},
+                    {
+                        "path": "state/candidates", "mode": "040000",
+                        "type": "tree", "sha": "2" * 40,
+                    },
+                    {
+                        "path": "state/meta.json", "mode": "100644",
+                        "type": "blob", "sha": blob_sha, "size": len(content),
+                    },
+                ],
+            },
+            f"repos/yohi/agent-compass/git/blobs/{blob_sha}": {
+                "sha": blob_sha,
+                "encoding": "base64",
+                "content": "eyJzY2hlbWFfdmVyc2lvbiI6MX0K",
+                "size": len(content),
+            },
+        })
+
+        result = endpoint_type(api=api, env={}).get_tree("a" * 40)
+
+        self.assertEqual(result, {"state/meta.json": content})
+
+    def test_receipt_issue_and_comment_methods_normalize_github_rest_shapes(self):
+        endpoint_type = self.require_endpoint()
+        issue_number, comment_id = 42, 99
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/issues/42": {
+                "number": 42,
+                "url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+                "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+            },
+            "repos/yohi/agent-compass/issues/42/comments": {
+                "id": comment_id,
+                "issue_url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+            },
+            "repos/yohi/agent-compass/issues/comments/99": {
+                "id": comment_id,
+                "issue_url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+                "user": {
+                    "login": "github-actions[bot]",
+                    "id": 41898282,
+                    "type": "Bot",
+                },
+                "performed_via_github_app": {
+                    "id": 15368,
+                    "slug": "github-actions",
+                },
+                "created_at": "2026-12-06T00:00:00Z",
+                "updated_at": "2026-12-06T00:00:00Z",
+                "body": "receipt",
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        issue = endpoint.get_issue(issue_number)
+        created = endpoint.create_comment(issue_number, "receipt")
+        comment = endpoint.get_comment(issue_number, comment_id)
+
+        self.assertEqual(issue, {
+            "number": issue_number,
+            "repository": "yohi/agent-compass",
+            "url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+        })
+        self.assertEqual(created["id"], comment_id)
+        self.assertEqual(comment["body"], "receipt")
+        self.assertEqual(len(api.calls), 3)
+
+    def test_receipt_authority_requires_exact_configured_workflow_and_issue(self):
+        endpoint_type = self.require_endpoint()
+        workflow_id = 123
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}": {
+                "id": workflow_id,
+                "path": ".github/workflows/other.yml",
+            },
+        })
+        endpoint = endpoint_type(
+            api=api,
+            env={
+                "KNOWLEDGE_RECEIPT_ISSUE_NUMBER": "42",
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": str(workflow_id),
+            },
+        )
+
+        authority = endpoint.receipt_authority()
+
+        self.assertIsNone(authority)
+        self.assertEqual(len(api.calls), 1)
+
+    def test_receipt_authority_validates_repository_issue_and_workflow_path(self):
+        endpoint_type = self.require_endpoint()
+        workflow_id = 123
+        issue_number = 42
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}": {
+                "id": workflow_id,
+                "path": ".github/workflows/knowledge-pipeline.yml",
+            },
+            "repos/yohi/agent-compass/issues/42": {
+                "number": issue_number,
+                "state": "open",
+                "url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+                "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+            },
+        })
+        endpoint = endpoint_type(
+            api=api,
+            env={
+                "KNOWLEDGE_RECEIPT_ISSUE_NUMBER": str(issue_number),
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": str(workflow_id),
+            },
+        )
+
+        authority = endpoint.receipt_authority()
+
+        self.assertEqual(authority["issue_number"], issue_number)
+        self.assertEqual(authority["workflow_id"], workflow_id)
+        self.assertEqual(authority["repository"], "yohi/agent-compass")
+        self.assertEqual(authority["job_name"], "curate")
+
+    def test_run_attempt_jobs_and_step_log_are_exactly_scoped(self):
+        endpoint_type = self.require_endpoint()
+        run_id, attempt, job_id = 101, 2, 303
+        jobs_path = (
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/{attempt}"
+            "/jobs?per_page=100&page=1"
+        )
+        api = RecordingAPI({
+            jobs_path: {
+                "total_count": 1,
+                "jobs": [{
+                    "id": job_id,
+                    "name": "curate",
+                    "steps": [{
+                        "name": "Maintain and attest evidence",
+                        "status": "completed",
+                        "conclusion": "success",
+                    }],
+                }],
+            },
+        })
+        raw_log = "\n".join([
+            "2026-12-06T00:00:00.000Z KNOWLEDGE_STEP_LOG_BEGIN Maintain and attest evidence",
+            "2026-12-06T00:00:01.000Z KNOWLEDGE_MAINTENANCE_ATTESTED c r o 1 d 101 2 303",
+            "2026-12-06T00:00:02.000Z KNOWLEDGE_STEP_LOG_END Maintain and attest evidence",
+        ])
+        endpoint = endpoint_type(
+            api=api,
+            env={},
+            log_fetcher=lambda requested_job_id: (
+                raw_log if requested_job_id == job_id else self.fail("wrong job log")
+            ),
+        )
+
+        result = endpoint.get_step_log(
+            run_id, attempt, job_id, "Maintain and attest evidence",
+        )
+
+        self.assertEqual(
+            result,
+            "KNOWLEDGE_MAINTENANCE_ATTESTED c r o 1 d 101 2 303",
+        )
+
+    def test_receipt_attestation_prints_only_the_bound_fixed_line(self):
+        import io
+
+        endpoint_type = self.require_endpoint()
+        stdout = io.StringIO()
+        receipt = decision_receipt(receipt_candidate())
+        pointer = {
+            "issue_number": 17,
+            "comment_id": 29,
+            "receipt_sha256": __import__("hashlib").sha256(
+                knowledge_github.knowledge_state._canonical_bytes(receipt)
+            ).hexdigest(),
+        }
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={
+                "KNOWLEDGE_RECEIPT_ISSUE_NUMBER": "17",
+                "KNOWLEDGE_ATTESTATION_STEP": "Curate and attest decision",
+            },
+            stdout=stdout,
+        )
+
+        endpoint.attest_receipt(receipt, pointer)
+
+        self.assertEqual(
+            stdout.getvalue(),
+            knowledge_github.knowledge_state._expected_attestation(
+                receipt, pointer["comment_id"],
+            ) + "\n",
+        )
+
+    def test_runtime_context_rejects_untrusted_repository_before_api_access(self):
+        endpoint_type = self.require_endpoint()
+        api = RecordingAPI({})
+        endpoint = endpoint_type(
+            api=api,
+            env={
+                "GITHUB_REPOSITORY": "attacker/other",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "a" * 40,
+            },
+        )
+
+        runtime = endpoint.runtime_context()
+
+        self.assertEqual(runtime, {})
+        self.assertEqual(api.calls, [])
+
+    def test_pipeline_snapshot_rejects_checkout_sha_mismatch_before_api_access(self):
+        endpoint_type = self.require_endpoint()
+        api = RecordingAPI({})
+        endpoint = endpoint_type(
+            api=api,
+            env={
+                "GITHUB_REPOSITORY": "yohi/agent-compass",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "0" * 40,
+            },
+        )
+        endpoint._runtime_context = {
+            "repository": "yohi/agent-compass",
+            "ref": "refs/heads/master",
+            "master_sha": "0" * 40,
+        }
+
+        with self.assertRaisesRegex(ValueError, "pipeline_checkout_identity"):
+            endpoint.pipeline_snapshot()
+
+        self.assertEqual(api.calls, [])
+
+    def test_curate_snapshot_restores_run_bound_candidate_evidence(self):
+        endpoint_type = self.require_endpoint()
+        endpoint = endpoint_type(api=RecordingAPI({}), env={})
+        master_sha = endpoint._local_head()
+        endpoint._runtime_context = {
+            "master_sha": master_sha,
+            "workflow_blob_sha": hashlib.sha1(b"workflow").hexdigest(),
+            "control_epoch": 1,
+            "run_id": 101,
+            "run_attempt": 2,
+        }
+        git_blob = lambda _commit, path: hashlib.sha1(path.encode()).hexdigest()
+        with mock.patch.object(endpoint, "_git_blob", side_effect=git_blob):
+            base_context = endpoint.pipeline_snapshot()["context"]
+        candidate = make_candidate()
+        binding = make_context(candidate)
+        binding["candidate_revision_digest"] = revision_digest(candidate)
+        for field in (
+            "context_digest", "policy_identity", "master_sha",
+            "workflow_blob_sha", "control_epoch",
+        ):
+            binding[field] = base_context[field]
+        source_row = binding["sources"][candidate["source_id"]]
+        binding["source_context"] = [{
+            "source_id": candidate["source_id"],
+            "url": source_row["url"],
+            "publisher": source_row["publisher"],
+            "source_sha256": candidate["source_sha256"],
+            "complete": True,
+            "excerpt": (
+                "Require signed requests and reject unauthenticated access "
+                "in each workflow. Use least-privilege credentials and preserve "
+                "the established approval boundary."
+            ),
+            "preceding_context": "",
+            "following_context": "",
+            "excerpt_truncated": False,
+        }]
+        payload = {
+            "schema_version": 1,
+            "repository": knowledge_github.REPOSITORY,
+            "run_id": 101,
+            "run_attempt": 2,
+            "master_sha": base_context["master_sha"],
+            "workflow_blob_sha": base_context["workflow_blob_sha"],
+            "control_epoch": base_context["control_epoch"],
+            "context_digest": base_context["context_digest"],
+            "policy_identity": base_context["policy_identity"],
+            "candidate_contexts": {candidate["candidate_id"]: binding},
+        }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint.stage = "curate"
+            endpoint.candidate_handoff_path = Path(temporary) / "handoff.json"
+            knowledge_github._write_candidate_handoff(
+                endpoint.candidate_handoff_path, payload,
+            )
+
+            with mock.patch.object(endpoint, "_git_blob", side_effect=git_blob):
+                restored = endpoint.pipeline_snapshot()["context"]
+
+        self.assertEqual(
+            restored["candidate_contexts"].get(candidate["candidate_id"]),
+            binding,
+        )
+
+    def test_provider_bundle_wires_existing_curator_and_typed_callbacks(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+
+        providers = knowledge_github.build_providers(endpoint, env={})
+
+        self.assertIs(providers["curate"], knowledge_curator.curate)
+        self.assertIs(providers["fetch_source"].__self__, endpoint)
+        self.assertIs(
+            providers["fetch_source"].__func__,
+            endpoint.fetch_source.__func__,
+        )
+        self.assertEqual(providers["curator_provider"].routes, [])
+        self.assertTrue(callable(providers["maintain"]))
+        self.assertTrue(callable(providers["discover_candidates"]))
+
+    def test_maintenance_provider_publishes_only_a_canonical_typed_receipt(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        providers = knowledge_github.build_providers(endpoint, env={})
+        candidate = {"candidate_id": "1" * 64}
+        observation = {"observation_id": "2" * 64}
+        context = {"context_digest": "3" * 64}
+        authority = {"issue_number": 42}
+        expected_receipt = {"kind": "MAINTENANCE"}
+        expected_pointer = {"issue_number": 42, "comment_id": 99}
+
+        with (
+            mock.patch(
+                "knowledge_domains.maintenance_receipt",
+                return_value=expected_receipt,
+            ) as make_receipt,
+            mock.patch(
+                "knowledge_state.publish_receipt",
+                return_value=expected_pointer,
+            ) as publish_receipt,
+        ):
+            result = providers["maintain"](
+                candidate, observation, context, object(), endpoint, None, authority,
+            )
+
+        self.assertEqual(result, {
+            "candidate": candidate,
+            "pointer": expected_pointer,
+        })
+        make_receipt.assert_called_once_with(
+            candidate, observation, context, authority,
+        )
+        publish_receipt.assert_called_once_with(
+            expected_receipt, endpoint, authority,
+        )
+
+    def test_discovery_provider_supplies_verified_excerpt_to_curator_context(self):
+        endpoint_type = self.require_endpoint()
+        candidate = make_candidate()
+        candidate["state"] = "DISCOVERED"
+        index = {
+            "id": "fixture-index",
+            "url": "https://fixture.example/docs",
+            "format": "text",
+            "publisher": "Fixture",
+            "target": "codex",
+            "prefixes": ["/"],
+            "model_prefixes": ["gpt"],
+        }
+        candidate["proposed"].update({
+            "index": index["id"],
+            "source_url": index["url"],
+        })
+        context = make_context(candidate)
+        context["candidate_contexts"] = {}
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            source_fetcher=lambda source, hosts: (
+                "Require signed requests and reject unauthenticated access "
+                "in each workflow. Use least-privilege credentials and preserve "
+                "the established approval boundary.",
+                "text",
+                source["url"],
+            ),
+        )
+        providers = knowledge_github.build_providers(endpoint, env={})
+
+        with (
+            mock.patch.object(discovery, "load_indexes", return_value={
+                index["id"]: index,
+            }),
+            mock.patch.object(discovery, "extract", return_value={
+                "one": ("model-mention", "gpt-7"),
+            }),
+            mock.patch.object(
+                knowledge_domains, "discover_candidates",
+                return_value=[candidate],
+            ),
+        ):
+            discovered = providers["discover_candidates"](
+                {"context": context}, "2026-12-05",
+            )
+
+        self.assertEqual(len(discovered), 1)
+        self.assertEqual(discovered[0]["state"], "VALIDATED")
+        bound = context["candidate_contexts"][candidate["candidate_id"]]
+        self.assertEqual(
+            bound["observed_candidates"][index["id"]][
+                discovery.identity("model-mention", "gpt-7")
+            ],
+            ["model-mention", "gpt-7"],
+        )
+        canonical(bound["observed_candidates"])
+        self.assertEqual(bound["verified_evidence"], candidate["evidence"])
+        self.assertEqual(
+            bound["evidence_digest"],
+            hashlib.sha256(canonical(candidate["evidence"])).hexdigest(),
+        )
+        self.assertIn("source_context", bound)
+        self.assertIn(
+            candidate["provenance"]["source_snapshot"]["sha256"],
+            json.dumps(bound["source_context"]),
+        )
+        mismatched = json.loads(json.dumps(candidate))
+        mismatched["evidence"][0]["source_sha256"] = "0" * 64
+        with (
+            mock.patch.object(discovery, "load_indexes", return_value={index["id"]: index}),
+            mock.patch.object(discovery, "extract", return_value={}),
+            mock.patch.object(knowledge_domains, "discover_candidates", return_value=[mismatched]),
+        ):
+            self.assertEqual(
+                providers["discover_candidates"]({"context": context}, "2026-12-05"),
+                [],
+            )
+
+    def test_discovery_provider_binds_linked_document_as_separate_evidence(self):
+        endpoint_type = self.require_endpoint()
+        candidate = make_candidate()
+        index = {
+            "id": "fixture-index",
+            "url": "https://fixture.example/docs",
+            "format": "text",
+            "publisher": "Fixture",
+            "target": "codex",
+            "prefixes": ["/"],
+            "model_prefixes": ["gpt"],
+        }
+        linked_url = "https://fixture.example/docs/new-guide"
+        candidate["proposed"].update({
+            "index": index["id"],
+            "source_url": linked_url,
+            "source_id": "discovered-source",
+        })
+        context = make_context(candidate)
+        context["candidate_contexts"] = {}
+        index_text = (
+            "Require signed requests and reject unauthenticated access "
+            "in each workflow. Use least-privilege credentials and preserve "
+            "the established approval boundary."
+        )
+        linked_text = (
+            "A distinct official guide describes authenticated service calls, "
+            "scoped credentials, and request verification. "
+        ) * 3
+
+        def fetch(source, _hosts):
+            if source["url"] == index["url"]:
+                return index_text, "text", index["url"]
+            return linked_text, "text", source["url"]
+
+        endpoint = endpoint_type(
+            api=RecordingAPI({}), env={}, source_fetcher=fetch,
+        )
+        providers = knowledge_github.build_providers(endpoint, env={})
+
+        with (
+            mock.patch.object(discovery, "load_indexes", return_value={
+                index["id"]: index,
+            }),
+            mock.patch.object(discovery, "extract", return_value={}),
+            mock.patch.object(
+                knowledge_domains, "discover_candidates",
+                return_value=[candidate],
+            ),
+        ):
+            discovered = providers["discover_candidates"](
+                {"context": context}, "2026-12-05",
+            )
+
+        self.assertEqual(len(discovered), 1)
+        linked_evidence = next(
+            item for item in discovered[0]["evidence"]
+            if item["source_id"] == "discovered-source"
+        )
+        self.assertEqual(
+            linked_evidence["source_sha256"],
+            knowledge_github.compass.digest(
+                knowledge_github.compass.normalize(linked_text, "text"),
+            ),
+        )
+        bound = context["candidate_contexts"][candidate["candidate_id"]]
+        self.assertEqual(
+            bound["registration_snapshots"][linked_url]["normalized_content"],
+            knowledge_github.compass.normalize(linked_text, "text"),
+        )
+        self.assertIn("source_context", bound)
+
+    def test_evidence_provider_expands_only_from_current_trusted_snapshots(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        providers = knowledge_github.build_providers(endpoint, env={})
+        candidate = make_candidate()
+        context = make_context(candidate)
+        original_source = context["sources"][candidate["source_id"]]
+        context["source_context"] = [{
+            "source_id": candidate["source_id"],
+            "url": original_source["url"],
+            "publisher": original_source["publisher"],
+            "source_sha256": candidate["source_sha256"],
+            "complete": True,
+            "excerpt": (
+                "Require signed requests and reject unauthenticated access "
+                "in each workflow. Use least-privilege credentials and preserve "
+                "the established approval boundary."
+            ),
+            "preceding_context": "",
+            "following_context": "",
+            "excerpt_truncated": False,
+        }]
+        independent_content = (
+            "Independent guidance requires signed service requests and rejects "
+            "unauthenticated access."
+        )
+        independent_id = "independent-doc"
+        independent_url = "https://official.example/guide"
+        context["sources"][independent_id] = {
+            "id": independent_id,
+            "publisher": "Official",
+            "url": independent_url,
+            "target": candidate["target"],
+            "kind": "official",
+        }
+        context["source_snapshots"][independent_id] = {
+            "final_url": independent_url,
+            "normalized_content": independent_content,
+            "complete": True,
+            "sha256": hashlib.sha256(
+                independent_content.encode("utf-8"),
+            ).hexdigest(),
+        }
+        endpoint._pipeline_context = {
+            "context_digest": context["context_digest"],
+            "policy_identity": context["policy_identity"],
+            "candidate_contexts": {
+                candidate["candidate_id"]: context,
+            },
+        }
+        fetch_evidence = providers.get("fetch_evidence")
+        self.assertTrue(
+            callable(fetch_evidence),
+            "provider bundle must expose bounded evidence expansion",
+        )
+
+        expanded = fetch_evidence(
+            candidate, ["independent signed service requests"],
+        )
+
+        self.assertEqual(len(expanded["evidence"]), 2)
+        additional = expanded["evidence"][1]
+        self.assertEqual(additional["source_id"], independent_id)
+        locator = additional["locator"]
+        excerpt = independent_content[locator["start"]:locator["end"]]
+        self.assertEqual(
+            locator["excerpt_sha256"],
+            hashlib.sha256(excerpt.encode("utf-8")).hexdigest(),
+        )
+        self.assertEqual(
+            expanded["context"]["verified_evidence"],
+            expanded["evidence"],
+        )
+        self.assertEqual(
+            expanded["context"]["source_context"][1]["url"],
+            independent_url,
+        )
+        self.assertEqual(endpoint._api.calls, [])
+
+    def test_cli_manual_mode_does_not_initialize_live_adapter(self):
+        environment = dict(os.environ)
+        environment["KNOWLEDGE_PIPELINE_MODE"] = "manual"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(Path(knowledge_github.__file__)),
+                "--stage",
+                "maintenance",
+            ],
+            cwd=Path(knowledge_github.__file__).resolve().parent,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), '{"status": "DISABLED"}')
+        self.assertEqual(
+            json.loads(result.stdout), {"status": "DISABLED"},
+        )
+
+    def test_curate_snapshot_failure_retains_handoff_and_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            handoff = root / "agent-compass-knowledge-101-2.json"
+            handoff.write_text("pending", encoding="utf-8")
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": temporary,
+            }
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint),
+                mock.patch.object(knowledge_github.knowledge_state, "GitStateBackend"),
+                mock.patch.object(knowledge_github, "build_providers", return_value={}),
+                mock.patch.object(knowledge_github.knowledge_pipeline, "run",
+                                  return_value={"status": "SNAPSHOT_UNAVAILABLE"}),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = knowledge_github.main(["--stage", "curate"])
+            self.assertNotEqual(result, 0)
+            self.assertEqual(handoff.read_text(encoding="utf-8"), "pending")
+
+    def test_cli_maintenance_stage_writes_candidate_context_handoff(self):
+        candidate = make_candidate()
+        base_context = make_shared_context()
+        binding = make_context(candidate)
+        reobserved = json.loads(json.dumps(candidate))
+        reobserved["provenance"]["checked_at"] = "2026-12-05T00:00:00Z"
+        binding["candidate_revision_digest"] = revision_digest(reobserved)
+        binding["candidate_reobservation_digest"] = knowledge_pipeline._reobservation_digest(reobserved)
+        for field in (
+            "context_digest", "policy_identity", "master_sha",
+            "workflow_blob_sha", "control_epoch",
+        ):
+            binding[field] = base_context[field]
+        source_row = binding["sources"][candidate["source_id"]]
+        binding["source_context"] = [{
+            "source_id": candidate["source_id"],
+            "url": source_row["url"],
+            "publisher": source_row["publisher"],
+            "source_sha256": candidate["source_sha256"],
+            "complete": True,
+            "excerpt": (
+                "Require signed requests and reject unauthenticated access "
+                "in each workflow. Use least-privilege credentials and preserve "
+                "the established approval boundary."
+            ),
+            "preceding_context": "",
+            "following_context": "",
+            "excerpt_truncated": False,
+        }]
+        runtime = {"run_id": 101, "run_attempt": 2}
+        endpoint = mock.Mock()
+        endpoint.root = None
+        endpoint.runtime_context.return_value = runtime
+        endpoint._pipeline_context = None
+        store = mock.Mock()
+        store.load.return_value = (
+            "a" * 40,
+            {"candidates": {candidate["candidate_id"]: candidate}},
+        )
+        pipeline_result = {"status": "MAINTENANCE_STAGED"}
+        environment = {
+            "KNOWLEDGE_PIPELINE_MODE": "assisted",
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "2",
+        }
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary) / "checkout"
+            runner_temp = Path(temporary) / "runner-temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            environment["RUNNER_TEMP"] = str(runner_temp)
+            endpoint.root = checkout
+
+            def run_pipeline(*args, **kwargs):
+                endpoint._pipeline_context = {
+                    **base_context,
+                    "candidate_contexts": {
+                        candidate["candidate_id"]: binding,
+                    },
+                }
+                self.assertEqual(kwargs.get("stage"), "maintenance")
+                return pipeline_result
+
+            with (
+                mock.patch.dict(os.environ, environment, clear=False),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint",
+                    return_value=endpoint,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_state, "GitStateBackend",
+                    return_value=store,
+                ),
+                mock.patch.object(
+                    knowledge_github, "build_providers", return_value={},
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline, "run",
+                    side_effect=run_pipeline,
+                ),
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "maintenance"])
+
+            self.assertEqual(result, 0, output.getvalue())
+            self.assertEqual(json.loads(output.getvalue()), pipeline_result)
+            handoff_path = (
+                runner_temp / "agent-compass-knowledge-101-2.json"
+            )
+            restored = knowledge_github._read_candidate_handoff(
+                handoff_path, base_context, runtime,
+            )
+            self.assertEqual(
+                restored.get(candidate["candidate_id"]),
+                binding,
+            )
+
+    def test_candidate_handoff_is_temp_scoped_and_bound_to_exact_run(self):
+        path_for = getattr(
+            knowledge_github, "_candidate_handoff_path", None,
+        )
+        write_handoff = getattr(
+            knowledge_github, "_write_candidate_handoff", None,
+        )
+        read_handoff = getattr(
+            knowledge_github, "_read_candidate_handoff", None,
+        )
+        self.assertTrue(
+            all(callable(value) for value in (
+                path_for, write_handoff, read_handoff,
+            )),
+            "the adapter must provide its run-bound candidate handoff",
+        )
+        candidate = make_candidate()
+        context = make_context(candidate)
+        context.update(make_shared_context())
+        binding = make_context(candidate)
+        binding.update({
+            "source_context": [{
+                "source_id": candidate["source_id"],
+                "url": context["sources"][candidate["source_id"]]["url"],
+                "source_sha256": candidate["source_sha256"],
+                "complete": True,
+                "excerpt": (
+                    "Require signed requests and reject unauthenticated access "
+                    "in each workflow. Use least-privilege credentials and preserve "
+                    "the established approval boundary."
+                ),
+                "preceding_context": "",
+                "following_context": "",
+                "excerpt_truncated": False,
+            }],
+            "registration_snapshots": {},
+            "current_records": {},
+            "omissions": [],
+            "conflicts": [],
+            "evidence_qualifiers": [],
+        })
+        payload = {
+            "schema_version": 1,
+            "repository": knowledge_github.REPOSITORY,
+            "run_id": 101,
+            "run_attempt": 2,
+            "master_sha": context["master_sha"],
+            "workflow_blob_sha": context["workflow_blob_sha"],
+            "control_epoch": context["control_epoch"],
+            "context_digest": context["context_digest"],
+            "policy_identity": context["policy_identity"],
+            "candidate_contexts": {candidate["candidate_id"]: binding},
+        }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "checkout"
+            runner_temp = Path(temporary) / "runner-temp"
+            root.mkdir()
+            runner_temp.mkdir()
+            path = path_for(
+                {
+                    "RUNNER_TEMP": str(runner_temp),
+                    "GITHUB_RUN_ID": "101",
+                    "GITHUB_RUN_ATTEMPT": "2",
+                },
+                root,
+            )
+            self.assertEqual(path.parent, runner_temp)
+            write_handoff(path, payload)
+            restored = read_handoff(
+                path, context, {"run_id": 101, "run_attempt": 2},
+            )
+
+            self.assertEqual(
+                restored[candidate["candidate_id"]]["source_context"],
+                binding["source_context"],
+            )
+            oversized = json.loads(json.dumps(payload))
+            oversized["candidate_contexts"] = {
+                "0" * 64: {**binding, "padding": "x" * 16000},
+                "f" * 64: binding,
+            }
+            single = {**payload, "candidate_contexts": {"f" * 64: binding}}
+            capacity = len(canonical(single, max_text_chars=knowledge_github.compass.MAX_BYTES)) + 100
+            with mock.patch.object(knowledge_github, "_HANDOFF_MAX_BYTES", capacity):
+                fitted = knowledge_github._fit_handoff_payload(oversized)
+                self.assertEqual(set(fitted["candidate_contexts"]), {"f" * 64})
+                write_handoff(path, fitted)
+                self.assertEqual(
+                    set(read_handoff(path, context, {"run_id": 101, "run_attempt": 2})),
+                    {"f" * 64},
+                )
+            long_payload = json.loads(json.dumps(payload))
+            long_binding = long_payload["candidate_contexts"][candidate["candidate_id"]]
+            snapshot = long_binding["source_snapshots"][candidate["source_id"]]
+            snapshot["normalized_content"] += "x" * 20000
+            digest = knowledge_github.compass.digest(snapshot["normalized_content"])
+            snapshot["sha256"] = digest
+            long_binding["verified_evidence"][0]["source_sha256"] = digest
+            long_binding["source_context"][0]["source_sha256"] = digest
+            long_binding["evidence_digest"] = hashlib.sha256(
+                canonical(long_binding["verified_evidence"]),
+            ).hexdigest()
+            write_handoff(path, long_payload)
+            restored_long = read_handoff(
+                path, context, {"run_id": 101, "run_attempt": 2},
+            )
+            self.assertEqual(
+                restored_long[candidate["candidate_id"]]["source_snapshots"][
+                    candidate["source_id"]
+                ]["normalized_content"],
+                snapshot["normalized_content"],
+            )
+            snapshot["normalized_content"] += "tampered"
+            write_handoff(path, long_payload)
+            with self.assertRaisesRegex(ValueError, "handoff_candidate_snapshot"):
+                read_handoff(path, context, {"run_id": 101, "run_attempt": 2})
+            write_handoff(path, payload)
+            with self.assertRaisesRegex(ValueError, "handoff_identity"):
+                read_handoff(
+                    path, context, {"run_id": 101, "run_attempt": 3},
+                )
+            malformed = json.loads(json.dumps(payload))
+            bad_binding = malformed["candidate_contexts"][candidate["candidate_id"]]
+            bad_binding["verified_evidence"][0]["source_id"] = []
+            bad_binding["source_context"][0]["source_id"] = []
+            bad_binding["evidence_digest"] = hashlib.sha256(
+                canonical(bad_binding["verified_evidence"]),
+            ).hexdigest()
+            write_handoff(path, malformed)
+            with self.assertRaises(ValueError):
+                read_handoff(path, context, {"run_id": 101, "run_attempt": 2})
+
+            inside_temp = root / "runner-temp"
+            inside_temp.mkdir()
+            with self.assertRaisesRegex(ValueError, "handoff_path_in_checkout"):
+                path_for(
+                    {
+                        "RUNNER_TEMP": str(inside_temp),
+                        "GITHUB_RUN_ID": "101",
+                        "GITHUB_RUN_ATTEMPT": "2",
+                    },
+                    root,
+                )
+
+    def test_source_fetch_normalizes_trusted_document_and_reports_hash_change(self):
+        endpoint_type = self.require_endpoint()
+        fetched_content = "<html><main><h1>Updated source</h1><p>" + ("evidence " * 20) + "</p></main></html>"
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            source_fetcher=lambda source, hosts: (
+                fetched_content, "html", source["url"],
+            ),
+        )
+
+        result = endpoint.fetch_source(
+            {
+                "id": "official-guide",
+                "url": "https://docs.example.org/guide",
+                "content_sha256": "0" * 64,
+            },
+            "2026-12-06",
+        )
+
+        normalized = "Updated source\n" + " ".join(["evidence"] * 20)
+        self.assertEqual(result, {
+            "status": "VERIFIED_CHANGED",
+            "normalized_content": normalized,
+            "sha256": hashlib.sha256(normalized.encode("utf-8")).hexdigest(),
+            "final_url": "https://docs.example.org/guide",
+            "complete": True,
+            "error": None,
+        })
+
+    def test_validation_authority_binds_exact_successful_pull_request_run(self):
+        endpoint_type = self.require_endpoint()
+        batch_id = "c" * 64
+        base, head = "a" * 40, "b" * 40
+        branch = f"knowledge-batches/{batch_id}"
+        workflow_id, run_id, attempt, job_id = 123, 501, 2, 808
+        run_path = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?event=pull_request&branch=knowledge-batches%2F{batch_id}"
+            f"&head_sha={head}"
+            "&per_page=100&page=1"
+        )
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/validate.yml",
+            "head_branch": branch,
+            "head_sha": head,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": attempt,
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "pull_requests": [{
+                "number": 71,
+                "head": {"ref": branch, "sha": head},
+                "base": {"ref": "master", "sha": base},
+            }],
+        }
+        jobs_path = (
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/"
+            f"{attempt}/jobs?per_page=100&page=1"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/validate.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/validate.yml",
+            },
+            run_path: {"total_count": 1, "workflow_runs": [run]},
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": run,
+            jobs_path: {
+                "total_count": 1,
+                "jobs": [{
+                    "id": job_id,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "success",
+                }],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint._git_blob = mock.Mock(return_value="d" * 40)
+        endpoint._pull_for_batch = mock.Mock(return_value={
+            "number": 71,
+            "state": "open",
+            "draft": False,
+            "head": {
+                "ref": branch,
+                "sha": head,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+            "base": {
+                "ref": "master",
+                "sha": base,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+        })
+        receipt_authority = {
+            "repository": "yohi/agent-compass",
+            "issue_number": 17,
+            "workflow_id": 900,
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "workflow_blob_sha": "d" * 40,
+            "job_name": "curate",
+            "owner_login": "yohi",
+            "bot_login": "github-actions[bot]",
+            "bot_id": 41898282,
+            "github_app_id": 15368,
+            "github_app_slug": "github-actions",
+            "control_epoch": 1,
+            "master_sha": base,
+        }
+
+        with (
+            mock.patch.object(
+                endpoint, "receipt_authority", return_value=receipt_authority,
+            ),
+            mock.patch.object(
+                endpoint, "current_ref", side_effect=[base, head],
+            ),
+        ):
+            authority = endpoint.validation_authority({
+                "batch_id": batch_id,
+                "base": base,
+                "control_epoch": 1,
+            })
+
+        self.assertEqual(authority, {
+            "receipt": receipt_authority,
+            "validation": {
+                "repository": "yohi/agent-compass",
+                "workflow_path": ".github/workflows/validate.yml",
+                "workflow_blob_sha": "d" * 40,
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "job_id": job_id,
+                "control_epoch": 1,
+                "master_sha": base,
+            },
+        })
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+
+        run["head_sha"] = "f" * 40
+        with mock.patch.object(
+            endpoint, "receipt_authority", return_value=receipt_authority,
+        ):
+            self.assertIsNone(endpoint.validation_authority({
+                "batch_id": batch_id,
+                "base": base,
+                "control_epoch": 1,
+            }))
+
+    def test_current_control_epoch_reads_the_live_control_epoch(self):
+        endpoint_type = self.require_endpoint()
+        endpoint = endpoint_type(api=RecordingAPI({}), env={})
+
+        with mock.patch(
+            "knowledge_pipeline.load_live_control",
+            return_value={"epoch": 9},
+        ):
+            epoch = endpoint.current_control_epoch()
+
+        self.assertEqual(epoch, 9)
+
+    def test_validation_snapshot_binds_protection_checks_tree_and_context(self):
+        endpoint_type = self.require_endpoint()
+        base, head = "a" * 40, "b" * 40
+        batch_id, files, expected_tree = receipt_batch_files(base)
+        receipt = json.loads(files[f"adoptions/{batch_id}.json"])
+        branch = f"knowledge-batches/{batch_id}"
+        pull = {
+            "number": 71,
+            "state": "open",
+            "draft": False,
+            "head": {
+                "ref": branch,
+                "sha": head,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+            "base": {
+                "ref": "master",
+                "sha": base,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+        }
+        workflow_id, run_id, attempt, job_id = 123, 501, 2, 808
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/validate.yml",
+            "head_branch": branch,
+            "head_sha": head,
+            "event": "pull_request",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": attempt,
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "pull_requests": [{
+                "number": 71,
+                "head": {"ref": branch, "sha": head},
+                "base": {"ref": "master", "sha": base},
+            }],
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/validate.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/validate.yml",
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": run,
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/"
+            f"{attempt}/jobs?per_page=100&page=1": {
+                "total_count": 1,
+                "jobs": [{
+                    "id": job_id,
+                    "name": "test",
+                    "status": "completed",
+                    "conclusion": "success",
+                }],
+            },
+            "repos/yohi/agent-compass/pulls/71": pull,
+            "repos/yohi/agent-compass/branches/master/protection": {
+                "required_status_checks": {
+                    "contexts": ["test"],
+                    "checks": [],
+                },
+            },
+            f"repos/yohi/agent-compass/commits/{head}/check-runs"
+            "?per_page=100&page=1": {
+                "total_count": 1,
+                "check_runs": [{
+                    "name": "test",
+                    "head_sha": head,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"id": 15368},
+                }],
+            },
+            f"repos/yohi/agent-compass/commits/{head}/status": {
+                "sha": head,
+                "state": "success",
+                "total_count": 0,
+                "statuses": [],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        binding = make_context(receipt["items"][0]["candidate"])
+        binding.update({
+            "master_sha": base,
+            "workflow_blob_sha": "7" * 40,
+            "control_epoch": 1,
+            "policy_identity": receipt["policy_identity"],
+        })
+        shared = make_shared_context(
+            context_digest=binding["context_digest"],
+            policy_identity=receipt["policy_identity"],
+            master_sha=base,
+            control_epoch=1,
+        )
+        shared["source_snapshots"] = binding["source_snapshots"]
+        shared["candidate_contexts"] = {
+            receipt["items"][0]["candidate_id"]: binding,
+        }
+        state = {
+            "batches": {
+                batch_id: {
+                    "status": "PREPARED",
+                    "base": base,
+                    "branch": branch,
+                    "head": head,
+                    "pr_number": 71,
+                    "expected_tree": expected_tree,
+                    "policy_identity": receipt["policy_identity"],
+                    "control_epoch": 1,
+                },
+            },
+            "candidates": {
+                receipt["items"][0]["candidate_id"]: {
+                    **receipt["items"][0]["candidate"],
+                    "state": "BATCHED",
+                },
+            },
+        }
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("c" * 40, state)
+        endpoint._pipeline_context = shared
+        endpoint._pull_for_batch = mock.Mock(return_value=pull)
+        endpoint.read_batch = mock.Mock(return_value={
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": head,
+            "pr_number": 71,
+            "expected_tree": expected_tree,
+            "files": files,
+        })
+        endpoint.current_control_epoch = mock.Mock(return_value=1)
+        endpoint.current_ref = mock.Mock(
+            side_effect=lambda ref: base if ref == "master" else head,
+        )
+        base_tree = {"README.md": ("100644", "blob", "1" * 40)}
+        head_tree = dict(base_tree)
+        head_tree.update({
+            path: (
+                "100644", "blob",
+                knowledge_batch.auto_adoption.blob_id(content),
+            )
+            for path, content in files.items()
+        })
+        endpoint._git_tree_entries = mock.Mock(
+            side_effect=[base_tree, head_tree],
+        )
+        endpoint._git_blob = mock.Mock(return_value="d" * 40)
+        authority = {
+            "receipt": {
+                "repository": "yohi/agent-compass",
+                "issue_number": 17,
+                "workflow_id": 900,
+                "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+                "workflow_blob_sha": "e" * 40,
+                "job_name": "curate",
+                "owner_login": "yohi",
+                "bot_login": "github-actions[bot]",
+                "bot_id": 41898282,
+                "github_app_id": 15368,
+                "github_app_slug": "github-actions",
+                "control_epoch": 1,
+                "master_sha": base,
+            },
+            "validation": {
+                "repository": "yohi/agent-compass",
+                "workflow_path": ".github/workflows/validate.yml",
+                "workflow_blob_sha": "d" * 40,
+                "run_id": run_id,
+                "run_attempt": attempt,
+                "job_id": job_id,
+                "control_epoch": 1,
+                "master_sha": base,
+            },
+        }
+
+        snapshot = endpoint.validation_snapshot(
+            batch_id, base, head, (authority["receipt"], authority["validation"]),
+        )
+
+        self.assertEqual(snapshot["tree"], files)
+        self.assertEqual(snapshot["checks"], {
+            "head_sha": head,
+            "required": ["test"],
+            "runs": {"test": {"head_sha": head, "conclusion": "success"}},
+        })
+        self.assertEqual(snapshot["run"]["event"], "pull_request")
+        self.assertEqual(snapshot["run"]["branch"], branch)
+        self.assertEqual(
+            snapshot["contexts"][receipt["items"][0]["candidate_id"]]
+            ["candidate_state"],
+            "BATCHED",
+        )
+        plan = receipt_batch_plan(base)
+        candidate = plan["items"][0]["candidate"]
+        decision = make_curator_result(candidate, binding)["decision"]
+        endpoint._git_tree_entries.side_effect = [base_tree, head_tree] * 2
+        with mock.patch.object(knowledge_batch, "authenticate_receipt", return_value=decision):
+            validated = knowledge_batch.validate_batch(plan, base, head, endpoint, authority)
+        self.assertTrue(validated["valid"])
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+        api.responses["repos/yohi/agent-compass/pulls/71"] = []
+        with self.assertRaisesRegex(ValueError, "github_validation_pull_identity"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses["repos/yohi/agent-compass/pulls/71"] = pull
+        files[f"adoptions/{batch_id}.json"] = "[]\n"
+        endpoint._git_tree_entries.side_effect = [base_tree, head_tree]
+        with self.assertRaisesRegex(ValueError, "github_validation_receipt_identity"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
+
+    def test_merge_batch_uses_exact_validated_head_and_normal_merge(self):
+        endpoint_type = self.require_endpoint()
+        base, head = "a" * 40, "b" * 40
+        batch_id, files, expected_tree = receipt_batch_files(base)
+        receipt = json.loads(files[f"adoptions/{batch_id}.json"])
+        branch = f"knowledge-batches/{batch_id}"
+        validation = {
+            "valid": True,
+            "status": "VALIDATED",
+            "batch_id": batch_id,
+            "base": base,
+            "head": head,
+            "branch": branch,
+            "expected_tree": expected_tree,
+            "record_digests": receipt["record_digests"],
+        }
+        receipt_authority = {
+            "repository": "yohi/agent-compass",
+            "issue_number": 17,
+            "workflow_id": 900,
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "workflow_blob_sha": "e" * 40,
+            "job_name": "curate",
+            "owner_login": "yohi",
+            "bot_login": "github-actions[bot]",
+            "bot_id": 41898282,
+            "github_app_id": 15368,
+            "github_app_slug": "github-actions",
+            "control_epoch": 1,
+            "master_sha": base,
+        }
+        validation_authority = {
+            "repository": "yohi/agent-compass",
+            "workflow_path": ".github/workflows/validate.yml",
+            "workflow_blob_sha": "d" * 40,
+            "run_id": 501,
+            "run_attempt": 1,
+            "job_id": 808,
+            "control_epoch": 1,
+            "master_sha": base,
+        }
+        pull = {
+            "number": 71,
+            "state": "open",
+            "draft": False,
+            "head": {
+                "ref": branch,
+                "sha": head,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+            "base": {
+                "ref": "master",
+                "sha": base,
+                "repo": {"full_name": "yohi/agent-compass"},
+            },
+        }
+        merge_sha = "c" * 40
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/pulls/71/merge": {
+                "sha": merge_sha,
+                "merged": True,
+                "message": "Pull Request successfully merged",
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {
+                batch_id: {
+                    "status": "PREPARED",
+                    "base": base,
+                    "branch": branch,
+                    "head": head,
+                    "pr_number": 71,
+                    "expected_tree": expected_tree,
+                    "file_digests": receipt["file_digests"],
+                    "record_digests": receipt["record_digests"],
+                    "policy_identity": receipt["policy_identity"],
+                    "control_epoch": 1,
+                },
+            },
+        })
+        endpoint._validation_authorities[batch_id] = {
+            "receipt": receipt_authority,
+            "validation": validation_authority,
+        }
+        endpoint._pull_for_batch = mock.Mock(return_value=pull)
+        endpoint.read_batch = mock.Mock(return_value={
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": head,
+            "pr_number": 71,
+            "expected_tree": expected_tree,
+            "files": files,
+        })
+        endpoint.validation_snapshot = mock.Mock(return_value={
+            "base": base,
+            "head": head,
+            "branch": branch,
+            "protected": True,
+        })
+        endpoint.current_control_epoch = mock.Mock(return_value=1)
+        endpoint.current_ref = mock.Mock(
+            side_effect=[base, head, base, head],
+        )
+
+        result = endpoint.merge_batch(batch_id, base, head, validation)
+
+        self.assertEqual(result, {"merged": True, "merge_sha": merge_sha})
+        self.assertEqual(api.calls, [
+            (
+                "PUT",
+                "repos/yohi/agent-compass/pulls/71/merge",
+                {"sha": head, "merge_method": "merge"},
+            ),
+        ])
+
+    def test_merge_batch_rejects_validation_tree_mismatch_before_write(self):
+        endpoint_type = self.require_endpoint()
+        base, head = "a" * 40, "b" * 40
+        batch_id, files, expected_tree = receipt_batch_files(base)
+        receipt = json.loads(files[f"adoptions/{batch_id}.json"])
+        endpoint = endpoint_type(api=RecordingAPI({}), env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {
+                batch_id: {
+                    "status": "PREPARED",
+                    "base": base,
+                    "branch": f"knowledge-batches/{batch_id}",
+                    "head": head,
+                    "pr_number": 71,
+                    "expected_tree": expected_tree,
+                    "file_digests": receipt["file_digests"],
+                    "record_digests": receipt["record_digests"],
+                    "policy_identity": receipt["policy_identity"],
+                    "control_epoch": 1,
+                },
+            },
+        })
+        endpoint._validation_authorities[batch_id] = {
+            "receipt": {
+                "repository": "yohi/agent-compass",
+                "issue_number": 17,
+                "workflow_id": 900,
+                "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+                "workflow_blob_sha": "e" * 40,
+                "job_name": "curate",
+                "owner_login": "yohi",
+                "bot_login": "github-actions[bot]",
+                "bot_id": 41898282,
+                "github_app_id": 15368,
+                "github_app_slug": "github-actions",
+                "control_epoch": 1,
+                "master_sha": base,
+            },
+            "validation": {
+                "repository": "yohi/agent-compass",
+                "workflow_path": ".github/workflows/validate.yml",
+                "workflow_blob_sha": "d" * 40,
+                "run_id": 501,
+                "run_attempt": 1,
+                "job_id": 808,
+                "control_epoch": 1,
+                "master_sha": base,
+            },
+        }
+        endpoint._pull_for_batch = mock.Mock()
+        endpoint.read_batch = mock.Mock()
+        endpoint.validation_snapshot = mock.Mock()
+        invalid = {
+            "valid": True,
+            "status": "VALIDATED",
+            "batch_id": batch_id,
+            "base": base,
+            "head": head,
+            "branch": f"knowledge-batches/{batch_id}",
+            "expected_tree": "0" * 64,
+            "record_digests": receipt["record_digests"],
+        }
+
+        with self.assertRaisesRegex(ValueError, "github_merge"):
+            endpoint.merge_batch(batch_id, base, head, invalid)
+
+        endpoint._pull_for_batch.assert_not_called()
+        endpoint.read_batch.assert_not_called()
+        endpoint.validation_snapshot.assert_not_called()
+        self.assertEqual(endpoint._api.calls, [])
+
+    def test_canonical_merge_proves_exact_first_parent_batch_tree(self):
+        endpoint_type = self.require_endpoint()
+        base, head, merge_sha = "a" * 40, "b" * 40, "c" * 40
+        batch_id, files, expected_tree = receipt_batch_files(base)
+        receipt_path = f"adoptions/{batch_id}.json"
+        receipt = json.loads(files[receipt_path])
+        file_digests = {
+            path: hashlib.sha256(content.encode("utf-8")).hexdigest()
+            for path, content in files.items()
+        }
+        record_digests = receipt["record_digests"]
+        base_tree = {"README.md": ("100644", "blob", "1" * 40)}
+        content_by_blob = {}
+        merge_tree = dict(base_tree)
+        for path, content in files.items():
+            blob = knowledge_batch.auto_adoption.blob_id(content)
+            merge_tree[path] = ("100644", "blob", blob)
+            content_by_blob[blob] = content.encode("utf-8")
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/git/commits/{merge_sha}": {
+                "sha": merge_sha,
+                "tree": {"sha": "2" * 40},
+                "parents": [{"sha": base}, {"sha": head}],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {
+                batch_id: {
+                    "batch_id": batch_id,
+                    "status": "PREPARED",
+                    "base": base,
+                    "branch": f"knowledge-batches/{batch_id}",
+                    "head": head,
+                    "expected_tree": expected_tree,
+                    "file_digests": file_digests,
+                    "record_digests": record_digests,
+                    "policy_identity": receipt["policy_identity"],
+                    "control_epoch": receipt["control_epoch"],
+                    "receipt_path": receipt_path,
+                },
+            },
+        })
+        endpoint.current_ref = mock.Mock(side_effect=[merge_sha, merge_sha])
+        endpoint._git_tree_entries = mock.Mock(
+            side_effect=[merge_tree, base_tree],
+        )
+        endpoint._git_blob_bytes = mock.Mock(
+            side_effect=lambda blob: content_by_blob[blob],
+        )
+
+        proof = endpoint.canonical_merge(batch_id)
+
+        self.assertEqual(proof, {
+            "status": "MERGED",
+            "ancestor": True,
+            "base": base,
+            "batch_id": batch_id,
+            "tree_digest": expected_tree,
+            "receipt_digest": file_digests[receipt_path],
+            "record_digests": record_digests,
+            "merge_sha": merge_sha,
+        })
+        self.assertEqual(
+            [method for method, _path, _payload in api.calls],
+            ["GET"],
+        )
+
+    def test_expected_publication_manifest_uses_pinned_date_across_utc_midnight(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "e" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": None,
+        }
+        workflow_id, run_id = 44, 909
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "created_at": "2026-12-06T00:01:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1": {
+                "total_count": 1,
+                "workflow_runs": [run],
+            },
+        })
+        manifest = (
+            b'{"schema_version":1,"base_url":"https://yohi.github.io/'
+            b'agent-compass/","files":{}}'
+        )
+        builder = mock.Mock(return_value=manifest)
+        endpoint = endpoint_type(
+            api=api, env={}, publication_builder=builder,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+
+        self.assertEqual(
+            endpoint.publication_build_date(batch_id, merge_sha),
+            "2026-12-05",
+        )
+        manifest_sha = endpoint.expected_publication_manifest(
+            batch_id, merge_sha,
+        )
+
+        self.assertEqual(
+            manifest_sha, hashlib.sha256(manifest).hexdigest(),
+        )
+        builder.assert_called_once_with(merge_sha, "2026-12-05")
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+
+        row.pop("publication_dispatch")
+        endpoint._publication_manifests.clear()
+        self.assertEqual(
+            endpoint.publication_build_date(batch_id, merge_sha),
+            "2026-12-06",
+        )
+        endpoint.expected_publication_manifest(batch_id, merge_sha)
+        self.assertEqual(
+            builder.call_args_list[-1].args,
+            (merge_sha, "2026-12-06"),
+        )
+        row["status"] = "PUBLISHED"
+        row["published_build_date"] = "2026-12-05"
+        row["publication_manifest_sha256"] = manifest_sha
+        self.assertEqual(
+            endpoint.publication_build_date(batch_id, merge_sha), "2026-12-05",
+        )
+
+    def test_verify_publication_uses_persisted_dispatch_run_and_date(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/","files":{}}'
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": manifest_sha,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": 909,
+        }
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            portal_verifier=lambda expected: expected == manifest,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=manifest_sha,
+        )
+        endpoint._publication_manifests[(batch_id, merge_sha)] = {
+            "bytes": manifest,
+            "run_id": None,
+            "build_date": "2026-12-05",
+        }
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "SUCCESS",
+            "run_id": 909,
+            "run_attempt": 1,
+        })
+
+        observed = endpoint.verify_publication(batch_id)
+
+        self.assertEqual(observed, {
+            "manifest_sha256": manifest_sha, "run_id": 909, "run_attempt": 1,
+        })
+        endpoint.expected_publication_manifest.assert_called_once_with(
+            batch_id, merge_sha, build_date="2026-12-05",
+        )
+        endpoint._pages_run_status.assert_called_once_with(
+            merge_sha, run_id=909, expected_event="workflow_dispatch",
+        )
+
+    def test_verify_publication_rejects_push_run_for_dispatch_intent(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, _proof = publication_batch_fixture(base, merge_sha)
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/","files":{}}'
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        run_id, workflow_id = 808, 44
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": manifest_sha,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": run_id,
+        }
+        push_run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": push_run,
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/1"
+            "/jobs?per_page=100&page=1": {
+                "total_count": 0,
+                "jobs": [],
+            },
+        })
+        endpoint = endpoint_type(
+            api=api, env={}, portal_verifier=lambda _expected: True,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=manifest_sha,
+        )
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint.verify_publication(batch_id)
+
+    def test_verify_publication_ignores_old_push_failure_for_new_intent(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "e" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": None,
+        }
+        workflow_id, run_id = 44, 808
+        push_run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        run_prefix = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs?"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            run_prefix
+            + f"branch=master&head_sha={merge_sha}&per_page=100&page=1": {
+                "total_count": 1,
+                "workflow_runs": [push_run],
+            },
+            run_prefix
+            + f"branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            + "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": push_run,
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value="e" * 64,
+        )
+
+        observed = endpoint.verify_publication(batch_id)
+
+        self.assertEqual(observed, {"status": "NOT_FOUND"})
+        self.assertFalse(any(
+            path == f"repos/yohi/agent-compass/actions/runs/{run_id}"
+            for method, path, _body in api.calls
+            if method == "GET"
+        ))
+
+    def test_publication_dispatch_attempt_counts_exact_existing_dispatches(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        workflow_id, run_id = 44, 909
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        dispatch_runs_path = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            dispatch_runs_path: {
+                "total_count": 1,
+                "workflow_runs": [run],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+
+        self.assertEqual(
+            endpoint.publication_dispatch_attempt(batch_id, merge_sha),
+            2,
+        )
+        self.assertEqual(
+            endpoint._pages_dispatch_run_status(merge_sha, 2),
+            {"status": "NOT_FOUND"},
+        )
+        api.responses[dispatch_runs_path] = {
+            "total_count": 0,
+            "workflow_runs": [],
+        }
+        self.assertEqual(
+            endpoint.publication_dispatch_attempt(batch_id, merge_sha),
+            1,
+        )
+
+    def test_verify_publication_requires_successful_pages_run_and_exact_manifest(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/"}'
+        manifest_sha = hashlib.sha256(manifest).hexdigest()
+        row["status"] = "PUBLISHED"
+        row["publication_manifest_sha256"] = manifest_sha
+        row["published_build_date"] = "2026-12-05"
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            portal_verifier=lambda expected: expected == manifest,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=manifest_sha,
+        )
+        endpoint._publication_manifests[(batch_id, merge_sha)] = {
+            "bytes": manifest,
+            "run_id": 909,
+            "build_date": "2026-12-05",
+        }
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "SUCCESS",
+            "run_id": 909,
+            "run_attempt": 2,
+        })
+
+        observed = endpoint.verify_publication(batch_id)
+
+        self.assertEqual(observed, {
+            "manifest_sha256": manifest_sha, "run_id": 909, "run_attempt": 2,
+        })
+        endpoint.expected_publication_manifest.assert_called_once_with(
+            batch_id, merge_sha, build_date="2026-12-05",
+        )
+        row["published_run_id"] = 909
+        row["published_run_attempt"] = 2
+        endpoint.verify_publication(batch_id)
+        endpoint._pages_run_status.assert_called_with(
+            merge_sha, run_id=909, expected_attempt=2,
+        )
+        endpoint._publication_manifests[(batch_id, merge_sha)]["bytes"] = b"wrong"
+        self.assertEqual(endpoint.verify_publication(batch_id), {"status": "IN_PROGRESS"})
+        endpoint._publication_manifests[(batch_id, merge_sha)]["bytes"] = manifest
+
+        endpoint._portal_verifier = lambda _expected: False
+        self.assertEqual(
+            endpoint.verify_publication(batch_id),
+            {"status": "OUTDATED"},
+        )
+        endpoint._portal_verifier = mock.Mock(side_effect=OSError("temporary failure"))
+        self.assertEqual(
+            endpoint.verify_publication(batch_id),
+            {"status": "IN_PROGRESS"},
+        )
+        import check_portal
+        endpoint._portal_verifier = None
+        with mock.patch.object(check_portal, "verify",
+                               side_effect=check_portal.PublishedManifestMismatch("different")):
+            self.assertEqual(endpoint.verify_publication(batch_id), {"status": "OUTDATED"})
+        with mock.patch.object(check_portal, "verify", side_effect=OSError("offline")):
+            self.assertEqual(endpoint.verify_publication(batch_id), {"status": "IN_PROGRESS"})
+
+    def test_pages_run_status_binds_exact_commit_attempt_and_deploy_job(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        workflow_id, run_id = 44, 909
+        run = {
+            "id": run_id,
+            "workflow_id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "success",
+            "run_attempt": 2,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1": {
+                "total_count": 1,
+                "workflow_runs": [run],
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": run,
+            f"repos/yohi/agent-compass/actions/runs/{run_id}/attempts/2"
+            "/jobs?per_page=100&page=1": {
+                "total_count": 2,
+                "jobs": [
+                    {
+                        "id": 1,
+                        "name": "build",
+                        "status": "completed",
+                        "conclusion": "success",
+                    },
+                    {
+                        "id": 2,
+                        "name": "deploy",
+                        "status": "completed",
+                        "conclusion": "success",
+                    },
+                ],
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        self.assertEqual(endpoint._pages_run_status(merge_sha), {
+            "status": "SUCCESS",
+            "run_id": run_id,
+            "run_attempt": 2,
+        })
+        self.assertEqual(endpoint._pages_run_status(
+            merge_sha, run_id=run_id,
+        ), {
+            "status": "SUCCESS",
+            "run_id": run_id,
+            "run_attempt": 2,
+        })
+
+        run["head_sha"] = "f" * 40
+        with self.assertRaisesRegex(ValueError, "github_pages_run_identity"):
+            endpoint._pages_run_status(merge_sha)
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint._pages_run_status(merge_sha, run_id=run_id)
+
+    def test_pages_run_status_returns_not_found_for_unindexed_direct_run_id(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha, workflow_id, run_id = "c" * 40, 44, 909
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}":
+                knowledge_github.GitHubAPIError(404),
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        self.assertEqual(
+            endpoint._pages_run_status(merge_sha, run_id=run_id),
+            {"status": "NOT_FOUND", "run_id": run_id},
+        )
+        self.assertEqual(
+            [path for method, path, _ in api.calls if method == "GET"],
+            [
+                "repos/yohi/agent-compass/actions/workflows/pages.yml",
+                f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+                f"?ref={merge_sha}",
+                f"repos/yohi/agent-compass/actions/runs/{run_id}",
+            ],
+        )
+
+    def test_pages_run_status_rejects_boolean_run_identity_fields(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        workflow_id = run_id = 1
+        run = {
+            "id": True,
+            "workflow_id": True,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "push",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": 1,
+            "created_at": "2026-12-05T23:59:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/runs/{run_id}": run,
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint._pages_run_status(merge_sha, run_id=run_id)
+
+    def test_dispatch_pages_is_bound_to_current_canonical_merge(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "e" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": None,
+        }
+        workflow_id = 44
+        dispatch_path = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
+            },
+            dispatch_path: {
+                "workflow_run_id": 909,
+                "run_url": (
+                    "https://api.github.com/repos/yohi/agent-compass/"
+                    "actions/runs/909"
+                ),
+                "html_url": (
+                    "https://github.com/yohi/agent-compass/actions/runs/909"
+                ),
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value="e" * 64,
+        )
+        endpoint.current_control_epoch = mock.Mock(return_value=1)
+        endpoint.current_ref = mock.Mock(return_value=merge_sha)
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "NOT_FOUND",
+        })
+
+        result = endpoint.dispatch_pages(batch_id)
+
+        self.assertEqual(result, {"workflow_run_id": 909})
+        self.assertEqual(api.calls[-1], (
+            "POST",
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches",
+            {
+                "ref": "master",
+                "inputs": {"build_date": "2026-12-05"},
+            },
+        ))
+
+        row["publication_dispatch"]["run_id"] = 909
+        self.assertFalse(endpoint.dispatch_pages(batch_id))
+
+        endpoint.current_ref = mock.Mock(return_value="f" * 40)
+        with self.assertRaisesRegex(ValueError, "github_pages_master_changed"):
+            endpoint.dispatch_pages(batch_id)
+        self.assertEqual(
+            len([call for call in api.calls if call[0] == "POST"]),
+            1,
+        )
+
+    def test_dispatch_pages_accepts_no_body_response(self):
+        endpoint_type = self.require_endpoint()
+        base, merge_sha = "a" * 40, "c" * 40
+        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "e" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 1,
+            "run_id": None,
+        }
+        workflow_id = 44
+        dispatch_path = (
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches"
+        )
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+                "id": workflow_id,
+                "path": ".github/workflows/pages.yml",
+            },
+            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+            f"?ref={merge_sha}": {
+                "type": "file",
+                "path": ".github/workflows/pages.yml",
+                "sha": "d" * 40,
+            },
+            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+            "&event=workflow_dispatch": {
+                "total_count": 0,
+                "workflow_runs": [],
+            },
+            dispatch_path: None,
+        })
+        endpoint = endpoint_type(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value="e" * 64,
+        )
+        endpoint.current_control_epoch = mock.Mock(return_value=1)
+        endpoint.current_ref = mock.Mock(return_value=merge_sha)
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "NOT_FOUND",
+        })
+
+        self.assertTrue(endpoint.dispatch_pages(batch_id))
+        self.assertEqual(api.calls[-1], (
+            "POST",
+            dispatch_path,
+            {
+                "ref": "master",
+                "inputs": {"build_date": "2026-12-05"},
+            },
+        ))
+        self.assertEqual(
+            len([call for call in api.calls if call[0] == "POST"]),
+            1,
+        )
+
+    def test_create_batch_writes_only_allowlisted_commit_and_normal_pr(self):
+        endpoint_type = self.require_endpoint()
+        base = "a" * 40
+        batch_id = "c" * 64
+        branch = f"knowledge-batches/{batch_id}"
+        tree_sha, commit_sha = "d" * 40, "e" * 40
+        files = {
+            "registry/sources.json": "[]\n",
+            f"adoptions/{batch_id}.json": "{}\n",
+        }
+        file_digests = {
+            path: hashlib.sha256(value.encode("utf-8")).hexdigest()
+            for path, value in files.items()
+        }
+        expected_tree = hashlib.sha256(canonical({
+            "base": base,
+            "files": file_digests,
+        })).hexdigest()
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/git/ref/heads/master": {
+                "ref": "refs/heads/master",
+                "object": {"type": "commit", "sha": base},
+            },
+            "repos/yohi/agent-compass/git/ref/heads/" + branch: (
+                knowledge_github.GitHubAPIError(404)
+            ),
+            f"repos/yohi/agent-compass/git/commits/{base}": {
+                "sha": base,
+                "tree": {"sha": "b" * 40},
+            },
+            "repos/yohi/agent-compass/git/trees": {
+                "sha": tree_sha,
+            },
+            "repos/yohi/agent-compass/git/commits": {
+                "sha": commit_sha,
+                "tree": {"sha": tree_sha},
+                "parents": [{
+                    "sha": base,
+                    "url": f"https://api.github.com/repos/yohi/agent-compass/git/commits/{base}",
+                    "html_url": f"https://github.com/yohi/agent-compass/commit/{base}",
+                }],
+            },
+            "repos/yohi/agent-compass/git/refs": {
+                "ref": "refs/heads/" + branch,
+                "object": {"type": "commit", "sha": commit_sha},
+            },
+            "repos/yohi/agent-compass/pulls": {
+                "number": 71,
+                "state": "open",
+                "draft": False,
+                "head": {
+                    "ref": branch,
+                    "sha": commit_sha,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+                "base": {
+                    "ref": "master",
+                    "sha": base,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+            },
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        result = endpoint.create_batch(
+            batch_id, base, branch, files, expected_tree,
+        )
+
+        self.assertEqual(result, {
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": commit_sha,
+            "pr_number": 71,
+            "expected_tree": expected_tree,
+            "files": files,
+        })
+        self.assertEqual(
+            [call[0:2] for call in api.calls],
+            [
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/master"),
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/" + branch),
+                ("GET", f"repos/yohi/agent-compass/git/commits/{base}"),
+                ("POST", "repos/yohi/agent-compass/git/trees"),
+                ("POST", "repos/yohi/agent-compass/git/commits"),
+                ("POST", "repos/yohi/agent-compass/git/refs"),
+                ("POST", "repos/yohi/agent-compass/pulls"),
+            ],
+        )
+        self.assertEqual(api.calls[3][2]["base_tree"], "b" * 40)
+        self.assertIs(api.calls[-1][2]["draft"], False)
+        api.responses["repos/yohi/agent-compass/git/refs"] = []
+        with self.assertRaisesRegex(ValueError, "github_batch_ref_readback"):
+            endpoint.create_batch(batch_id, base, branch, files, expected_tree)
+
+        api.responses["repos/yohi/agent-compass/git/refs"] = {
+            "ref": "refs/heads/" + branch,
+            "object": {"type": "commit", "sha": commit_sha},
+        }
+        paths = [
+            "repos/yohi/agent-compass/git/trees",
+            "repos/yohi/agent-compass/git/commits",
+            "repos/yohi/agent-compass/git/refs",
+            "repos/yohi/agent-compass/pulls",
+        ]
+        for stop_path in paths:
+            with self.subTest(control_changes_after=stop_path):
+                control = {
+                    "epoch": 7, "master_sha": base, "control_blob_sha": "f" * 40,
+                    "writer_authority": "pipeline", "pipeline_mode": "assisted",
+                }
+
+                class StopAfterPost(RecordingAPI):
+                    def __call__(self, method, path, payload=None):
+                        result = super().__call__(method, path, payload)
+                        if method == "POST" and path == stop_path:
+                            control["epoch"] = 8
+                        return result
+
+                test_api = StopAfterPost(api.responses)
+                fenced = knowledge_pipeline._FencedEndpoint(
+                    endpoint_type(api=test_api, env={}), 7, {"master_sha": base},
+                )
+                with (
+                    mock.patch.object(knowledge_pipeline, "load_live_control",
+                                      side_effect=lambda _endpoint: dict(control)),
+                    mock.patch.object(knowledge_pipeline, "authorize_mutation",
+                                      side_effect=lambda current, epoch, *_: current["epoch"] == epoch),
+                ):
+                    with self.assertRaises(ValueError):
+                        fenced.create_batch(batch_id, base, branch, files, expected_tree)
+                posts = [path for method, path, _ in test_api.calls if method == "POST"]
+                self.assertEqual(posts, paths[:paths.index(stop_path) + 1])
+
+    def test_create_batch_reuses_exact_existing_ref_after_interruption(self):
+        (
+            endpoint, api, batch_id, base, branch, files, expected_tree,
+            commit_sha,
+        ) = self._existing_batch_fixture()
+
+        result = endpoint.create_batch(
+            batch_id, base, branch, files, expected_tree,
+        )
+
+        self.assertEqual(result["head"], commit_sha)
+        self.assertEqual(result["pr_number"], 72)
+        self.assertEqual(
+            [call[0:2] for call in api.calls],
+            [
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/master"),
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/" + branch),
+                ("GET", f"repos/yohi/agent-compass/git/commits/{base}"),
+                ("POST", "repos/yohi/agent-compass/git/trees"),
+                ("GET", f"repos/yohi/agent-compass/git/commits/{commit_sha}"),
+                ("GET", "repos/yohi/agent-compass/git/ref/heads/" + branch),
+                ("POST", "repos/yohi/agent-compass/pulls"),
+            ],
+        )
+        self.assertNotIn(
+            "repos/yohi/agent-compass/git/commits",
+            [call[1] for call in api.calls if call[0] == "POST"],
+        )
+        self.assertNotIn(
+            "repos/yohi/agent-compass/git/refs",
+            [call[1] for call in api.calls if call[0] == "POST"],
+        )
+
+    def test_create_batch_rejects_unexpected_existing_ref(self):
+        for mismatch in ("parent", "tree"):
+            with self.subTest(mismatch=mismatch):
+                options = {}
+                if mismatch == "parent":
+                    options["parents"] = [{"sha": "f" * 40}]
+                else:
+                    options["existing_tree_sha"] = "f" * 40
+                (
+                    endpoint, api, batch_id, base, branch, files, expected_tree,
+                    _,
+                ) = self._existing_batch_fixture(**options)
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "github_batch_existing_commit",
+                ):
+                    endpoint.create_batch(
+                        batch_id, base, branch, files, expected_tree,
+                    )
+
+                self.assertFalse(
+                    any(
+                        method == "POST"
+                        and path == "repos/yohi/agent-compass/pulls"
+                        for method, path, _ in api.calls
+                    )
+                )
+
+    def test_create_batch_rejects_existing_ref_that_moves_during_recovery(self):
+        (
+            endpoint, api, batch_id, base, branch, files, expected_tree, _,
+        ) = self._existing_batch_fixture()
+        ref_path = "repos/yohi/agent-compass/git/ref/heads/" + branch
+
+        class MovingRefAPI(RecordingAPI):
+            def __init__(self, responses):
+                super().__init__(responses)
+                self.branch_reads = 0
+
+            def __call__(self, method, path, payload=None):
+                if method == "GET" and path == ref_path:
+                    self.calls.append((method, path, payload))
+                    self.branch_reads += 1
+                    if self.branch_reads == 2:
+                        return {
+                            "ref": "refs/heads/" + branch,
+                            "object": {
+                                "type": "commit",
+                                "sha": "f" * 40,
+                            },
+                        }
+                return super().__call__(method, path, payload)
+
+        moving_api = MovingRefAPI(api.responses)
+        endpoint._api = moving_api
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "github_batch_existing_commit",
+        ):
+            endpoint.create_batch(
+                batch_id, base, branch, files, expected_tree,
+            )
+
+        self.assertEqual(moving_api.branch_reads, 2)
+        self.assertFalse(
+            any(
+                method == "POST"
+                and path == "repos/yohi/agent-compass/pulls"
+                for method, path, _ in moving_api.calls
+            )
+        )
+
+    def test_read_batch_reconstructs_only_exact_receipt_bound_diff(self):
+        endpoint_type = self.require_endpoint()
+        base, head = "a" * 40, "b" * 40
+        batch_id, files, expected_tree = receipt_batch_files(base)
+        branch = f"knowledge-batches/{batch_id}"
+        encoded_branch = "yohi%3Aknowledge-batches%2F" + batch_id
+        changed_entries = []
+        blob_responses = {}
+        for index, (path, content) in enumerate(sorted(files.items()), start=2):
+            blob_sha = f"{index:040x}"
+            body = content.encode("utf-8")
+            changed_entries.append({
+                "path": path,
+                "mode": "100644",
+                "type": "blob",
+                "sha": blob_sha,
+            })
+            blob_responses[
+                f"repos/yohi/agent-compass/git/blobs/{blob_sha}"
+            ] = {
+                "sha": blob_sha,
+                "encoding": "base64",
+                "content": base64.b64encode(body).decode("ascii"),
+                "size": len(body),
+            }
+        api = RecordingAPI({
+            "repos/yohi/agent-compass/pulls?state=all&head=" + encoded_branch
+            + "&base=master&per_page=100&page=1": [{
+                "number": 71,
+                "state": "open",
+                "draft": False,
+                "head": {
+                    "ref": branch,
+                    "sha": head,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+                "base": {
+                    "ref": "master",
+                    "sha": base,
+                    "repo": {"full_name": "yohi/agent-compass"},
+                },
+            }],
+            f"repos/yohi/agent-compass/git/ref/heads/{branch}": {
+                "ref": "refs/heads/" + branch,
+                "object": {"type": "commit", "sha": head},
+            },
+            f"repos/yohi/agent-compass/git/commits/{base}": {
+                "tree": {"sha": "4" * 40},
+            },
+            f"repos/yohi/agent-compass/git/commits/{head}": {
+                "tree": {"sha": "5" * 40},
+                "sha": head,
+                "parents": [{"sha": base}],
+            },
+            f"repos/yohi/agent-compass/git/trees/{'4' * 40}?recursive=1": {
+                "truncated": False,
+                "tree": [{
+                    "path": "README.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "1" * 40,
+                }],
+            },
+            f"repos/yohi/agent-compass/git/trees/{'5' * 40}?recursive=1": {
+                "truncated": False,
+                "tree": [{
+                    "path": "README.md",
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": "1" * 40,
+                }, *changed_entries],
+            },
+            **blob_responses,
+        })
+        endpoint = endpoint_type(api=api, env={})
+
+        result = endpoint.read_batch(batch_id)
+
+        self.assertEqual(result, {
+            "batch_id": batch_id,
+            "base": base,
+            "branch": branch,
+            "head": head,
+            "pr_number": 71,
+            "expected_tree": expected_tree,
+            "files": files,
+        })
+        api.responses[f"repos/yohi/agent-compass/git/commits/{head}"]["parents"] = [
+            {"sha": "d" * 40},
+        ]
+        with self.assertRaisesRegex(ValueError, "github_batch_parent"):
+            endpoint.read_batch(batch_id)
+
+
+if __name__ == "__main__":
+    unittest.main()

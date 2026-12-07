@@ -1252,8 +1252,110 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertIn("inputs.mode", text)
         self.assertIn("name: Maintain and attest evidence", text)
         self.assertIn("name: Curate and attest decision", text)
-        self.assertIn("actions: read", text)
+        self.assertIn("actions: write", text)
         self.assertIn("issues: write", text)
+        self.assertIn("contents: write", text)
+        self.assertIn("pull-requests: write", text)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", text)
+        self.assertIn(
+            "KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}",
+            text,
+        )
+        self.assertIn(
+            "python knowledge_github.py --stage maintenance", text,
+        )
+        self.assertIn(
+            "python knowledge_github.py --stage curate", text,
+        )
+
+    def test_pipeline_workflow_attestation_steps_bind_receipt_kind(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+
+        def step_environment(step_name):
+            step = re.search(
+                rf"(?ms)^      - name: {re.escape(step_name)}\n"
+                rf"(?P<body>.*?)(?=^      - name: |\Z)",
+                text,
+            )
+            self.assertIsNotNone(step, step_name)
+            env = re.search(
+                r"(?m)^        env:\n(?P<values>"
+                r"(?:^          [^\n]*\n)+)",
+                step.group("body"),
+            )
+            self.assertIsNotNone(env, step_name)
+            return {
+                key.strip(): value.strip()
+                for key, value in (
+                    line.strip().split(":", 1)
+                    for line in env.group("values").splitlines()
+                )
+            }
+
+        self.assertEqual(
+            step_environment("Maintain and attest evidence").get(
+                "KNOWLEDGE_ATTESTATION_STEP",
+            ),
+            "Maintain and attest evidence",
+        )
+        self.assertEqual(
+            step_environment("Curate and attest decision").get(
+                "KNOWLEDGE_ATTESTATION_STEP",
+            ),
+            "Curate and attest decision",
+        )
+
+    def test_pages_workflow_routes_optional_build_date_to_site_builder(self):
+        text = (ROOT / ".github/workflows/pages.yml").read_text(
+            encoding="utf-8",
+        )
+        dispatch = re.search(
+            r"(?ms)^  workflow_dispatch:\n(?P<body>.*?)(?=^permissions:)",
+            text,
+        )
+        self.assertIsNotNone(dispatch)
+        self.assertRegex(
+            dispatch.group("body"),
+            r"(?m)^    inputs:\n"
+            r"      build_date:\n"
+            r"        description: .+\n"
+            r"        required: false\n"
+            r"        type: string$",
+        )
+
+        build_step = re.search(
+            r"(?ms)^      - name: Build site\n"
+            r"(?P<body>.*?)(?=^      - |\Z)",
+            text,
+        )
+        self.assertIsNotNone(build_step)
+        body = build_step.group("body")
+        self.assertIn(
+            "PAGES_BUILD_DATE: ${{ github.event.inputs.build_date }}",
+            body,
+        )
+        self.assertIn('build_date="${PAGES_BUILD_DATE:-$(date -u +%F)}"', body)
+        self.assertIn(
+            'python build_site.py --output _site --public-build --today-utc "$build_date"',
+            body,
+        )
+        self.assertIn('test "$BUILD_DATE" = "$(date -u +%F)"', text)
+
+    def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
+        text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
+            encoding="utf-8",
+        )
+        curate = text.split("  curate:", 1)[1]
+        self.assertRegex(
+            curate,
+            r"(?m)^    permissions:\n"
+            r"      actions: write\n"
+            r"      checks: read\n",
+        )
+        offline = text.split("  curate:", 1)[0]
+        self.assertNotIn("actions: write", offline)
 
     def test_owner_can_dispatch_offline_pipeline_tests_without_live_mode_opt_in(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
@@ -1275,6 +1377,20 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v",
             text,
         )
+
+    def test_batch_validator_is_the_existing_pull_request_ci_workflow(self):
+        workflow_path = ".github/workflows/validate.yml"
+        for filename in ("knowledge_batch.py", "knowledge_github.py"):
+            with self.subTest(adapter=filename):
+                text = (ROOT / filename).read_text(encoding="utf-8")
+                self.assertIn(workflow_path, text)
+
+        workflow = (ROOT / workflow_path).read_text(encoding="utf-8")
+        self.assertIn("  pull_request:", workflow)
+        self.assertIn("  test:", workflow)
+        self.assertIn("python -m unittest discover -s tests -v", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("contents: write", workflow)
 
 
 if __name__ == "__main__":

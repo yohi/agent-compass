@@ -65,6 +65,14 @@ def active_registry_fixture(value):
 
 
 class ModelSelectionTests(unittest.TestCase):
+    def test_public_build_rejects_stale_date_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "site"
+            with patch.object(m, "_today_utc", side_effect=lambda day: m.day(day or "2026-12-06")):
+                with self.assertRaisesRegex(ValueError, "public build date"):
+                    build_site.build(output, today_utc="2026-12-05", public_build=True)
+            self.assertFalse(output.exists())
+
     def setUp(self):
         self.internal = m.load()
         self.data = legacy_v1(self.internal)

@@ -81,7 +81,12 @@ def _load_registry_inputs(root, today_utc):
     return sources, targets, practices, data, rules, selection
 
 
-def build(output, *, today_utc=None, strict_history=True):
+def build(output, *, today_utc=None, strict_history=True, public_build=False):
+    if public_build:
+        current_day = model_selection._today_utc(None)
+        if today_utc is not None and model_selection._today_utc(today_utc) != current_day:
+            raise ValueError("public build date must be the current UTC date")
+        today_utc = current_day.isoformat()
     source_commit = attribution_commit()
     if source_commit is None and strict_history:
         raise ValueError("strict public build requires registry data from an exact Git tree")
@@ -166,9 +171,24 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("_site"))
     parser.add_argument(
+        "--today-utc",
+        metavar="YYYY-MM-DD",
+        help="pin model-selection freshness to this UTC date",
+    )
+    parser.add_argument(
         "--allow-incomplete-history",
         action="store_true",
         help="allow a bounded preview when local Git ancestry is shallow or incomplete",
     )
+    parser.add_argument(
+        "--public-build",
+        action="store_true",
+        help="reject a freshness date other than the current UTC date",
+    )
     args = parser.parse_args()
-    build(args.output, strict_history=not args.allow_incomplete_history)
+    build(
+        args.output,
+        today_utc=args.today_utc,
+        strict_history=not args.allow_incomplete_history,
+        public_build=args.public_build,
+    )

@@ -134,6 +134,21 @@ class ReceiptEndpoint:
         self.step_logs = {}
         self.next_comment_id = 1000
         self.post_count = 0
+        self.committed_workflow_blobs = {}
+        runtime = getattr(self, "runtime", None)
+        if isinstance(runtime, dict):
+            master_sha = runtime.get("master_sha")
+            path = runtime.get("workflow_path")
+            blob = runtime.get("workflow_blob_sha")
+            if isinstance(master_sha, str) and isinstance(path, str) \
+                    and isinstance(blob, str):
+                self.committed_workflow_blobs[master_sha] = {path: blob}
+
+    def committed_workflow_blob_sha(self, master_sha, path):
+        blob = self.committed_workflow_blobs.get(master_sha, {}).get(path)
+        if isinstance(blob, str):
+            return blob
+        raise ValueError("workflow_blob_unavailable")
 
     def create_comment(self, issue_number, body):
         self.post_count += 1
@@ -259,6 +274,20 @@ class KnowledgeReceiptTests(unittest.TestCase):
             pointer, value or self.candidate, context or self.context, endpoint, trusted or self.authority
         )
         return result, endpoint, pointer
+
+    def test_publish_receipt_emits_optional_attestation_after_exact_readback(self):
+        endpoint = ReceiptEndpoint()
+        calls = []
+        endpoint.attest_receipt = lambda receipt, pointer: calls.append(
+            (copy.deepcopy(receipt), copy.deepcopy(pointer), endpoint.post_count)
+        )
+
+        pointer = publish_receipt(self.receipt, endpoint, self.authority)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], self.receipt)
+        self.assertEqual(calls[0][1], pointer)
+        self.assertEqual(calls[0][2], 1)
 
     def test_forged_state_adopt(self):
         endpoint = ReceiptEndpoint()

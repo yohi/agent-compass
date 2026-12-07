@@ -326,6 +326,65 @@ def validate_state(state: dict) -> KnowledgeState:
     for ident, value in batches.items():
         _sha256(ident, "batch_id")
         _require(isinstance(value, dict), "batch_record")
+        if "publication_manifest_sha256" in value:
+            _sha256(
+                value["publication_manifest_sha256"],
+                "batch_publication_manifest",
+            )
+        if "publication_dispatch" in value:
+            marker = value["publication_dispatch"]
+            _require(
+                value.get("status") == "MERGED"
+                and isinstance(marker, dict)
+                and set(marker) == {
+                    "merge_sha", "manifest_sha256", "build_date",
+                    "attempt", "run_id",
+                },
+                "batch_publication_dispatch_shape",
+            )
+            _git_sha(marker["merge_sha"], "batch_publication_dispatch_merge")
+            _require(
+                marker["merge_sha"] == value.get("merge_sha"),
+                "batch_publication_dispatch_merge",
+            )
+            _sha256(
+                marker["manifest_sha256"],
+                "batch_publication_dispatch_manifest",
+            )
+            _valid_day(
+                marker["build_date"],
+                "batch_publication_dispatch_date",
+            )
+            _require(
+                type(marker["attempt"]) is int and marker["attempt"] > 0,
+                "batch_publication_dispatch_attempt",
+            )
+            _require(
+                marker["run_id"] is None
+                or type(marker["run_id"]) is int and marker["run_id"] > 0,
+                "batch_publication_dispatch_run",
+            )
+        if "published_build_date" in value:
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_dispatch" not in value
+                and "publication_manifest_sha256" in value,
+                "batch_published_date_state",
+            )
+            _valid_day(
+                value["published_build_date"],
+                "batch_published_date",
+            )
+        if "published_run_id" in value or "published_run_attempt" in value:
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_manifest_sha256" in value
+                and type(value.get("published_run_id")) is int
+                and value["published_run_id"] > 0
+                and type(value.get("published_run_attempt")) is int
+                and value["published_run_attempt"] > 0,
+                "batch_published_run",
+            )
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)
@@ -1129,6 +1188,9 @@ def publish_receipt(receipt: dict, endpoint: object, authority: dict) -> Receipt
         "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
     }
     _validate_pointer(pointer)
+    attest = getattr(endpoint, "attest_receipt", None)
+    if callable(attest):
+        attest(deepcopy(receipt), deepcopy(pointer))
     return pointer
 
 
@@ -1431,6 +1493,7 @@ def recover_maintenance_receipt_for_candidate(
         return {"status": "UNAVAILABLE"}
 
     authenticated = []
+    stale_authenticated = []
     saw_matching = False
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -1476,6 +1539,33 @@ def recover_maintenance_receipt_for_candidate(
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
+                old_master = receipt.get("master_sha")
+                if isinstance(old_master, str) and old_master != authority["master_sha"]:
+                    # The attested receipt alone is not independent evidence
+                    # for the workflow binding; cross-check the committed
+                    # workflow file at the receipt's master first.
+                    real_blob = endpoint.committed_workflow_blob_sha(
+                        old_master, authority["workflow_path"],
+                    )
+                    old_authority = deepcopy(authority)
+                    old_authority["master_sha"] = old_master
+                    old_authority["workflow_blob_sha"] = real_blob
+                    old_context = deepcopy(bound_context)
+                    old_context.update({
+                        "master_sha": old_master,
+                        "workflow_blob_sha": real_blob,
+                        "context_digest": receipt.get("context_digest"),
+                        "policy_identity": receipt.get("policy_identity"),
+                    })
+                    try:
+                        stale = authenticate_receipt(
+                            pointer, value, old_context, endpoint, old_authority,
+                        )
+                    except (ValueError, TypeError, KeyError) as stale_exc:
+                        if str(stale_exc).endswith("_unavailable"):
+                            return {"status": "UNAVAILABLE"}
+                    else:
+                        stale_authenticated.append(stale)
                 continue
             observation = {
                 "observation_id": trusted["observation_id"],
@@ -1494,6 +1584,8 @@ def recover_maintenance_receipt_for_candidate(
                 return {"status": "CONFLICT"}
     except (ValueError, TypeError, KeyError):
         return {"status": "UNAVAILABLE"}
+    if not authenticated and len(stale_authenticated) > 1:
+        return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, observation = authenticated[0]
         return {
@@ -1502,4 +1594,6 @@ def recover_maintenance_receipt_for_candidate(
             "pointer": deepcopy(pointer),
             "observation": deepcopy(observation),
         }
+    if stale_authenticated:
+        return {"status": "STALE_MASTER"}
     return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}
