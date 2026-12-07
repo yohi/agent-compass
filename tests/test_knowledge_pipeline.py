@@ -1323,6 +1323,29 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
         self.assertIn(candidate["candidate_id"], maintained)
 
+    def test_changed_master_and_workflow_allow_reobservation_reaching_maintainer(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "workflow_blob_sha": "d" * 40})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["workflow_blob_sha"] = "d" * 40
+        maintained = []
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": candidate["source_id"]}]):
+            knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": lambda *_: {
+                        "status": "UNAVAILABLE", "error": "fixture_unavailable",
+                    },
+                    "maintain": lambda value, *_: maintained.append(value["candidate_id"]),
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertIn(candidate["candidate_id"], maintained)
+
     def test_current_maintenance_receipt_wins_over_authenticated_old_master(self):
         candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
         endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
@@ -1341,6 +1364,32 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(recovered["status"], "AUTHENTICATED")
         self.assertEqual(recovered["receipt"]["master_sha"], "c" * 40)
+
+    def test_changed_master_and_workflow_receipt_certified_stale_master(self):
+        candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime.update({
+            "master_sha": "c" * 40,
+            "workflow_blob_sha": "d" * 40,
+            "run_id": 103,
+            "job_id": 104,
+        })
+        context = copy.deepcopy(endpoint.snapshot["context"])
+        context["master_sha"] = "c" * 40
+        context["workflow_blob_sha"] = "d" * 40
+        bindings = context.get("candidate_contexts", {})
+        scoped = bindings.get(candidate["candidate_id"])
+        receipt_context = copy.deepcopy(context)
+        if isinstance(scoped, dict):
+            receipt_context.update(copy.deepcopy(scoped))
+        for field in (
+            "context_digest", "policy_identity", "master_sha",
+            "workflow_blob_sha", "control_epoch",
+        ):
+            receipt_context[field] = context.get(field)
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, receipt_context, endpoint, pipeline_authority(endpoint),
+        )
+        self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
 
     def test_stale_same_id_receipt_is_reissued_and_recovered(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
