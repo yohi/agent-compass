@@ -2001,6 +2001,19 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
 
+    def test_run_reconciles_existing_merged_publication_without_new_merge(self):
+        _result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),
+        )
+        batch_id = endpoint.plan["batch_id"]
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "MERGED")
+        endpoint.runtime["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        result = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PUBLISHED", result)
+        self.assertEqual(endpoint.merge_calls, 1)
+        self.assertEqual(endpoint.dispatch_calls, 1)
+
     def test_repeated_pages_not_found_does_not_dispatch_again(self):
         def keep_run_invisible(endpoint):
             endpoint.publication_results = [

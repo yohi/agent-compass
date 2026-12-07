@@ -1546,6 +1546,21 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     if mode == "offline":
         return result
 
+    if mode == "autonomous" and stage != "maintenance" and state is not None:
+        pending = [
+            deepcopy(batch) for batch in state.get("batches", {}).values()
+            if isinstance(batch, dict) and batch.get("status") == "MERGED"
+        ]
+        if pending:
+            result["publication_reconciliations"] = [
+                resume(batch, endpoint, store, runtime=runtime)
+                for batch in pending
+            ]
+            try:
+                state_head, state = store.load()
+            except Exception:
+                return _summary("STATE_UNAVAILABLE")
+
     work = []
     batched_candidate_ids = set()
     batched_candidate_ids_by_batch = {}
