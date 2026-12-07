@@ -800,6 +800,51 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(len(selected), 2)
         self.assertEqual(set(selected), {"fixture-a", "fixture-b"})
 
+    def test_ready_resume_source_does_not_block_extraction_pick(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        ready_source = copy.deepcopy(
+            endpoint.snapshot["context"]["sources"][candidate["source_id"]],
+        )
+        ready_source.update(
+            verification_state="UNVERIFIED",
+            content_sha256=None,
+            inspected=None,
+            expires=None,
+            last_attempt_at=None,
+        )
+        endpoint.snapshot["sources"] = [ready_source]
+        endpoint.snapshot["context"]["sources"][candidate["source_id"]] = ready_source
+        other = source("aaa")
+        endpoint.snapshot["sources"].append(other)
+        endpoint.snapshot["context"]["sources"][other["id"]] = other
+        selected = []
+        content = "Synthetic extraction source."
+
+        def fetch(row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(knowledge_domains, "observe_source", return_value=[]):
+            knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: selected.append(row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertEqual(candidate["source_id"], "codex-harness")
+        self.assertEqual(selected, ["aaa"])
+
     def test_saved_extractor_candidate_rebuilds_context_when_extractor_disabled(self):
         candidate = make_candidate()
         candidate["state"] = "EXTRACTED"

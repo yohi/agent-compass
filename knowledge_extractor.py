@@ -39,6 +39,9 @@ def _call_reserved_outcome(store, endpoint, runtime, epoch, work_id, reservation
                 or attempt.get("role") != work["stage"] \
                 or config["models"][work["stage"]]["id"] != attempt.get("model"):
             return {"status": "FAILED", "code": "other"}
+        blocked = state["budgets"]["extractor"]["blocked"]
+        if "all" in blocked or attempt["model"] in blocked:
+            return {"status": "FAILED", "code": "other"}
         current = now if now is not None else datetime.now(timezone.utc)
         day = current.astimezone(ZoneInfo("America/Los_Angeles")).date()
         reserved_day = datetime.fromisoformat(attempt["reserved_at"].replace("Z", "+00:00")) \
@@ -246,6 +249,9 @@ def extract_observation(store, endpoint, runtime, epoch, source, content, target
             .astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat() \
             if isinstance(prior, dict) else None
         if isinstance(prior, dict) and prior.get("status") == "RESERVED" and prior_day == day:
+            blocked = state["budgets"]["extractor"]["blocked"]
+            if "all" in blocked or config["models"][stage]["id"] in blocked:
+                return {"status": "WAIT_QUOTA", "candidates": []}
             reserved_seconds = int(datetime.fromisoformat(
                 prior["reserved_at"].replace("Z", "+00:00"),
             ).timestamp())

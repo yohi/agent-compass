@@ -235,6 +235,53 @@ class ExtractorReservationTests(unittest.TestCase):
             prepare.assert_not_called()
         self.assertEqual(len(self.store.load()[1]["attempts"]), 1)
 
+    def test_reserved_resume_waits_when_extractor_is_blocked(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(
+            knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"},
+        ) as call_reserved:
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            )
+            call_reserved.reset_mock()
+            head, state = self.store.load()
+            state["budgets"]["extractor"]["blocked"] = ["all"]
+            state["budgets"]["extractor"]["last_request"] = int(now.timestamp()) + 1
+            self.store.commit(head, state)
+
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=20),
+            )
+
+        self.assertEqual(result["status"], "WAIT_QUOTA")
+        call_reserved.assert_not_called()
+
+    def test_reserved_call_rechecks_extractor_model_block(self):
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        head, state = self.store.load()
+        reservation = knowledge_state.reserve(state, self.work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": self.config["models"]["classify"]["id"],
+        }, now)
+        state["budgets"]["extractor"]["blocked"] = [
+            self.config["models"]["classify"]["id"],
+        ]
+        self.store.commit(head, state)
+
+        with patch.object(maintenance, "_prepare_model_transport") as prepare:
+            self.assertIsNone(self.call(reservation["reservation_id"]))
+
+        prepare.assert_not_called()
+        attempt = self.store.load()[1]["attempts"][reservation["reservation_id"]]
+        self.assertEqual(attempt["status"], "RESERVED")
+
     def test_interrupted_attempt_blocks_other_work_same_day(self):
         state = knowledge_state.empty_state()
         one = knowledge_state.register_extraction_work(state, "one", "a" * 64, 0, 10, "classify")

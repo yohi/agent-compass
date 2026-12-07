@@ -255,10 +255,12 @@ def _validate_attempts(attempts, candidates, work):
                  "attempt_shape")
         _require(row["reservation_id"] == ident, "attempt_id_mismatch")
         candidate_id = row["candidate_id"]
-        _require(candidate_id is None or candidate_id in candidates, "attempt_candidate")
+        _require(candidate_id is None or isinstance(candidate_id, str)
+                 and candidate_id in candidates, "attempt_candidate")
         _require(isinstance(row["kind"], str) and row["kind"] in {"curator", "extractor"},
                  "attempt_kind")
         if "work_id" in row:
+            _sha256(row["work_id"], "attempt_work_id")
             _require(row["kind"] == "extractor" and candidate_id is None
                      and row["work_id"] in work
                      and row["role"] == work[row["work_id"]]["stage"],
@@ -277,7 +279,8 @@ def _validate_attempts(attempts, candidates, work):
         _require(isinstance(row["reserved_at"], str)
                  and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z",
                                   row["reserved_at"]), "attempt_time")
-        _require(row["status"] in {"RESERVED", "CONSUMED", "FINISHED", "LEGACY_IMPORTED"},
+        _require(isinstance(row["status"], str)
+                 and row["status"] in {"RESERVED", "CONSUMED", "FINISHED", "LEGACY_IMPORTED"},
                  "attempt_status")
         _require(row["status"] != "FINISHED" or "work_id" in row, "attempt_finished_kind")
         _record_size(row)
@@ -349,8 +352,10 @@ def validate_state(state: dict) -> KnowledgeState:
     for ident, row in work.items():
         _require(row["attempts"] == work_counts[ident], "extraction_work_attempt_count")
         if "disposition" in row:
+            _sha256(row["completed_reservation"], "extraction_work_reservation")
             reservation = state["attempts"].get(row["completed_reservation"])
-            _require(row["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+            _require(isinstance(row["disposition"], str)
+                     and row["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
                      and isinstance(reservation, dict) and reservation.get("work_id") == ident
                      and reservation.get("status") == "FINISHED", "extraction_work_disposition")
     progress = state.get("extraction_progress", {})
@@ -370,7 +375,9 @@ def validate_state(state: dict) -> KnowledgeState:
                 "source_sha256", "cursor", "stage", "status", "work_id",
                 "reservation_id", "next_cursor", "failure", "completed",
             } and type(prior["cursor"]) is int and prior["cursor"] >= 0
+                and isinstance(prior["status"], str)
                 and prior["status"] in {"PENDING", "COMPLETE"}
+                and isinstance(prior["stage"], str)
                 and prior["stage"] in {"classify", "analyze", "complex", "alternate", "done"},
                 "extraction_progress_history_record")
             _sha256(prior["source_sha256"], "extraction_progress_history_hash")
@@ -383,8 +390,10 @@ def validate_state(state: dict) -> KnowledgeState:
             if prior_failure is not None:
                 _require(isinstance(prior_failure, dict) and set(prior_failure) == {
                     "code", "day", "time", "stage", "count", "reservation_id",
-                } and prior_failure["code"] in {"http_401", "http_403", "http_404",
-                                                "http_429", "http_503", "schema", "network", "other"}
+                } and isinstance(prior_failure["code"], str)
+                    and prior_failure["code"] in {"http_401", "http_403", "http_404",
+                                                 "http_429", "http_503", "schema", "network", "other"}
+                    and isinstance(prior_failure["stage"], str)
                     and prior_failure["stage"] in {"classify", "analyze", "complex", "alternate"}
                     and type(prior_failure["time"]) is int and prior_failure["time"] >= 0
                     and type(prior_failure["count"]) is int and 1 <= prior_failure["count"] <= 2,
@@ -395,7 +404,8 @@ def validate_state(state: dict) -> KnowledgeState:
             if prior_completed is not None:
                 _require(isinstance(prior_completed, dict) and set(prior_completed) == {
                     "work_id", "reservation_id", "disposition", "chunk_end",
-                } and prior_completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+                } and isinstance(prior_completed["disposition"], str)
+                    and prior_completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
                     and type(prior_completed["chunk_end"]) is int
                     and 0 < prior_completed["chunk_end"] <= prior["cursor"],
                     "extraction_progress_history_completed")
@@ -403,16 +413,20 @@ def validate_state(state: dict) -> KnowledgeState:
                 _sha256(prior_completed["reservation_id"], "extraction_progress_history_reservation")
             _record_size(prior, "extraction_progress_history_size")
         _require(type(row["cursor"]) is int and row["cursor"] >= 0
+                 and isinstance(row["stage"], str)
                  and row["stage"] in {"classify", "analyze", "complex", "alternate", "done"}
+                 and isinstance(row["status"], str)
                  and row["status"] in {"PENDING", "COMPLETE"}, "extraction_progress_value")
         failure = row["failure"]
         if failure is not None:
             _require(isinstance(failure, dict) and set(failure) == {
                          "code", "day", "time", "stage", "count", "reservation_id",
                      }
-                     and failure["code"] in {"http_401", "http_403", "http_404", "http_429",
-                                             "http_503", "schema", "network", "other"}
-                     and failure["stage"] in {"classify", "analyze", "complex", "alternate"}
+                      and isinstance(failure["code"], str)
+                      and failure["code"] in {"http_401", "http_403", "http_404", "http_429",
+                                              "http_503", "schema", "network", "other"}
+                      and isinstance(failure["stage"], str)
+                      and failure["stage"] in {"classify", "analyze", "complex", "alternate"}
                      and type(failure["time"]) is int and failure["time"] >= 0
                      and type(failure["count"]) is int and 1 <= failure["count"] <= 2,
                      "extraction_progress_failure")
@@ -446,7 +460,12 @@ def validate_state(state: dict) -> KnowledgeState:
         if completed is not None:
             _require(isinstance(completed, dict) and set(completed) == {
                 "work_id", "reservation_id", "disposition", "chunk_end",
-            } and completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+            }, "extraction_progress_completed_shape")
+            _sha256(completed["work_id"], "extraction_progress_completed_work")
+            _sha256(completed["reservation_id"], "extraction_progress_completed_reservation")
+            _require(isinstance(completed["disposition"], str)
+                and completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+                and type(completed["chunk_end"]) is int
                 and completed["work_id"] in work
                 and completed["reservation_id"] in state["attempts"]
                 and state["attempts"][completed["reservation_id"]].get("work_id") == completed["work_id"]
@@ -831,7 +850,8 @@ def extraction_work_identity(source_id, source_sha256, chunk_start, chunk_end, s
     _sha256(source_sha256, "extraction_source_hash")
     _require(type(chunk_start) is int and type(chunk_end) is int
              and 0 <= chunk_start < chunk_end, "extraction_chunk")
-    _require(stage in {"classify", "analyze", "complex", "alternate"},
+    _require(isinstance(stage, str)
+             and stage in {"classify", "analyze", "complex", "alternate"},
              "extraction_stage")
     return hashlib.sha256(_canonical_bytes({
         "source_id": source_id, "source_sha256": source_sha256,

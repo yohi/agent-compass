@@ -1760,6 +1760,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     extraction_ids = sorted({
         selected["source_id"] for selected in due
         if selected["source_id"] in source_index
+        and selected["source_id"] not in ready_resume_source_ids
     })
     extraction_pick = extraction_ids[
         date.fromisoformat(today).toordinal() % len(extraction_ids)

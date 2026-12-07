@@ -112,6 +112,98 @@ class KnowledgeStateTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_state(state)
 
+    def test_unhashable_attempt_work_reference_raises_value_error(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        )
+        attempt = reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": "gemini-3.5-flash-lite",
+        }, self.now)
+        state["attempts"][attempt["reservation_id"]]["work_id"] = []
+
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
+    def test_unhashable_extraction_completion_reference_raises_value_error(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        )
+        state["extraction_work"][work].update(
+            disposition="NO_PROPOSAL",
+            completed_reservation=[],
+        )
+
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
+    def test_unhashable_progress_completion_references_raise_value_error(self):
+        for field in ("work_id", "reservation_id"):
+            with self.subTest(field=field):
+                state = empty_state()
+                progress = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+                work = knowledge_state.register_extraction_work(
+                    state, "agents-md", "a" * 64, 0, 1, "classify",
+                )
+                attempt = reserve(state, work, {
+                    "kind": "extractor", "provider": "google-ai-studio-free-tier",
+                    "role": "classify", "model": "gemini-3.5-flash-lite",
+                }, self.now)
+                reservation_id = attempt["reservation_id"]
+                state["attempts"][reservation_id]["status"] = "FINISHED"
+                state["extraction_work"][work].update(
+                    disposition="NO_PROPOSAL",
+                    completed_reservation=reservation_id,
+                )
+                progress.update(
+                    cursor=1,
+                    stage="done",
+                    status="COMPLETE",
+                    completed={
+                        "work_id": work,
+                        "reservation_id": reservation_id,
+                        "disposition": "NO_PROPOSAL",
+                        "chunk_end": 1,
+                    },
+                )
+                state["extraction_progress"]["agents-md"]["completed"][field] = []
+
+                with self.assertRaises(ValueError):
+                    validate_state(state)
+
+    def test_progress_completed_chunk_end_rejects_boolean(self):
+        state = empty_state()
+        progress = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        work = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 1, "classify",
+        )
+        attempt = reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": "gemini-3.5-flash-lite",
+        }, self.now)
+        reservation_id = attempt["reservation_id"]
+        state["attempts"][reservation_id]["status"] = "FINISHED"
+        state["extraction_work"][work].update(
+            disposition="NO_PROPOSAL",
+            completed_reservation=reservation_id,
+        )
+        progress.update(
+            cursor=1,
+            stage="done",
+            status="COMPLETE",
+            completed={
+                "work_id": work,
+                "reservation_id": reservation_id,
+                "disposition": "NO_PROPOSAL",
+                "chunk_end": True,
+            },
+        )
+
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
     def test_extraction_progress_roundtrips_and_legacy_ready_is_not_overwritten(self):
         state = empty_state()
         legacy = {"fingerprint": "a" * 64, "cursor": 20, "stage": "ready",

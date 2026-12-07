@@ -97,8 +97,10 @@ def _validate_revision(value, original):
     _require(revision["source_sha256"] == original["source_sha256"], "revision_source_hash")
     _require(revision["provenance"]["parent_revision_digest"] == revision_digest(original),
              "revision_parent_digest")
+    _require(revision["provenance"]["origin"] == original["provenance"]["origin"],
+             "revision_origin")
     if original["provenance"]["origin"] == "gemini-extractor":
-        for field in ("origin", "source_snapshot", "registry_sha256", "checked_at", "model_route"):
+        for field in ("source_snapshot", "registry_sha256", "checked_at", "model_route"):
             _require(revision["provenance"][field] == original["provenance"][field],
                      "revision_extractor_provenance")
     return revision

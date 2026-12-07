@@ -57,6 +57,18 @@ class KnowledgeCuratorTests(unittest.TestCase):
         revision["provenance"]["origin"] = "synthetic"
         with self.assertRaises(ValueError):
             knowledge_curator._validate_revision(revision, original)
+
+    def test_non_extractor_revision_cannot_claim_extractor_provenance(self):
+        original = typed_candidate()
+        original["provenance"]["origin"] = "synthetic"
+        revision = copy.deepcopy(original)
+        revision["revision"] += 1
+        revision["provenance"]["parent_revision_digest"] = revision_digest(original)
+        revision["provenance"]["origin"] = "gemini-extractor"
+
+        with self.assertRaises(ValueError):
+            knowledge_curator._validate_revision(revision, original)
+
     def setUp(self):
         with knowledge_curator._provider_request_lock:
             knowledge_curator._last_provider_request_at = None
