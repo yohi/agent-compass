@@ -1197,6 +1197,15 @@ class KnowledgePipelineTests(unittest.TestCase):
             context["receipts"][candidate_id]["decision"]["kind"], "MAINTENANCE",
         )
 
+    def test_maintenance_stage_reports_recovered_ready_candidate(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        result = knowledge_pipeline.run(
+            "assisted", store, {"discover_candidates": lambda *_: []},
+            endpoint, Clock(), stage="maintenance",
+        )
+        self.assertIn(candidate["candidate_id"], result["ready_candidate_ids"])
+        self.assertEqual(result["status"], "MAINTENANCE_STAGED")
+
     def test_f002_t03_persisted_curated_candidate_survives_prebatch_interruption(self):
         candidates, _contexts, _shared, store, endpoint, provider = \
             saved_semantic_fixture()
@@ -2111,6 +2120,13 @@ class KnowledgePipelineTests(unittest.TestCase):
             store.load()[1]["batches"][batch_id]["publication_dispatch"]["attempt"],
             2,
         )
+        endpoint.publication_results = [{"status": "NOT_FOUND"}] * 2
+        for _ in range(2):
+            delayed = knowledge_pipeline.resume(
+                store.load()[1]["batches"][batch_id], endpoint, store,
+            )
+            self.assertEqual(delayed["status"], "PUBLICATION_PENDING")
+            self.assertEqual(endpoint.dispatch_calls, 2)
 
     def test_resume_publishes_pending_publication_with_explicit_runtime(self):
         result, store, endpoint = self._run_autonomous_flow(
@@ -2194,6 +2210,39 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(stale_marker["status"], "PUBLICATION_PENDING", stale_marker)
         self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_published_row_without_manifest_backfills_after_verification(self):
+        result, store, endpoint = self._run_autonomous_flow()
+        self.assertEqual(result["status"], "PUBLISHED")
+        batch_id = endpoint.plan["batch_id"]
+        head, state = store.load()
+        row = state["batches"][batch_id]
+        row.pop("publication_manifest_sha256")
+        row.pop("published_build_date")
+        store.commit(head, state)
+        endpoint.dispatch_calls = 0
+        result = knowledge_pipeline.resume(
+            row, endpoint, store,
+            runtime=knowledge_pipeline._runtime(endpoint, {}, "autonomous"),
+        )
+        self.assertEqual(result["status"], "PUBLISHED", result)
+        self.assertEqual(
+            store.load()[1]["batches"][batch_id]["publication_manifest_sha256"],
+            endpoint.verified_manifest,
+        )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        head, state = store.load()
+        row = state["batches"][batch_id]
+        row.pop("publication_manifest_sha256")
+        row.pop("published_build_date")
+        store.commit(head, state)
+        endpoint.publication_results = [{"status": "NOT_FOUND"}]
+        pending = knowledge_pipeline.resume(
+            row, endpoint, store,
+            runtime=knowledge_pipeline._runtime(endpoint, {}, "autonomous"),
+        )
+        self.assertEqual(pending["status"], "PUBLICATION_PENDING")
         self.assertEqual(endpoint.dispatch_calls, 0)
 
     def test_unmarked_published_manifest_reconciles_read_only_after_master_advances(self):

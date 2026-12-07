@@ -1870,7 +1870,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["status"] = (
             "MAINTENANCE_STAGED" if staged or result.get(
                 "attestation_pending_candidate_ids",
-            ) or result["suppressed"]
+            ) or result["ready_candidate_ids"] or result["suppressed"]
             or result["refreshed"] else
             "HELD" if result["held_candidate_ids"] or result["exceptions"]
             else "MAINTENANCE_COMPLETE"
@@ -2237,7 +2237,7 @@ def resume(batch, endpoint, store, runtime=None):
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if not isinstance(publication_row, dict) \
-            or publication_row.get("status") != "MERGED" \
+            or publication_row.get("status") not in {"MERGED", "PUBLISHED"} \
             or publication_row.get("merge_sha") != merge_sha:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     intent = publication_row.get("publication_dispatch")
@@ -2321,7 +2321,7 @@ def resume(batch, endpoint, store, runtime=None):
         try:
             head, updated = store.load()
             row = updated["batches"].get(batch_id)
-            if not isinstance(row, dict) or row.get("status") != "MERGED" \
+            if not isinstance(row, dict) or row.get("status") not in {"MERGED", "PUBLISHED"} \
                     or row.get("merge_sha") != merge_sha \
                     or row.get("publication_dispatch") != intent:
                 return False
@@ -2345,6 +2345,9 @@ def resume(batch, endpoint, store, runtime=None):
             "manifest_sha256": expected_manifest,
             "source_commit": merge_sha,
         }
+
+    if publication_row.get("status") == "PUBLISHED":
+        return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
 
     try:
         next_attempt = attempt_getter(batch_id, merge_sha)
