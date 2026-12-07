@@ -122,6 +122,23 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "head_sha": head, "conclusion": "success",
         })
 
+    def test_pull_run_requires_matching_pull_number(self):
+        head, base, branch = "a" * 40, "b" * 40, "knowledge-batches/test"
+        pull = {"number": 71, "head": {"ref": branch, "sha": head},
+                "base": {"ref": "master", "sha": base}}
+        run = {
+            "workflow_id": 123, "path": ".github/workflows/validate.yml",
+            "event": "pull_request", "head_branch": branch, "head_sha": head,
+            "status": "completed", "conclusion": "success",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "pull_requests": [{"number": 72, "head": pull["head"],
+                               "base": pull["base"]}],
+        }
+        self.assertFalse(self.require_endpoint()._pull_run_matches(
+            run, pull, 123, branch, head,
+        ))
+
     def _existing_batch_fixture(self, existing_tree_sha=None, parents=None):
         endpoint_type = self.require_endpoint()
         base = "a" * 40
@@ -1046,6 +1063,16 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 read_handoff(
                     path, context, {"run_id": 101, "run_attempt": 3},
                 )
+            malformed = json.loads(json.dumps(payload))
+            bad_binding = malformed["candidate_contexts"][candidate["candidate_id"]]
+            bad_binding["verified_evidence"][0]["source_id"] = []
+            bad_binding["source_context"][0]["source_id"] = []
+            bad_binding["evidence_digest"] = hashlib.sha256(
+                canonical(bad_binding["verified_evidence"]),
+            ).hexdigest()
+            write_handoff(path, malformed)
+            with self.assertRaises(ValueError):
+                read_handoff(path, context, {"run_id": 101, "run_attempt": 2})
 
             inside_temp = root / "runner-temp"
             inside_temp.mkdir()
@@ -1114,6 +1141,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "repository": {"full_name": "yohi/agent-compass"},
             "head_repository": {"full_name": "yohi/agent-compass"},
             "pull_requests": [{
+                "number": 71,
                 "head": {"ref": branch, "sha": head},
                 "base": {"ref": "master", "sha": base},
             }],
@@ -1258,6 +1286,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "repository": {"full_name": "yohi/agent-compass"},
             "head_repository": {"full_name": "yohi/agent-compass"},
             "pull_requests": [{
+                "number": 71,
                 "head": {"ref": branch, "sha": head},
                 "base": {"ref": "master", "sha": base},
             }],
@@ -1416,6 +1445,14 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "BATCHED",
         )
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+        api.responses["repos/yohi/agent-compass/pulls/71"] = []
+        with self.assertRaisesRegex(ValueError, "github_validation_pull_identity"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses["repos/yohi/agent-compass/pulls/71"] = pull
+        files[f"adoptions/{batch_id}.json"] = "[]\n"
+        endpoint._git_tree_entries.side_effect = [base_tree, head_tree]
+        with self.assertRaisesRegex(ValueError, "github_validation_receipt_identity"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
 
     def test_merge_batch_uses_exact_validated_head_and_normal_merge(self):
         endpoint_type = self.require_endpoint()
@@ -1758,6 +1795,12 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             builder.call_args_list[-1].args,
             (merge_sha, "2026-12-06"),
         )
+        row["status"] = "PUBLISHED"
+        row["published_build_date"] = "2026-12-05"
+        row["publication_manifest_sha256"] = manifest_sha
+        self.assertEqual(
+            endpoint.publication_build_date(batch_id, merge_sha), "2026-12-05",
+        )
 
     def test_verify_publication_uses_persisted_dispatch_run_and_date(self):
         endpoint_type = self.require_endpoint()
@@ -1988,6 +2031,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(
             endpoint.publication_dispatch_attempt(batch_id, merge_sha),
             2,
+        )
+        self.assertEqual(
+            endpoint._pages_dispatch_run_status(merge_sha, 2),
+            {"status": "NOT_FOUND"},
         )
         api.responses[dispatch_runs_path] = {
             "total_count": 0,
@@ -2422,6 +2469,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         self.assertEqual(api.calls[3][2]["base_tree"], "b" * 40)
         self.assertIs(api.calls[-1][2]["draft"], False)
+        api.responses["repos/yohi/agent-compass/git/refs"] = []
+        with self.assertRaisesRegex(ValueError, "github_batch_ref_readback"):
+            endpoint.create_batch(batch_id, base, branch, files, expected_tree)
 
     def test_create_batch_reuses_exact_existing_ref_after_interruption(self):
         (

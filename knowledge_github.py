@@ -227,6 +227,7 @@ def _read_candidate_handoff(path, context, runtime):
         for item, source_row in zip(evidence, source_context):
             if not isinstance(item, dict) \
                     or set(item) != {"source_id", "source_sha256", "locator"} \
+                    or not isinstance(item.get("source_id"), str) \
                     or not isinstance(source_row, dict) \
                     or source_row.get("source_id") != item.get("source_id") \
                     or source_row.get("source_sha256") != item.get("source_sha256") \
@@ -1315,7 +1316,8 @@ class GitHubPipelineEndpoint:
                 {"ref": full_ref, "sha": commit_sha},
             )
             obj = created_ref.get("object") if isinstance(created_ref, dict) else None
-            if created_ref.get("ref") != full_ref or not isinstance(obj, dict) \
+            if not isinstance(created_ref, dict) \
+                    or created_ref.get("ref") != full_ref or not isinstance(obj, dict) \
                     or obj.get("type") != "commit" \
                     or obj.get("sha") != commit_sha:
                 raise ValueError("github_batch_ref_readback")
@@ -1582,7 +1584,8 @@ class GitHubPipelineEndpoint:
             and run_base.get("sha") == expected_base.get("sha")
             and expected_head.get("ref") == branch
             and expected_head.get("sha") == head
-            and run_base.get("sha") == expected_base.get("sha")
+            and type(pull.get("number")) is int and pull["number"] > 0
+            and run_pull.get("number") == pull["number"]
         )
 
     def validation_authority(self, plan):
@@ -1917,7 +1920,8 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_validation_pull_unavailable") from None
         pull_head = pull.get("head") if isinstance(pull, dict) else None
         pull_base = pull.get("base") if isinstance(pull, dict) else None
-        if pull.get("number") != prepared["pr_number"] \
+        if not isinstance(pull, dict) \
+                or pull.get("number") != prepared["pr_number"] \
                 or pull.get("state") != "open" or pull.get("draft") is not False \
                 or not isinstance(pull_head, dict) \
                 or pull_head.get("ref") != branch or pull_head.get("sha") != head \
@@ -2004,7 +2008,8 @@ class GitHubPipelineEndpoint:
             )
         except (TypeError, json.JSONDecodeError, ValueError):
             raise ValueError("github_validation_receipt") from None
-        if receipt_text != canonical(receipt).decode("utf-8") + "\n" \
+        if not isinstance(receipt, dict) \
+                or receipt_text != canonical(receipt).decode("utf-8") + "\n" \
                 or receipt.get("kind") != "KNOWLEDGE_BATCH" \
                 or receipt.get("batch_id") != batch_id \
                 or receipt.get("base") != base \
@@ -2736,6 +2741,8 @@ class GitHubPipelineEndpoint:
             if intent.get("merge_sha") != merge_sha:
                 raise ValueError("github_publication_dispatch_merge")
             build_date = intent.get("build_date")
+        elif row.get("status") == "PUBLISHED" and "published_build_date" in row:
+            build_date = row["published_build_date"]
         else:
             _details, latest_run = self._latest_pages_run(merge_sha)
             build_date = (
