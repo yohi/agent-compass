@@ -901,6 +901,34 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             json.loads(result.stdout), {"status": "DISABLED"},
         )
 
+    def test_curate_snapshot_failure_retains_handoff_and_fails(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            handoff = root / "agent-compass-knowledge-101-2.json"
+            handoff.write_text("pending", encoding="utf-8")
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": temporary,
+            }
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint),
+                mock.patch.object(knowledge_github.knowledge_state, "GitStateBackend"),
+                mock.patch.object(knowledge_github, "build_providers", return_value={}),
+                mock.patch.object(knowledge_github.knowledge_pipeline, "run",
+                                  return_value={"status": "SNAPSHOT_UNAVAILABLE"}),
+                redirect_stdout(io.StringIO()),
+            ):
+                result = knowledge_github.main(["--stage", "curate"])
+            self.assertNotEqual(result, 0)
+            self.assertEqual(handoff.read_text(encoding="utf-8"), "pending")
+
     def test_cli_maintenance_stage_writes_candidate_context_handoff(self):
         candidate = make_candidate()
         base_context = make_shared_context()

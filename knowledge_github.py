@@ -3322,13 +3322,13 @@ def main(argv=None):
         )
         if not isinstance(result, dict):
             raise ValueError("pipeline_result")
+        if result.get("status") in {
+            "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
+            "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
+        }:
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 1
         if args.stage == "maintenance":
-            if result.get("status") in {
-                "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
-                "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
-            }:
-                print(json.dumps(result, ensure_ascii=False, sort_keys=True))
-                return 1
             _, state = store.load()
             context = endpoint._pipeline_context
             if not isinstance(context, dict):
