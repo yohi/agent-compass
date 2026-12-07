@@ -298,6 +298,25 @@ def build_providers(endpoint, *, env=None):
         environment.get("GITHUB_EVENT_NAME"),
         endpoint,
     )
+    extractor = None
+    gemini_key = environment.get("GEMINI_API_KEY", "")
+    if environment.get("GEMINI_FREE_TIER_CONFIRMED") == "true" \
+            and environment.get("GITHUB_EVENT_NAME") not in {"pull_request", "pull_request_target"} \
+            and isinstance(gemini_key, str) and 0 < len(gemini_key) <= 512 \
+            and "\n" not in gemini_key and "\r" not in gemini_key:
+        try:
+            import maintenance
+            import knowledge_extractor
+            extractor_config = maintenance.config(environment)
+
+            def extractor(source, content, context, store, control_endpoint, runtime, epoch, now, clock):
+                return knowledge_extractor.extract_observation(
+                    store, control_endpoint, runtime, epoch, source, content,
+                    context["targets"], context["practices"], context["registry_sha256"],
+                    gemini_key, True, extractor_config, now, clock=clock,
+                )
+        except (TypeError, ValueError):
+            extractor = None
 
     def discover_candidates(snapshot, today):
         if not isinstance(snapshot, dict) \
@@ -799,6 +818,7 @@ def build_providers(endpoint, *, env=None):
         "maintain": maintain,
         "curate": knowledge_curator.curate,
         "curator_provider": curator_provider,
+        "extract": extractor,
     }
 
 
@@ -1166,10 +1186,14 @@ class GitHubPipelineEndpoint:
             "knowledge_domains.py",
             "knowledge_policy.py",
             "knowledge_types.py",
+            "knowledge_extractor.py",
+            "knowledge_applicability.py",
+            "maintenance.py",
             "advisory.py",
             "compass.py",
             "model_selection.py",
             "registry/knowledge-policy.json",
+            "registry/maintenance.json",
             "registry/knowledge-control.json",
         )
         policy_blobs = {

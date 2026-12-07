@@ -5,7 +5,7 @@ import hashlib
 import json
 import math
 import re
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 
 MAX_CANDIDATE_BYTES = 64 * 1024
@@ -232,6 +232,7 @@ class StateAttempt(TypedDict):
     role: str | None
     reserved_at: str
     status: str
+    work_id: NotRequired[str]
 
 
 class CuratorBudget(TypedDict):
@@ -290,6 +291,9 @@ class KnowledgeState(TypedDict):
     batches: dict[str, dict]
     budgets: KnowledgeBudgets
     migration: KnowledgeMigration
+    drain_obligations: NotRequired[dict[str, dict]]
+    extraction_work: NotRequired[dict[str, dict]]
+    extraction_progress: NotRequired[dict[str, dict]]
 
 
 _TOP_LEVEL_FIELDS = frozenset(Candidate.__annotations__)

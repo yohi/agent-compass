@@ -1,7 +1,7 @@
 import copy
 import unittest
 
-from knowledge_policy import _has_domain_conflict, assess
+from knowledge_policy import _has_domain_conflict, _verify_evidence, assess
 from knowledge_types import canonical, revision_digest
 from knowledge_pipeline_fixtures import (
     digest,
@@ -22,6 +22,48 @@ class KnowledgePolicyTests(unittest.TestCase):
         result = assess(self.candidate, receipt, self.context)
         self.assertEqual(result["risk"], "HIGH")
         self.assertEqual(result["disposition"], "OWNER_REQUIRED")
+
+    def test_cross_target_policy_requires_explicit_scope_and_verified_excerpt(self):
+        text = "Agents use event-driven scheduling to handle external events."
+        candidate = make_candidate(
+            target="common", source_text=text, scope="General agent architectures",
+            en="Use event-driven scheduling.",
+        )
+        context = make_context(candidate)
+        source = context["sources"][candidate["source_id"]]
+        source.update(target="claude", publisher="Anthropic")
+        context["source_snapshots"][candidate["source_id"]].update(
+            sha256=candidate["source_sha256"], normalized_content=text,
+        )
+        self.assertIsNone(_verify_evidence(candidate, context))
+        candidate["proposed"]["en"] = "Configure Claude Code settings."
+        self.assertEqual(_verify_evidence(candidate, context), "source_target_mismatch")
+
+    def test_extractor_from_common_source_cannot_claim_unrelated_specific_target(self):
+        candidate = make_candidate(target="codex")
+        candidate["provenance"]["origin"] = "gemini-extractor"
+        context = make_context(candidate)
+        context["sources"][candidate["source_id"]].update(target="common", publisher="Anthropic")
+        self.assertEqual(_verify_evidence(candidate, context), "source_target_mismatch")
+
+    def test_cross_target_retirement_uses_existing_practice_scope(self):
+        text = "Claude Code settings enable permission isolation."
+        candidate = make_candidate(
+            target="claude-code", source_text=text, kind="PRACTICE_RETIRE",
+            practice_id="BP-001", proposed_extra={},
+        )
+        candidate["provenance"]["origin"] = "gemini-extractor"
+        candidate["proposed"] = {"practice_id": "BP-001", "status": "deprecated"}
+        context = make_context(candidate)
+        context["sources"][candidate["source_id"]].update(target="common", publisher="Anthropic")
+        context["source_snapshots"][candidate["source_id"]].update(
+            sha256=candidate["source_sha256"], normalized_content=text,
+        )
+        context["practices"]["BP-001"] = {
+            "id": "BP-001", "target": "claude-code", "scope": "Claude Code configurations",
+            "en": "Configure Claude Code permissions.", "ja": "Claude Codeを設定する。",
+        }
+        self.assertIsNone(_verify_evidence(candidate, context))
 
     def test_adopt_invalid_rejects(self):
         receipt = make_curator_result(self.candidate, self.context, risk="INVALID")

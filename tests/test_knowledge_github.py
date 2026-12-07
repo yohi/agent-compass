@@ -673,6 +673,39 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertTrue(callable(providers["maintain"]))
         self.assertTrue(callable(providers["discover_candidates"]))
 
+    def test_policy_identity_binds_extractor_and_applicability_implementation(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        endpoint._runtime_context = {
+            "master_sha": endpoint._local_head(), "workflow_blob_sha": "f" * 40,
+            "control_epoch": 7, "run_id": 101, "run_attempt": 1,
+        }
+        def blobs(changed):
+            return lambda _commit, path: hashlib.sha256(
+                (path + ("-changed" if path == changed else "")).encode(),
+            ).hexdigest()[:40]
+        with mock.patch.object(endpoint, "_git_blob", side_effect=blobs(None)):
+            initial = endpoint.pipeline_snapshot()["context"]["policy_identity"]
+        for name in ("knowledge_extractor.py", "knowledge_applicability.py", "maintenance.py",
+                     "registry/maintenance.json"):
+            with self.subTest(name=name), mock.patch.object(endpoint, "_git_blob", side_effect=blobs(name)):
+                self.assertNotEqual(initial, endpoint.pipeline_snapshot()["context"]["policy_identity"])
+
+    def test_extractor_provider_requires_free_flag_valid_key_and_non_pr_event(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        for env in (
+            {"GEMINI_API_KEY": "fixture"},
+            {"GEMINI_API_KEY": "bad\nkey", "GEMINI_FREE_TIER_CONFIRMED": "true"},
+            {"GEMINI_API_KEY": "fixture", "GEMINI_FREE_TIER_CONFIRMED": "true",
+             "GITHUB_EVENT_NAME": "pull_request"},
+        ):
+            with self.subTest(env=env):
+                self.assertIsNone(knowledge_github.build_providers(endpoint, env=env).get("extract"))
+        providers = knowledge_github.build_providers(endpoint, env={
+            "GEMINI_API_KEY": "fixture", "GEMINI_FREE_TIER_CONFIRMED": "true",
+            "GITHUB_EVENT_NAME": "schedule",
+        })
+        self.assertTrue(callable(providers.get("extract")))
+
     def test_maintenance_provider_publishes_only_a_canonical_typed_receipt(self):
         endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
         providers = knowledge_github.build_providers(endpoint, env={})

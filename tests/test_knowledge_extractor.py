@@ -1,0 +1,474 @@
+import copy
+from datetime import datetime, timezone
+from datetime import timedelta
+import hashlib
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import knowledge_extractor
+import knowledge_state
+import maintenance
+import compass
+from knowledge_types import validate_candidate
+from test_knowledge_pipeline import PipelineEndpoint
+
+
+class ExtractorReservationTests(unittest.TestCase):
+    def setUp(self):
+        self.endpoint = PipelineEndpoint()
+        self.store = knowledge_state.InMemoryStore()
+        self.config = maintenance.config()
+        head, state = self.store.load()
+        self.work = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        )
+        self.store.commit(head, state)
+
+    def call(self, reservation, enabled=True):
+        return knowledge_extractor.call_reserved(
+            self.store, self.endpoint, self.endpoint.runtime, 7,
+            self.work, reservation, "synthetic-key", enabled, "synthetic", {}, self.config,
+            now=datetime(2026, 12, 4, 12, tzinfo=timezone.utc),
+        )
+
+    def test_missing_reservation_and_disabled_extractor_never_infer(self):
+        with patch.object(maintenance, "_prepare_model_transport") as prepare:
+            self.assertIsNone(self.call("f" * 64))
+            self.assertIsNone(self.call("f" * 64, enabled=False))
+            prepare.assert_not_called()
+    def test_multibyte_chunk_offsets_and_distinct_targets(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "前文です。\nAgents use event-driven scheduling for external events.\nClaude API requests use a header."
+        cursor = len("前文です。\n")
+        excerpt = text[cursor:]
+        fingerprint = hashlib.sha256(text.encode()).hexdigest()
+        row = {"identity": "a" * 64, "fingerprint": fingerprint, "cursor": cursor, "origin": "initial"}
+        targets = {
+            "common": {"id": "common", "kind": "common", "name": "Shared conventions"},
+            "claude": {"id": "claude", "kind": "family", "name": "Claude"},
+        }
+        def proposal(target, quote, scope):
+            return {"action": "add", "practice_id": "", "target": target,
+                    "category": "workflow", "status": "candidate",
+                    "en": "Use scheduling." if target == "common" else "Use Claude API headers.",
+                    "ja": "適切に設定する。", "scope": scope, "reason": "Fixture.",
+                    "evidence_quote": quote}
+        value = {"proposals": [
+            proposal("common", "Agents use event-driven scheduling for external events.",
+                     "General agent architectures"),
+            proposal("claude", "Claude API requests use a header.", "Claude API requests"),
+        ]}
+        archive = maintenance.validate_proposals(
+            value, source, row, {}, excerpt, maintenance.config(),
+            "gemini-3.8-flash", True, targets=targets,
+        )
+        candidates = knowledge_extractor.convert_candidates(
+            archive, source, text, {}, "b" * 64, "2026-12-04T00:00:00Z",
+            targets=targets, chunk_end=len(text),
+        )
+        self.assertEqual({candidate["target"] for candidate in candidates}, {"common", "claude"})
+        for candidate in candidates:
+            validate_candidate(candidate)
+            self.assertEqual(candidate["proposed"]["status"], "conditional")
+            self.assertEqual(candidate["state"], "EXTRACTED")
+            loc = candidate["evidence"][0]["locator"]
+            selected = text[loc["start"]:loc["end"]]
+            self.assertGreaterEqual(loc["start"], cursor)
+            self.assertEqual(hashlib.sha256(selected.encode()).hexdigest(), loc["excerpt_sha256"])
+        archive["proposals"][0]["evidence_locator"]["quote_sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            knowledge_extractor.convert_candidates(
+                archive, source, text, {}, "b" * 64, "2026-12-04T00:00:00Z",
+                targets=targets, chunk_end=len(text),
+            )
+
+    def test_utf8_chunk_cursor_advances_in_codepoints_across_multiple_chunks(self):
+        source = {"id": "fixture", "target": "common", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "日本語の情報です。\n" * 3000
+        row = maintenance.observe(maintenance.empty_state(), source, text, "2026-12-04")
+        _, first, partial, next_cursor = maintenance.make_prompt(
+            source, text, row, {}, self.config, True,
+        )
+        self.assertTrue(partial)
+        self.assertEqual(first, text[:next_cursor])
+        row["cursor"] = next_cursor
+        _, second, _, after_second = maintenance.make_prompt(source, text, row, {}, self.config, True)
+        self.assertEqual(second, text[next_cursor:after_second])
+        self.assertGreater(after_second, next_cursor)
+
+    def test_reserved_attempt_is_consumed_before_call_and_cannot_be_reused(self):
+        head, state = self.store.load()
+        knowledge_state.reserve(state, self.work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": self.config["models"]["classify"]["id"],
+            "reservation_id": "f" * 64,
+        }, datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+        self.store.commit(head, state)
+
+        def infer():
+            self.assertEqual(self.store.load()[1]["attempts"]["f" * 64]["status"], "CONSUMED")
+            return {"decision": "no_action", "reason": "fixture"}
+
+        with patch.object(maintenance, "_prepare_model_transport", return_value=infer):
+            self.assertEqual(self.call("f" * 64)["decision"], "no_action")
+            self.assertIsNone(self.call("f" * 64))
+
+    def test_control_change_denies_inference(self):
+        head, state = self.store.load()
+        knowledge_state.reserve(state, self.work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": self.config["models"]["classify"]["id"],
+            "reservation_id": "f" * 64,
+        }, datetime(2026, 12, 4, 12, tzinfo=timezone.utc))
+        self.store.commit(head, state)
+        self.endpoint.control = copy.deepcopy(self.endpoint.control)
+        self.endpoint.control["content"] = b"invalid"
+        with patch.object(maintenance, "_prepare_model_transport") as prepare:
+            self.assertIsNone(self.call("f" * 64))
+            prepare.assert_not_called()
+
+    def test_offline_classification_then_extraction_persists_candidates_once(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"},
+                   "claude": {"id": "claude", "kind": "family", "name": "Claude"}}
+        proposal = {"action": "add", "practice_id": "", "target": "common",
+                    "category": "workflow", "status": "candidate",
+                    "en": "Use event-driven scheduling.", "ja": "イベントに応じて処理する。",
+                    "scope": "General agent architectures", "reason": "Fixture.",
+                    "evidence_quote": text}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        responses = iter([{"decision": "analyze", "reason": "fixture"},
+                          {"proposals": [proposal]}])
+        def prepared(*args, **kwargs):
+            return lambda: next(responses)
+        with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, text, targets, {}, "b" * 64, "synthetic-key", True,
+                self.config, now,
+            )
+            self.assertEqual(result["status"], "CONTINUE")
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, text, targets, {}, "b" * 64, "synthetic-key", True,
+                self.config, now + timedelta(seconds=15),
+            )
+            self.assertEqual(result["status"], "COMPLETE")
+            self.assertEqual(len(result["candidates"]), 1)
+        state = self.store.load()[1]
+        self.assertEqual(len(state["candidates"]), 1)
+        self.assertEqual(state["extraction_progress"]["fixture"]["status"], "COMPLETE")
+        self.assertEqual(state["extraction_progress"]["fixture"]["completed"]["disposition"],
+                         "CANDIDATES")
+        completed_work = state["extraction_progress"]["fixture"]["completed"]["work_id"]
+        self.assertEqual(state["extraction_work"][completed_work]["disposition"], "CANDIDATES")
+        self.assertEqual(sum(state["budgets"]["extractor"]["usage"].values()), 2)
+
+    def test_only_unavailable_analysis_routes_to_alternate(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"},
+                   "claude": {"id": "claude", "kind": "family", "name": "Claude"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        responses = iter([{"decision": "analyze", "reason": "fixture"},
+                          HTTPError("https://example.invalid", 404, "fixture", {}, None)])
+        def prepared(*_):
+            def send():
+                value = next(responses)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return send
+        with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
+            for instant in (now, now + timedelta(seconds=15)):
+                knowledge_extractor.extract_observation(
+                    self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                    targets, {}, "b" * 64, "synthetic-key", True, self.config, instant,
+                )
+        self.assertEqual(self.store.load()[1]["extraction_progress"]["fixture"]["stage"], "alternate")
+
+    def test_schema_failure_is_not_an_empty_result_or_same_day_retry(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(maintenance, "_prepare_model_transport", return_value=lambda: {"unexpected": []}):
+            for instant in (now, now + timedelta(seconds=15)):
+                result = knowledge_extractor.extract_observation(
+                    self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                    targets, {}, "b" * 64, "synthetic-key", True, self.config, instant,
+                )
+                self.assertEqual(result["status"], "FAILED")
+        state = self.store.load()[1]
+        self.assertEqual(sum(state["budgets"]["extractor"]["usage"].values()), 1)
+        self.assertEqual(state["extraction_progress"]["fixture"]["status"], "PENDING")
+        self.assertEqual(state["extraction_progress"]["fixture"]["failure"]["code"], "schema")
+
+    def test_interrupted_consumed_attempt_is_not_reserved_again_same_day(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            )
+        head, state = self.store.load()
+        reservation = state["extraction_progress"]["fixture"]["reservation_id"]
+        state["attempts"][reservation]["status"] = "CONSUMED"
+        self.store.commit(head, state)
+        with patch.object(maintenance, "_prepare_model_transport") as prepare:
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=15),
+            )
+            prepare.assert_not_called()
+        self.assertEqual(len(self.store.load()[1]["attempts"]), 1)
+
+    def test_interrupted_attempt_blocks_other_work_same_day(self):
+        state = knowledge_state.empty_state()
+        one = knowledge_state.register_extraction_work(state, "one", "a" * 64, 0, 10, "classify")
+        two = knowledge_state.register_extraction_work(state, "two", "b" * 64, 0, 10, "classify")
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        route = {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                 "role": "classify", "model": "gemini-3.5-flash-lite"}
+        reservation = knowledge_state.reserve(state, one, route, now)
+        state["attempts"][reservation["reservation_id"]]["status"] = "CONSUMED"
+        result = knowledge_state.reserve(state, two, route, now + timedelta(seconds=30))
+        self.assertEqual((result["status"], result["reason"]), ("WAIT_QUOTA", "extractor_inflight_unknown"))
+
+    def test_spacing_is_measured_after_the_previous_request_finishes(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(maintenance, "_prepare_model_transport",
+                          return_value=lambda: {"decision": "analyze", "reason": "fixture"}):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+                clock=lambda: now + timedelta(seconds=12, microseconds=900000),
+            )
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=27),
+            )
+        self.assertEqual(result["status"], "WAIT_QUOTA")
+
+    def test_previous_day_reservation_cannot_pay_for_new_day_inference(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            )
+        with patch.object(maintenance, "_prepare_model_transport",
+                          return_value=lambda: {"decision": "no_action", "reason": "fixture"}):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(days=1),
+            )
+        state = self.store.load()[1]
+        self.assertEqual(len(state["attempts"]), 2)
+        self.assertEqual(state["budgets"]["extractor"]["usage"]["gemini-3.5-flash-lite"], 1)
+
+    def test_recovered_reservation_waits_after_newer_request(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        with patch.object(knowledge_extractor, "_call_reserved_outcome", return_value={"status": "FENCE"}):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            )
+        head, state = self.store.load()
+        other = knowledge_state.register_extraction_work(state, "other", "c" * 64, 0, 10, "classify")
+        reserved = knowledge_state.reserve(state, other, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": "gemini-3.5-flash-lite",
+        }, now + timedelta(seconds=15))
+        state["attempts"][reserved["reservation_id"]]["status"] = "FINISHED"
+        self.store.commit(head, state)
+        with patch.object(maintenance, "_prepare_model_transport") as prepare:
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=20),
+            )
+            self.assertEqual(result["status"], "WAIT_QUOTA")
+            prepare.assert_not_called()
+
+    def test_503_retry_waits_30_seconds_and_then_allows_alternate(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        outcomes = iter([{"decision": "analyze", "reason": "fixture"}, 503, 503])
+        def prepared(*_):
+            def send():
+                value = next(outcomes)
+                if value == 503:
+                    raise HTTPError("https://example.invalid", 503, "fixture", {}, None)
+                return value
+            return send
+        def step(seconds):
+            return knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=seconds),
+            )
+        with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
+            step(0)
+            step(15)
+            step(30)
+            self.assertEqual(sum(self.store.load()[1]["budgets"]["extractor"]["usage"].values()), 2)
+            step(45)
+        state = self.store.load()[1]
+        self.assertEqual(sum(state["budgets"]["extractor"]["usage"].values()), 3)
+        self.assertEqual(state["extraction_progress"]["fixture"]["stage"], "alternate")
+
+    def test_retry_interval_starts_after_failure_and_keeps_subsecond_precision(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        start = datetime(2026, 12, 4, 12, tzinfo=timezone.utc).replace(microsecond=900000)
+        responses = iter([{"decision": "analyze", "reason": "fixture"}, 503])
+        def prepared(*_):
+            def send():
+                value = next(responses)
+                if value == 503:
+                    raise HTTPError("https://example.invalid", 503, "fixture", {}, None)
+                return value
+            return send
+        with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, start,
+            )
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                start + timedelta(seconds=15),
+                clock=lambda: start + timedelta(seconds=25),
+            )
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                start + timedelta(seconds=54.5),
+            )
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(len(self.store.load()[1]["attempts"]), 2)
+
+    def test_auth_failure_blocks_all_models_without_alternate(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        def fail():
+            raise HTTPError("https://example.invalid", 401, "fixture", {}, None)
+        with patch.object(maintenance, "_prepare_model_transport", return_value=fail):
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                datetime(2026, 12, 4, 12, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result["status"], "FAILED")
+        state = self.store.load()[1]
+        self.assertEqual(state["budgets"]["extractor"]["blocked"], ["all"])
+        self.assertEqual(state["extraction_progress"]["fixture"]["stage"], "classify")
+
+    def test_synthetic_offline_official_source_fixtures_produce_unadopted_targets(self):
+        # Synthetic sentences for offline contract tests, not quotations from
+        # the named pages and not actual Gemini or official-provider answers.
+        fixtures = [
+            ("https://claude.com/resources/articles/building-always-on-agents",
+             "Anthropic", "common", "claude",
+             "Agents use event-driven scheduling, durable memory, permission isolation, and human approval.",
+             "Claude API permissions require explicit approval."),
+            ("https://www.anthropic.com/research/effective-context-engineering-for-ai-agents",
+             "Anthropic", "common", "claude",
+             "Agents manage context, retrieve information, and delegate to subagents during long-running tasks.",
+             "Claude API context uses scoped requests."),
+            ("https://openai.com/index/harness-engineering/",
+             "OpenAI", "codex", "codex",
+             "Agents use harness engineering and verification to check changes.",
+             "Codex settings control workspace permissions."),
+        ]
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"},
+                   "claude": {"id": "claude", "kind": "family", "name": "Claude"},
+                   "codex": {"id": "codex", "kind": "harness", "name": "Codex"}}
+        for index, (url, publisher, source_target, specific, general, vendor) in enumerate(fixtures):
+            source = {"id": f"fixture-{index}", "url": url, "publisher": publisher,
+                      "target": source_target}
+            content = general + "\n" + vendor
+            row = maintenance.observe(maintenance.empty_state(), source, content, "2026-12-04")
+            proposals = []
+            for target, quote, scope in (
+                ("common", general, "General agent architectures"),
+                (specific, vendor, targets[specific]["name"] + " usage"),
+            ):
+                proposals.append({
+                    "action": "add", "practice_id": "", "target": target,
+                    "category": "workflow", "status": "candidate",
+                    "en": "Use a verified workflow.", "ja": "検証可能な手順を使用する。",
+                    "scope": scope, "reason": "Synthetic fixture.", "evidence_quote": quote,
+                })
+            archive = maintenance.validate_proposals(
+                {"proposals": proposals}, source, row, {}, content,
+                self.config, "gemini-3.8-flash", False, targets=targets,
+            )
+            converted = knowledge_extractor.convert_candidates(
+                archive, source, content, {}, "b" * 64, "2026-12-04T00:00:00Z",
+                targets=targets, chunk_end=len(content),
+            )
+            self.assertEqual({item["target"] for item in converted}, {"common", specific})
+            self.assertTrue(all(item["state"] == "EXTRACTED" for item in converted))
+
+    def test_update_and_retirement_preserve_expected_record_digest(self):
+        sources, targets, practices = compass.load_registry()
+        source = sources["agents-md"]
+        text = "Agents should retain project-specific setup instructions."
+        row = maintenance.observe(maintenance.empty_state(), source, text, "2026-12-04")
+        base = {"practice_id": "BP-001", "target": practices["BP-001"]["target"],
+                "category": "persistent-instructions", "en": "Retain setup guidance.",
+                "ja": "設定手順を維持する。", "scope": "Agent project instructions.",
+                "reason": "Synthetic fixture.", "evidence_quote": text}
+        for action, status, expected_type in (
+            ("amend", "recommended", "PRACTICE_UPDATE"),
+            ("deprecate", "deprecated", "PRACTICE_RETIRE"),
+        ):
+            archive = maintenance.validate_proposals(
+                {"proposals": [{**base, "action": action, "status": status}]},
+                source, row, practices, text, self.config, "gemini-3.8-flash", False,
+                targets=targets,
+            )
+            candidate = knowledge_extractor.convert_candidates(
+                archive, source, text, practices, "b" * 64, "2026-12-04T00:00:00Z",
+                targets=targets, chunk_end=len(text),
+            )[0]
+            self.assertEqual(candidate["type"], expected_type)
+            self.assertEqual(candidate["expected_record_digest"],
+                             hashlib.sha256(knowledge_extractor.canonical(practices["BP-001"])).hexdigest())
+            if action == "deprecate":
+                self.assertEqual(set(candidate["proposed"]), {"practice_id", "status"})

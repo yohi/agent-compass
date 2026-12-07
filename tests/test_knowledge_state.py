@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import unittest
 
+import knowledge_state
 from knowledge_state import (
     GitStateBackend,
     InMemoryStore,
@@ -55,6 +56,202 @@ class KnowledgeStateTests(unittest.TestCase):
     def add_candidate(state):
         state["candidates"][candidate()["candidate_id"]] = candidate()
         return state
+
+    def test_extraction_work_reservation_survives_git_roundtrip_without_candidate(self):
+        state = empty_state()
+        work_id = knowledge_state.register_extraction_work(
+            state, "agents-md", "b" * 64, 0, 100, "classify",
+        )
+        reservation = reserve(
+            state, work_id,
+            {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+             "role": "classify", "model": "gemini-3.5-flash-lite",
+             "reservation_id": "f" * 64},
+            self.now,
+        )
+        self.assertEqual(reservation["status"], "RESERVED")
+        self.assertEqual(state["candidates"], {})
+        restored = GitStateBackend._state_from_tree(GitStateBackend.files_for(state))
+        self.assertEqual(restored, state)
+        self.assertEqual(restored["extraction_work"][work_id]["attempts"], 1)
+        self.assertEqual(restored["attempts"]["f" * 64]["work_id"], work_id)
+        with self.assertRaises(ValueError):
+            reserve(restored, work_id,
+                    {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                     "role": "classify", "model": "gemini-3.5-flash-lite",
+                     "reservation_id": "f" * 64},
+                    self.now + timedelta(seconds=15))
+
+    def test_extraction_work_identity_and_quota_are_bound_to_stage_and_snapshot(self):
+        state = empty_state()
+        classify = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        )
+        self.assertEqual(classify, knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        ))
+        self.assertNotEqual(classify, knowledge_state.register_extraction_work(
+            state, "agents-md", "b" * 64, 0, 32, "classify",
+        ))
+        route = {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                 "role": "analyze", "model": "gemini-3.8-flash"}
+        with self.assertRaisesRegex(ValueError, "reservation_work_stage"):
+            reserve(state, classify, route, self.now)
+        self.assertEqual(state["budgets"]["extractor"]["usage"], {})
+
+    def test_work_attempt_count_cannot_be_reset_while_reservations_exist(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(
+            state, "agents-md", "a" * 64, 0, 32, "classify",
+        )
+        reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": "gemini-3.5-flash-lite",
+        }, self.now)
+        state["extraction_work"][work]["attempts"] = 0
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
+    def test_extraction_progress_roundtrips_and_legacy_ready_is_not_overwritten(self):
+        state = empty_state()
+        legacy = {"fingerprint": "a" * 64, "cursor": 20, "stage": "ready",
+                  "next_cursor": 30, "document_end": False}
+        state["migration"]["source_cursors"]["agents-md"] = copy.deepcopy(legacy)
+        self.assertIsNone(knowledge_state.begin_extraction(
+            state, "agents-md", "a" * 64,
+        ))
+        self.assertEqual(state["migration"]["source_cursors"]["agents-md"], legacy)
+        started = knowledge_state.begin_extraction(state, "agents-md", "b" * 64)
+        self.assertIsNone(started)
+        self.assertEqual(state["migration"]["source_cursors"]["agents-md"], legacy)
+
+        state["migration"]["source_cursors"]["agents-md"]["stage"] = "done"
+        started = knowledge_state.begin_extraction(state, "agents-md", "b" * 64)
+        self.assertEqual(started["cursor"], 0)
+        self.assertEqual(started["stage"], "classify")
+        restored = GitStateBackend._state_from_tree(GitStateBackend.files_for(state))
+        self.assertEqual(restored, state)
+
+    def test_migrated_cursor_only_resumes_exact_known_snapshot(self):
+        state = empty_state()
+        state["migration"]["source_cursors"]["agents-md"] = {
+            "fingerprint": "a" * 64, "cursor": 20, "stage": "analyze",
+        }
+        started = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        self.assertEqual((started["cursor"], started["stage"]), (20, "analyze"))
+
+    def test_changed_legacy_pending_snapshot_is_preserved_not_called_complete(self):
+        state = empty_state()
+        legacy = {"fingerprint": "a" * 64, "cursor": 20, "stage": "analyze"}
+        state["migration"]["source_cursors"]["agents-md"] = copy.deepcopy(legacy)
+        started = knowledge_state.begin_extraction(state, "agents-md", "b" * 64)
+        self.assertEqual((started["source_sha256"], started["cursor"], started["stage"]),
+                         ("b" * 64, 0, "classify"))
+        self.assertEqual(state["migration"]["source_cursors"]["agents-md"], legacy)
+
+    def test_completed_migrated_snapshot_does_not_block_later_snapshot(self):
+        state = empty_state()
+        state["migration"]["source_cursors"]["agents-md"] = {
+            "fingerprint": "a" * 64, "cursor": 20, "stage": "analyze",
+        }
+        progress = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 20, 30, "analyze")
+        attempt = reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "analyze", "model": "gemini-3.8-flash",
+        }, self.now)
+        state["attempts"][attempt["reservation_id"]]["status"] = "FINISHED"
+        progress.update(status="COMPLETE", stage="done", cursor=30, completed={
+            "work_id": work, "reservation_id": attempt["reservation_id"],
+            "chunk_end": 30, "disposition": "NO_PROPOSAL",
+        })
+        next_progress = knowledge_state.begin_extraction(state, "agents-md", "b" * 64)
+        self.assertEqual((next_progress["cursor"], next_progress["stage"]), (0, "classify"))
+        self.assertEqual(state["migration"]["source_cursors"]["agents-md"]["stage"], "analyze")
+
+    def test_complete_extraction_requires_durable_disposition(self):
+        state = empty_state()
+        progress = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        progress.update(status="COMPLETE", stage="done", cursor=1)
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
+    def test_changed_snapshot_supersedes_inflight_cursor_without_destroying_it(self):
+        state = empty_state()
+        previous = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        previous["cursor"] = 42
+        current = knowledge_state.begin_extraction(state, "agents-md", "b" * 64)
+        self.assertEqual((current["source_sha256"], current["cursor"]), ("b" * 64, 0))
+        self.assertEqual(current["history"][0]["source_sha256"], "a" * 64)
+        self.assertEqual(current["history"][0]["cursor"], 42)
+        self.assertEqual(current["history"][0]["status"], "PENDING")
+
+    def test_extraction_work_respects_configured_role_and_interval_limits(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 0, 32, "classify")
+        route = {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                 "role": "classify", "model": "gemini-3.5-flash-lite",
+                 "role_limit": 2, "min_interval_seconds": 30}
+        self.assertEqual(reserve(state, work, route, self.now)["status"], "RESERVED")
+        self.assertEqual(reserve(state, work, route, self.now + timedelta(seconds=15))["status"], "WAIT_QUOTA")
+        self.assertEqual(reserve(state, work, route, self.now + timedelta(seconds=30))["status"], "RESERVED")
+        self.assertEqual(reserve(state, work, route, self.now + timedelta(seconds=60))["status"], "WAIT_QUOTA")
+
+    def test_extraction_interval_does_not_truncate_fractional_request_time(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 0, 32, "classify")
+        route = {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                 "role": "classify", "model": "gemini-3.5-flash-lite"}
+        instant = self.now.replace(microsecond=900000)
+        self.assertEqual(reserve(state, work, route, instant)["status"], "RESERVED")
+        self.assertEqual(reserve(state, work, route, instant + timedelta(seconds=14.2))["status"], "WAIT_QUOTA")
+        self.assertEqual(reserve(state, work, route, instant + timedelta(seconds=15))["status"], "RESERVED")
+
+    def test_unattributed_migrated_usage_cannot_bypass_role_limit(self):
+        state = empty_state()
+        state["budgets"]["extractor"].update(
+            day_pacific="2026-12-04", usage={"gemini-3.5-flash-lite": 10},
+        )
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 0, 32, "analyze")
+        result = reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "analyze", "model": "gemini-3.8-flash",
+        }, self.now)
+        self.assertEqual((result["status"], result["reason"]), ("WAIT_QUOTA", "extractor_role_limit"))
+        self.assertEqual(state["budgets"]["extractor"]["usage"], {"gemini-3.5-flash-lite": 10})
+
+    def test_progress_cannot_bind_a_reservation_to_a_different_chunk(self):
+        state = empty_state()
+        progress = knowledge_state.begin_extraction(state, "agents-md", "a" * 64)
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 0, 32, "classify")
+        attempt = reserve(state, work, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": "gemini-3.5-flash-lite",
+        }, self.now)
+        progress.update(cursor=1, work_id=work, reservation_id=attempt["reservation_id"],
+                        next_cursor=32)
+        with self.assertRaises(ValueError):
+            validate_state(state)
+
+    def test_empty_optional_extraction_work_roundtrips(self):
+        state = empty_state()
+        state["extraction_work"] = {}
+        self.assertEqual(GitStateBackend._state_from_tree(GitStateBackend.files_for(state)), state)
+
+    def test_work_quota_rolls_at_pacific_midnight_without_resetting_history(self):
+        state = empty_state()
+        work = knowledge_state.register_extraction_work(state, "agents-md", "a" * 64, 0, 32, "classify")
+        route = {"kind": "extractor", "provider": "google-ai-studio-free-tier",
+                 "role": "classify", "model": "gemini-3.5-flash-lite", "role_limit": 1}
+        before = datetime(2026, 12, 4, 7, 59, tzinfo=timezone.utc)
+        first = reserve(state, work, route, before)
+        state["attempts"][first["reservation_id"]]["status"] = "FINISHED"
+        self.assertEqual(reserve(state, work, route, before + timedelta(seconds=30))["status"], "WAIT_QUOTA")
+        after = datetime(2026, 12, 4, 8, 1, tzinfo=timezone.utc)
+        second = reserve(state, work, route, after)
+        self.assertEqual(second["status"], "RESERVED")
+        self.assertEqual(state["budgets"]["extractor"]["day_pacific"], "2026-12-04")
+        self.assertEqual(len(state["attempts"]), 2)
 
     def test_competing_commits_from_same_head_reject_second_without_force(self):
         store = InMemoryStore()

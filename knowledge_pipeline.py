@@ -6,7 +6,7 @@ Owner-authorized operation.
 """
 import base64
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
@@ -1600,6 +1600,36 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         due = knowledge_domains.select_revalidation(
             sources, evidence, observations, today,
         )
+        if stage != "curate" and state is not None:
+            pending = {
+                source_id for source_id, progress in state.get("extraction_progress", {}).items()
+                if isinstance(progress, dict) and progress.get("status") == "PENDING"
+            } if callable(providers.get("extract")) else set()
+            pending.update(
+                candidate.get("source_id") for candidate in state["candidates"].values()
+                if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
+                and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and candidate.get("provenance", {}).get("origin") == "gemini-extractor"
+            )
+            eligible = {
+                row["id"] for row in sources if isinstance(row, dict)
+                and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
+                and isinstance(row.get("id"), str)
+            }
+            pending = sorted(
+                (pending & eligible) - {row["source_id"] for row in due},
+                key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
+            )
+            if pending:
+                resume_selection = {"source_id": pending[0], "priority": "DUE",
+                                    "reason": "extraction_resume"}
+                if len(due) < knowledge_domains._REVALIDATION_SLOTS:
+                    due.append(resume_selection)
+                else:
+                    for index in range(len(due) - 1, -1, -1):
+                        if due[index].get("priority") != "PROTECTIVE":
+                            due[index] = resume_selection
+                            break
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
     if stage == "curate":
@@ -1724,8 +1754,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     receipts = []
     fetcher = providers.get("fetch_source")
     maintainer = providers.get("maintain")
+    extractor = providers.get("extract")
     source_index = {row["id"]: row for row in sources if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
+    extraction_ids = sorted({
+        selected["source_id"] for selected in due
+        if selected["source_id"] in source_index
+    })
+    extraction_pick = extraction_ids[
+        date.fromisoformat(today).toordinal() % len(extraction_ids)
+    ] if extraction_ids else None
     for selected in due:
         if selected["source_id"] in ready_resume_source_ids:
             # A durable READY maintenance candidate is replayed from its
@@ -1751,13 +1789,49 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if isinstance(fetched, dict) and fetched.get("complete") is True \
                 and isinstance(fetched.get("normalized_content"), str) \
                 and isinstance(fetched.get("sha256"), str) \
-                and fetched.get("final_url") == source_row.get("url"):
+                and fetched.get("final_url") == source_row.get("url") \
+                and hashlib.sha256(fetched["normalized_content"].encode("utf-8")).hexdigest() \
+                == fetched["sha256"]:
             context.setdefault("source_snapshots", {})[source_row["id"]] = {
                 "final_url": fetched["final_url"],
                 "normalized_content": fetched["normalized_content"],
                 "complete": True,
                 "sha256": fetched["sha256"],
             }
+            for saved in work:
+                if isinstance(saved, dict) and saved.get("source_id") == source_row["id"] \
+                        and saved.get("operation_kind") == "SEMANTIC":
+                    binding = _observed_candidate_context(saved, context, source_row, fetched, today)
+                    if binding is not None:
+                        candidate_contexts[saved["candidate_id"]] = binding
+            if stage != "curate" and not quota_unknown and callable(extractor) \
+                    and source_row["id"] == extraction_pick:
+                try:
+                    extraction = extractor(
+                        deepcopy(source_row), fetched["normalized_content"], context,
+                        store, endpoint, runtime, control["epoch"], _now_utc(clock),
+                        lambda: _now_utc(clock),
+                    )
+                    extracted = extraction.get("candidates", []) if isinstance(extraction, dict) else []
+                    if not isinstance(extracted, list):
+                        raise ValueError("extractor_result")
+                    _, saved_state = store.load()
+                    for candidate in extracted:
+                        checked = validate_candidate(candidate)
+                        stored = saved_state["candidates"].get(checked["candidate_id"])
+                        if not isinstance(stored, dict) or revision_digest(stored) != revision_digest(checked):
+                            raise ValueError("extractor_candidate_not_persisted")
+                        binding = _observed_candidate_context(
+                            checked, context, source_row, fetched, today,
+                        )
+                        if binding is None:
+                            raise ValueError("extractor_evidence_invalid")
+                        candidate_contexts[checked["candidate_id"]] = binding
+                        if checked["candidate_id"] not in persisted_work_ids:
+                            work.append(checked)
+                except Exception:
+                    result["exceptions"].append({"source_id": source_row["id"],
+                                                 "reason": "extraction_failed"})
         for item in items:
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids \

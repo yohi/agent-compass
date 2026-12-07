@@ -236,7 +236,12 @@ def _verify_evidence(candidate, context):
             index = indexes.get(index_id) if isinstance(indexes, dict) else None
             if isinstance(index, dict) and isinstance(index.get("target"), str):
                 allowed_targets.add(index["target"])
-        if not isinstance(source_target, str) or source_target not in allowed_targets:
+        extractor_origin = candidate["provenance"].get("origin") == "gemini-extractor"
+        cross_target = isinstance(source_target, str) and (
+            source_target not in allowed_targets
+            or extractor_origin
+        )
+        if not isinstance(source_target, str):
             return "source_target_mismatch"
         if not isinstance(snapshot, dict):
             return "evidence_snapshot_missing"
@@ -265,6 +270,21 @@ def _verify_evidence(candidate, context):
         excerpt = content[start:end]
         if hashlib.sha256(excerpt.encode("utf-8")).hexdigest() != locator["excerpt_sha256"]:
             return "evidence_locator_invalid"
+        if cross_target:
+            import knowledge_applicability
+            proposed = candidate["proposed"]
+            if candidate["type"] == "PRACTICE_RETIRE":
+                practices = context.get("practices", {})
+                record = practices.get(proposed.get("practice_id")) if isinstance(practices, dict) else None
+                if not isinstance(record, dict) or record.get("target") != candidate["target"]:
+                    return "source_target_mismatch"
+                proposed = record
+            if candidate["type"] not in {"PRACTICE_ADD", "PRACTICE_UPDATE", "PRACTICE_RETIRE"} \
+                    or not knowledge_applicability.permits(
+                        source, candidate["target"], context.get("targets"),
+                        excerpt, proposed.get("scope"), proposed.get("en"), proposed.get("ja", ""),
+                    ):
+                return "source_target_mismatch"
     if candidate["source_id"] not in {item["source_id"] for item in evidence}:
         return "primary_evidence_missing"
     primary = snapshots.get(candidate["source_id"])
