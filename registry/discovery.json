@@ -253,5 +253,18 @@
       "claude-"
     ],
     "publisher": "Anthropic"
+  },
+  {
+    "id": "kimi-blog",
+    "target": "kimi",
+    "url": "https://www.kimi.ai/blog/",
+    "format": "html",
+    "prefixes": [
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "kimi-"
+    ],
+    "publisher": "Moonshot AI"
   }
 ]
