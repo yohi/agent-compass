@@ -114,6 +114,25 @@ def _candidate_handoff_path(env, root):
     return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
 
 
+def _fit_handoff_payload(payload):
+    """Keep independently fitting candidates; never truncate source documents."""
+    contexts = payload["candidate_contexts"]
+    fitted = {**payload, "candidate_contexts": {}}
+    if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
+        raise ValueError("handoff_size")
+    for candidate_id in sorted(contexts):
+        if len(fitted["candidate_contexts"]) >= _HANDOFF_MAX_CANDIDATES:
+            break
+        fitted["candidate_contexts"][candidate_id] = contexts[candidate_id]
+        try:
+            size = len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1
+        except (TypeError, ValueError, UnicodeError):
+            size = _HANDOFF_MAX_BYTES + 1
+        if size > _HANDOFF_MAX_BYTES:
+            del fitted["candidate_contexts"][candidate_id]
+    return fitted
+
+
 def _write_candidate_handoff(path, payload):
     data = canonical(payload, max_text_chars=compass.MAX_BYTES) + b"\n"
     if len(data) > _HANDOFF_MAX_BYTES or not path.parent.is_dir():
@@ -3404,6 +3423,10 @@ def main(argv=None):
                 "policy_identity": context["policy_identity"],
                 "candidate_contexts": selected_contexts,
             }
+            payload = _fit_handoff_payload(payload)
+            omitted = sorted(set(selected_contexts) - set(payload["candidate_contexts"]))
+            if omitted:
+                result["handoff_held_candidate_ids"] = omitted
             _write_candidate_handoff(
                 endpoint.candidate_handoff_path, payload,
             )

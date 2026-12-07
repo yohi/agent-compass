@@ -1129,6 +1129,21 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 restored[candidate["candidate_id"]]["source_context"],
                 binding["source_context"],
             )
+            oversized = json.loads(json.dumps(payload))
+            oversized["candidate_contexts"] = {
+                "0" * 64: {**binding, "padding": "x" * 16000},
+                "f" * 64: binding,
+            }
+            single = {**payload, "candidate_contexts": {"f" * 64: binding}}
+            capacity = len(canonical(single, max_text_chars=knowledge_github.compass.MAX_BYTES)) + 100
+            with mock.patch.object(knowledge_github, "_HANDOFF_MAX_BYTES", capacity):
+                fitted = knowledge_github._fit_handoff_payload(oversized)
+                self.assertEqual(set(fitted["candidate_contexts"]), {"f" * 64})
+                write_handoff(path, fitted)
+                self.assertEqual(
+                    set(read_handoff(path, context, {"run_id": 101, "run_attempt": 2})),
+                    {"f" * 64},
+                )
             long_payload = json.loads(json.dumps(payload))
             long_binding = long_payload["candidate_contexts"][candidate["candidate_id"]]
             snapshot = long_binding["source_snapshots"][candidate["source_id"]]
