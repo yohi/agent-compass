@@ -316,7 +316,8 @@ def _require(condition, code):
         raise ValueError(code)
 
 
-def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_items=1024):
+def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_items=1024,
+                         max_text_chars=MAX_TEXT_CHARS):
     _require(depth <= 32, "json_depth")
     if value is None or type(value) in (bool, int):
         return
@@ -324,7 +325,7 @@ def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_item
         _require(math.isfinite(value), "non_finite_number")
         return
     if isinstance(value, str):
-        _require(len(value) <= MAX_TEXT_CHARS, "text_size")
+        _require(len(value) <= max_text_chars, "text_size")
         _require(not any(0xD800 <= ord(char) <= 0xDFFF for char in value), "invalid_unicode")
         _require(not any(ord(char) < 32 and char not in "\n\r\t" for char in value), "control_character")
         return
@@ -334,6 +335,7 @@ def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_item
             _validate_json_value(
                 item, depth=depth + 1,
                 max_object_items=max_object_items, max_list_items=max_list_items,
+                max_text_chars=max_text_chars,
             )
         return
     if isinstance(value, dict):
@@ -343,19 +345,23 @@ def _validate_json_value(value, *, depth=0, max_object_items=1024, max_list_item
             _validate_json_value(
                 key, depth=depth + 1,
                 max_object_items=max_object_items, max_list_items=max_list_items,
+                max_text_chars=max_text_chars,
             )
             _validate_json_value(
                 item, depth=depth + 1,
                 max_object_items=max_object_items, max_list_items=max_list_items,
+                max_text_chars=max_text_chars,
             )
         return
     raise ValueError("unsupported_json_type")
 
 
-def canonical(value, *, max_object_items=1024, max_list_items=1024):
+def canonical(value, *, max_object_items=1024, max_list_items=1024,
+              max_text_chars=MAX_TEXT_CHARS):
     """Return compact UTF-8 JSON with stable key order and JSON-only values."""
     _validate_json_value(
         value, max_object_items=max_object_items, max_list_items=max_list_items,
+        max_text_chars=max_text_chars,
     )
     try:
         return json.dumps(

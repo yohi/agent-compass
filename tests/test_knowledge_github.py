@@ -1110,6 +1110,32 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 restored[candidate["candidate_id"]]["source_context"],
                 binding["source_context"],
             )
+            long_payload = json.loads(json.dumps(payload))
+            long_binding = long_payload["candidate_contexts"][candidate["candidate_id"]]
+            snapshot = long_binding["source_snapshots"][candidate["source_id"]]
+            snapshot["normalized_content"] += "x" * 20000
+            digest = knowledge_github.compass.digest(snapshot["normalized_content"])
+            snapshot["sha256"] = digest
+            long_binding["verified_evidence"][0]["source_sha256"] = digest
+            long_binding["source_context"][0]["source_sha256"] = digest
+            long_binding["evidence_digest"] = hashlib.sha256(
+                canonical(long_binding["verified_evidence"]),
+            ).hexdigest()
+            write_handoff(path, long_payload)
+            restored_long = read_handoff(
+                path, context, {"run_id": 101, "run_attempt": 2},
+            )
+            self.assertEqual(
+                restored_long[candidate["candidate_id"]]["source_snapshots"][
+                    candidate["source_id"]
+                ]["normalized_content"],
+                snapshot["normalized_content"],
+            )
+            snapshot["normalized_content"] += "tampered"
+            write_handoff(path, long_payload)
+            with self.assertRaisesRegex(ValueError, "handoff_candidate_snapshot"):
+                read_handoff(path, context, {"run_id": 101, "run_attempt": 2})
+            write_handoff(path, payload)
             with self.assertRaisesRegex(ValueError, "handoff_identity"):
                 read_handoff(
                     path, context, {"run_id": 101, "run_attempt": 3},

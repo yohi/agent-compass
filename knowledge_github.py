@@ -115,7 +115,7 @@ def _candidate_handoff_path(env, root):
 
 
 def _write_candidate_handoff(path, payload):
-    data = canonical(payload) + b"\n"
+    data = canonical(payload, max_text_chars=compass.MAX_BYTES) + b"\n"
     if len(data) > _HANDOFF_MAX_BYTES or not path.parent.is_dir():
         raise ValueError("handoff_size")
     temporary_path = None
@@ -166,7 +166,7 @@ def _read_candidate_handoff(path, context, runtime):
     if not isinstance(payload, dict) or set(payload) != required \
             or type(payload.get("schema_version")) is not int \
             or payload["schema_version"] != 1 \
-            or raw != canonical(payload) + b"\n":
+            or raw != canonical(payload, max_text_chars=compass.MAX_BYTES) + b"\n":
         raise ValueError("handoff_shape")
     expected = {
         "repository": REPOSITORY,
