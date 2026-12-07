@@ -1470,7 +1470,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         }
 
         snapshot = endpoint.validation_snapshot(
-            batch_id, base, head, authority,
+            batch_id, base, head, (authority["receipt"], authority["validation"]),
         )
 
         self.assertEqual(snapshot["tree"], files)

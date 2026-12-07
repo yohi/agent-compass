@@ -1842,6 +1842,8 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_validation_batch")
         self._checked_sha(base, "github_validation_base")
         self._checked_sha(head, "github_validation_head")
+        if isinstance(authority, tuple) and len(authority) == 2:
+            authority = {"receipt": authority[0], "validation": authority[1]}
         try:
             receipt_authority, validation = knowledge_batch._validation_authority(
                 {
