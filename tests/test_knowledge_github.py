@@ -2166,6 +2166,18 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint.verify_publication(batch_id),
             {"status": "OUTDATED"},
         )
+        endpoint._portal_verifier = mock.Mock(side_effect=OSError("temporary failure"))
+        self.assertEqual(
+            endpoint.verify_publication(batch_id),
+            {"status": "IN_PROGRESS"},
+        )
+        import check_portal
+        endpoint._portal_verifier = None
+        with mock.patch.object(check_portal, "verify",
+                               side_effect=check_portal.PublishedManifestMismatch("different")):
+            self.assertEqual(endpoint.verify_publication(batch_id), {"status": "OUTDATED"})
+        with mock.patch.object(check_portal, "verify", side_effect=OSError("offline")):
+            self.assertEqual(endpoint.verify_publication(batch_id), {"status": "IN_PROGRESS"})
 
     def test_pages_run_status_binds_exact_commit_attempt_and_deploy_job(self):
         endpoint_type = self.require_endpoint()

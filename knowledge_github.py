@@ -2869,16 +2869,18 @@ class GitHubPipelineEndpoint:
                 or hashlib.sha256(cached.get("bytes", b"")).hexdigest() \
                 != expected_sha:
             return {"status": "OUTDATED"}
+        import check_portal
         try:
             if self._portal_verifier is not None:
                 verified = self._portal_verifier(cached["bytes"])
                 if verified is not True:
                     return {"status": "OUTDATED"}
             else:
-                import check_portal
                 check_portal.verify(expected=cached["bytes"])
-        except Exception:
+        except check_portal.PublishedManifestMismatch:
             return {"status": "OUTDATED"}
+        except Exception:
+            return {"status": "IN_PROGRESS"}
         return {"manifest_sha256": expected_sha}
 
     def dispatch_pages(self, batch_id):
