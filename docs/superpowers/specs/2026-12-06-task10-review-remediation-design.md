@@ -65,7 +65,14 @@ publication boundary.
    input is `build_date`: omitted or empty means the current UTC day; a
    nonempty value must be a real calendar date in exact `YYYY-MM-DD` format,
    otherwise fail closed. Pass it through `PAGES_BUILD_DATE` and the quoted
-   `build_site.py --today-utc` argument, not shell interpolation.
+    `build_site.py --today-utc` argument, not shell interpolation.
+
+   For a run without a dispatch intent, `published_build_date` is the UTC
+   **reference date used to rebuild and compare the expected manifest**, not
+   evidence of the actual build instant. The implementation may derive this
+   comparison date from the selected run's `created_at`; a matching manifest
+   proves the published bytes match that reference, not when they were built.
+   Record the reference only after the exact manifest comparison succeeds.
 
    Match a run by workflow, repository, `workflow_dispatch` event, branch,
    merge SHA and the persisted run ID when available. Without a run ID,
