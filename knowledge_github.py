@@ -1301,9 +1301,12 @@ class GitHubPipelineEndpoint:
             )
             commit_sha = commit.get("sha") if isinstance(commit, dict) else None
             self._checked_sha(commit_sha, "github_batch_commit")
+            parents = commit.get("parents")
             if not isinstance(commit.get("tree"), dict) \
                     or commit["tree"].get("sha") != tree_sha \
-                    or commit.get("parents") != [{"sha": base}]:
+                    or not isinstance(parents, list) or len(parents) != 1 \
+                    or not isinstance(parents[0], dict) \
+                    or parents[0].get("sha") != base:
                 raise ValueError("github_batch_commit_readback")
 
             created_ref = self._request(
@@ -1811,7 +1814,7 @@ class GitHubPipelineEndpoint:
                 continue
             matching_statuses = [
                 row for row in statuses
-                if row.get("context") == name and row.get("sha") == head
+                if row.get("context") == name
             ]
             if app_id is not None or len(matching_statuses) != 1:
                 raise ValueError("github_required_check_missing")
@@ -3101,9 +3104,12 @@ class GitHubPipelineEndpoint:
         )
         sha = commit.get("sha") if isinstance(commit, dict) else None
         self._checked_sha(sha, "github_state_new_commit")
+        parents = commit.get("parents")
         if not isinstance(commit.get("tree"), dict) \
                 or commit["tree"].get("sha") != tree_sha \
-                or commit.get("parents") != [{"sha": parent}]:
+                or not isinstance(parents, list) or len(parents) != 1 \
+                or not isinstance(parents[0], dict) \
+                or parents[0].get("sha") != parent:
             raise ValueError("github_state_commit_readback")
         return sha
 

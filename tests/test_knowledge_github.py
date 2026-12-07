@@ -103,6 +103,25 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         return knowledge_github.GitHubPipelineEndpoint
 
+    def test_required_commit_status_uses_combined_response_sha(self):
+        head = "a" * 40
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1": {
+                "total_count": 0, "check_runs": [],
+            },
+            f"repos/yohi/agent-compass/commits/{head}/status": {
+                "sha": head, "total_count": 1,
+                "statuses": [{"context": "external", "state": "success"}],
+            },
+        })
+        endpoint = self.require_endpoint()(api=api, env={})
+        result = endpoint._required_check_results(head, {
+            "required_status_checks": {"contexts": ["external"], "checks": []},
+        })
+        self.assertEqual(result["runs"]["external"], {
+            "head_sha": head, "conclusion": "success",
+        })
+
     def _existing_batch_fixture(self, existing_tree_sha=None, parents=None):
         endpoint_type = self.require_endpoint()
         base = "a" * 40
@@ -207,7 +226,11 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "repos/yohi/agent-compass/git/commits": {
                 "sha": commit_sha,
                 "tree": {"sha": tree_sha},
-                "parents": [{"sha": parent}],
+                "parents": [{
+                    "sha": parent,
+                    "url": f"https://api.github.com/repos/yohi/agent-compass/git/commits/{parent}",
+                    "html_url": f"https://github.com/yohi/agent-compass/commit/{parent}",
+                }],
             },
         })
         endpoint = endpoint_type(api=api, env={})
@@ -2344,7 +2367,11 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "repos/yohi/agent-compass/git/commits": {
                 "sha": commit_sha,
                 "tree": {"sha": tree_sha},
-                "parents": [{"sha": base}],
+                "parents": [{
+                    "sha": base,
+                    "url": f"https://api.github.com/repos/yohi/agent-compass/git/commits/{base}",
+                    "html_url": f"https://github.com/yohi/agent-compass/commit/{base}",
+                }],
             },
             "repos/yohi/agent-compass/git/refs": {
                 "ref": "refs/heads/" + branch,
