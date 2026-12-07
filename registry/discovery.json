@@ -140,7 +140,8 @@
     "url": "https://www.anthropic.com/engineering",
     "format": "html",
     "prefixes": [
-      "/engineering/"
+      "/engineering/",
+      "/research/"
     ],
     "model_prefixes": [
       "claude-"
