@@ -231,7 +231,12 @@ if (hasScript) {
         resolve: () => deferred?.(binary(raw)),
       };
     } catch (error) {
-      await cleanup();
+      try {
+        await cleanup();
+      } catch (cleanupError) {
+        if (error instanceof Error) error.cleanupError = cleanupError;
+        else console.error("changelog harness cleanup failed", cleanupError);
+      }
       throw error;
     }
   }
@@ -461,5 +466,20 @@ if (hasScript) {
     } finally {
       if (!restored()) await until(restored, "harness globals to be restored");
     }
+  });
+
+  test("setup failure remains primary when cleanup cannot reach terminal status", async () => {
+    const before = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const setupFailure = new Error("original setup failure");
+    await assert.rejects(
+      harness({
+        loadScript: () => {
+          globalThis.document.getElementById("changelog-status").textContent = "Verifying";
+          throw setupFailure;
+        },
+      }),
+      error => error === setupFailure && error.cleanupError instanceof Error,
+    );
+    assert.deepEqual(Object.getOwnPropertyDescriptor(globalThis, "document"), before);
   });
 }
