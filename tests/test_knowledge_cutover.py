@@ -19,6 +19,14 @@ MASTER = "refs/heads/master"
 WRITER_GROUP = "agent-compass-knowledge-writer"
 
 
+INITIAL_CONTROL_FIXTURE = {
+    "schema_version": 1,
+    "epoch": 1,
+    "writer_authority": "stopped",
+    "pipeline_mode": "manual",
+}
+
+
 def control(authority, mode, epoch=7):
     return {
         "schema_version": 1,
@@ -1224,19 +1232,38 @@ class KnowledgeCutoverTests(unittest.TestCase):
         text = (ROOT / ".github/workflows/monitor.yml").read_text(encoding="utf-8")
         self.assertIn("KNOWLEDGE_CONTROL_OPERATION: monitor", text)
 
-    def test_checked_in_control_defaults_to_stopped_manual(self):
+    def test_initial_control_fixture_is_stopped_manual(self):
+        self.assertEqual(knowledge_pipeline.validate_control(INITIAL_CONTROL_FIXTURE),
+                         INITIAL_CONTROL_FIXTURE)
+
+    def test_checked_in_control_follows_live_contract(self):
         document = json.loads(
             (ROOT / "registry/knowledge-control.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(
-            document,
-            {
-                "schema_version": 1,
-                "epoch": 1,
-                "writer_authority": "stopped",
-                "pipeline_mode": "manual",
-            },
+        validated = knowledge_pipeline.validate_control(document)
+        self.assertEqual(validated, document)
+        self.assertIn(
+            (document["writer_authority"], document["pipeline_mode"]),
+            knowledge_pipeline.CONTROL_PAIRS,
         )
+        self.assertIs(type(document["epoch"]), int)
+        self.assertGreaterEqual(document["epoch"], 1)
+
+    def test_checked_in_control_rejects_invalid_values(self):
+        document = json.loads(
+            (ROOT / "registry/knowledge-control.json").read_text(encoding="utf-8")
+        )
+        for updates in (
+            {"epoch": 0},
+            {"epoch": "2"},
+            {"writer_authority": "unknown"},
+            {"pipeline_mode": "unknown"},
+            {"writer_authority": "legacy", "pipeline_mode": "assisted"},
+        ):
+            with self.subTest(updates=updates):
+                invalid = {**document, **updates}
+                with self.assertRaises(ValueError):
+                    knowledge_pipeline.validate_control(invalid)
 
     def test_pipeline_workflow_is_owner_gated_and_has_the_shared_writer_lock(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(

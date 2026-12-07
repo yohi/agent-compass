@@ -961,6 +961,56 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             json.loads(result.stdout), {"status": "DISABLED"},
         )
 
+    def test_cli_failure_diagnostic_is_bounded_and_fails_closed(self):
+        secret = "super-secret-token-do-not-log"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            runner_temp = root / "runner-temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            output = io.StringIO()
+
+            def fail(*args, **kwargs):
+                raise ValueError(secret)
+
+            with (
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_state, "GitStateBackend",
+                ),
+                mock.patch.object(
+                    knowledge_github, "build_providers", return_value={},
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline, "run", side_effect=fail,
+                ),
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "maintenance"])
+
+            self.assertNotEqual(result, 0)
+            diagnostic = json.loads(output.getvalue())
+            self.assertEqual(diagnostic["status"], "ADAPTER_UNAVAILABLE")
+            self.assertEqual(diagnostic["stage"], "maintenance")
+            self.assertEqual(diagnostic["operation"], "pipeline_run")
+            self.assertEqual(diagnostic["error_code"], "VALUE_ERROR")
+            self.assertEqual(diagnostic["exception_type"], "ValueError")
+            self.assertEqual(diagnostic["run_id"], 101)
+            self.assertEqual(diagnostic["run_attempt"], 2)
+            self.assertNotIn(secret, output.getvalue())
+
     def test_curate_snapshot_failure_retains_handoff_and_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

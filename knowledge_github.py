@@ -44,6 +44,21 @@ _GITHUB_APP_ID = 15368
 _GITHUB_APP_SLUG = "github-actions"
 _HANDOFF_MAX_BYTES = 32 * 1024 * 1024
 _HANDOFF_MAX_CANDIDATES = 100
+_ADAPTER_ERROR_CODES = (
+    (subprocess.CalledProcessError, "SUBPROCESS_ERROR"),
+    (OSError, "IO_ERROR"),
+    (ValueError, "VALUE_ERROR"),
+    (KeyError, "KEY_ERROR"),
+    (TypeError, "TYPE_ERROR"),
+)
+
+
+def _adapter_error_code(exc):
+    """Map an exception to a fixed code without exposing its message or data."""
+    for kind, code in _ADAPTER_ERROR_CODES:
+        if isinstance(exc, kind):
+            return code
+    return "UNEXPECTED_ERROR"
 
 
 class GitHubAPIError(RuntimeError):
@@ -3381,18 +3396,24 @@ def main(argv=None):
         return 0
     environment = dict(os.environ)
     endpoint = GitHubPipelineEndpoint(env=environment)
+    operation = "initialize"
     try:
         endpoint.stage = args.stage
+        operation = "handoff_path"
         endpoint.candidate_handoff_path = _candidate_handoff_path(
             environment, endpoint.root,
         )
+        operation = "runtime"
         runtime = endpoint.runtime_context()
         if not isinstance(runtime, dict) or not runtime:
             print(json.dumps({"status": "DENIED"}, sort_keys=True))
             return 1
+        operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)
         endpoint.store = store
+        operation = "providers"
         providers = build_providers(endpoint, env=environment)
+        operation = "pipeline_run"
         result = knowledge_pipeline.run(
             mode,
             store,
@@ -3410,7 +3431,9 @@ def main(argv=None):
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 1
         if args.stage == "maintenance":
+            operation = "maintenance_state_load"
             _, state = store.load()
+            operation = "maintenance_context"
             context = endpoint._pipeline_context
             if not isinstance(context, dict):
                 raise ValueError("pipeline_context_unavailable")
@@ -3419,6 +3442,7 @@ def main(argv=None):
             if not isinstance(candidate_contexts, dict) \
                     or not isinstance(candidates, dict):
                 raise ValueError("pipeline_handoff_context")
+            operation = "maintenance_candidate_context"
             selected_contexts = {}
             for candidate_id, candidate in candidates.items():
                 binding = candidate_contexts.get(candidate_id)
@@ -3448,16 +3472,20 @@ def main(argv=None):
                 "policy_identity": context["policy_identity"],
                 "candidate_contexts": selected_contexts,
             }
+            operation = "maintenance_handoff_fit"
             payload = _fit_handoff_payload(payload)
             omitted = sorted(set(selected_contexts) - set(payload["candidate_contexts"]))
             if omitted:
                 result["handoff_held_candidate_ids"] = omitted
+            operation = "maintenance_handoff_write"
             _write_candidate_handoff(
                 endpoint.candidate_handoff_path, payload,
             )
+            operation = "maintenance_handoff_read"
             _read_candidate_handoff(
                 endpoint.candidate_handoff_path, context, runtime,
             )
+        operation = "result"
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if args.stage == "curate":
             try:
@@ -3465,8 +3493,20 @@ def main(argv=None):
             except OSError:
                 pass
         return 0
-    except Exception:
-        print(json.dumps({"status": "ADAPTER_UNAVAILABLE"}, sort_keys=True))
+    except Exception as exc:
+        diagnostic = {
+            "status": "ADAPTER_UNAVAILABLE",
+            "stage": args.stage,
+            "operation": operation,
+            "error_code": _adapter_error_code(exc),
+            "exception_type": type(exc).__name__,
+        }
+        run_id = _positive_env_int(environment, "GITHUB_RUN_ID")
+        run_attempt = _positive_env_int(environment, "GITHUB_RUN_ATTEMPT")
+        if run_id is not None and run_attempt is not None:
+            diagnostic["run_id"] = run_id
+            diagnostic["run_attempt"] = run_attempt
+        print(json.dumps(diagnostic, sort_keys=True))
         return 1
 
 
