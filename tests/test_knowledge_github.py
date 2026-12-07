@@ -2720,6 +2720,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             },
             f"repos/yohi/agent-compass/git/commits/{head}": {
                 "tree": {"sha": "5" * 40},
+                "sha": head,
+                "parents": [{"sha": base}],
             },
             f"repos/yohi/agent-compass/git/trees/{'4' * 40}?recursive=1": {
                 "truncated": False,
@@ -2754,6 +2756,11 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "expected_tree": expected_tree,
             "files": files,
         })
+        api.responses[f"repos/yohi/agent-compass/git/commits/{head}"]["parents"] = [
+            {"sha": "d" * 40},
+        ]
+        with self.assertRaisesRegex(ValueError, "github_batch_parent"):
+            endpoint.read_batch(batch_id)
 
 
 if __name__ == "__main__":

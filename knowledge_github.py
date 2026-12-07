@@ -1477,6 +1477,12 @@ class GitHubPipelineEndpoint:
         branch = f"knowledge-batches/{batch_id}"
         base = pull["base"]["sha"]
         head = pull["head"]["sha"]
+        commit = self._request("GET", f"repos/{REPOSITORY}/git/commits/{head}")
+        parents = commit.get("parents") if isinstance(commit, dict) else None
+        if not isinstance(commit, dict) or commit.get("sha") != head \
+                or not isinstance(parents, list) or len(parents) != 1 \
+                or not isinstance(parents[0], dict) or parents[0].get("sha") != base:
+            raise ValueError("github_batch_parent")
         base_tree = self._git_tree_entries(base)
         head_tree = self._git_tree_entries(head)
         changed_paths = {
