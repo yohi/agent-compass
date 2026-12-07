@@ -1493,6 +1493,7 @@ def recover_maintenance_receipt_for_candidate(
         return {"status": "UNAVAILABLE"}
 
     authenticated = []
+    stale_authenticated = []
     saw_matching = False
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -1538,6 +1539,25 @@ def recover_maintenance_receipt_for_candidate(
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
+                old_master = receipt.get("master_sha")
+                if isinstance(old_master, str) and old_master != authority["master_sha"]:
+                    old_authority = deepcopy(authority)
+                    old_authority["master_sha"] = old_master
+                    old_context = deepcopy(bound_context)
+                    old_context.update({
+                        "master_sha": old_master,
+                        "context_digest": receipt.get("context_digest"),
+                        "policy_identity": receipt.get("policy_identity"),
+                    })
+                    try:
+                        stale = authenticate_receipt(
+                            pointer, value, old_context, endpoint, old_authority,
+                        )
+                    except (ValueError, TypeError, KeyError) as stale_exc:
+                        if str(stale_exc).endswith("_unavailable"):
+                            return {"status": "UNAVAILABLE"}
+                    else:
+                        stale_authenticated.append(stale)
                 continue
             observation = {
                 "observation_id": trusted["observation_id"],
@@ -1556,6 +1576,8 @@ def recover_maintenance_receipt_for_candidate(
                 return {"status": "CONFLICT"}
     except (ValueError, TypeError, KeyError):
         return {"status": "UNAVAILABLE"}
+    if len(authenticated) + len(stale_authenticated) > 1:
+        return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, observation = authenticated[0]
         return {
@@ -1564,4 +1586,6 @@ def recover_maintenance_receipt_for_candidate(
             "pointer": deepcopy(pointer),
             "observation": deepcopy(observation),
         }
+    if stale_authenticated:
+        return {"status": "STALE_MASTER"}
     return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}

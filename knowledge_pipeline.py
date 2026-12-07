@@ -1627,6 +1627,38 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         and isinstance(candidate.get("source_id"), str)
     }
+    maintenance_authority = _receipt_authority(
+        providers, endpoint, control, runtime,
+    )
+    for source_id in list(ready_resume_source_ids):
+        saved = [
+            candidate for candidate in work
+            if isinstance(candidate, dict)
+            and candidate.get("source_id") == source_id
+            and candidate.get("state") in {"RECOVERABLE", "READY"}
+            and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
+        ]
+        statuses = []
+        for candidate in saved:
+            bindings = context.get("candidate_contexts", {})
+            scoped = bindings.get(candidate["candidate_id"]) if isinstance(bindings, dict) else None
+            receipt_context = deepcopy(context)
+            if isinstance(scoped, dict):
+                receipt_context.update(deepcopy(scoped))
+            for field in (
+                "context_digest", "policy_identity", "master_sha",
+                "workflow_blob_sha", "control_epoch",
+            ):
+                receipt_context[field] = context.get(field)
+            try:
+                recovery = knowledge_state.recover_maintenance_receipt_for_candidate(
+                    candidate, receipt_context, endpoint, maintenance_authority or {},
+                )
+                statuses.append(recovery.get("status") if isinstance(recovery, dict) else None)
+            except Exception:
+                statuses.append(None)
+        if saved and all(status == "STALE_MASTER" for status in statuses):
+            ready_resume_source_ids.remove(source_id)
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
@@ -1788,9 +1820,6 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
 
-    maintenance_authority = _receipt_authority(
-        providers, endpoint, control, runtime,
-    )
     for candidate in work:
         if not isinstance(candidate, dict) \
                 or candidate.get("state") not in {"RECOVERABLE", "READY"} \

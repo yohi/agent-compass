@@ -1208,6 +1208,45 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertIn(candidate["candidate_id"], result["ready_candidate_ids"])
         self.assertEqual(result["status"], "MAINTENANCE_STAGED")
 
+    def test_stale_authenticated_maintenance_receipt_allows_new_observation(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        fetched = []
+        with (
+            patch.object(knowledge_domains, "select_revalidation",
+                         return_value=[{"source_id": candidate["source_id"]}]),
+            patch.object(knowledge_domains, "observe_source", return_value=[]),
+        ):
+            knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda source, today: fetched.append(source["id"]) or {}},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(fetched, [candidate["source_id"]])
+
+    def test_maintenance_recovery_outage_never_triggers_new_observation(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.snapshot["sources"] = [
+            endpoint.snapshot["context"]["sources"][candidate["source_id"]],
+        ]
+        fetched = []
+        with (
+            patch.object(knowledge_domains, "select_revalidation",
+                         return_value=[{"source_id": candidate["source_id"]}]),
+            patch.object(endpoint, "find_comments", side_effect=OSError("unavailable")),
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda source, today: fetched.append(source["id"])},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(fetched, [])
+        self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+
     def test_f002_t03_persisted_curated_candidate_survives_prebatch_interruption(self):
         candidates, _contexts, _shared, store, endpoint, provider = \
             saved_semantic_fixture()
