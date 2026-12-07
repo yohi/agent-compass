@@ -711,6 +711,24 @@ class _FencedEndpoint:
         if operation is None or not callable(value):
             return value
 
+        granular = getattr(self._endpoint, "create_batch_fenced", None) \
+            if name == "create_batch" else None
+        if callable(granular):
+            def guarded_batch(*args, **kwargs):
+                def guard(effect):
+                    result = execute_fenced_effect(
+                        self._control_endpoint,
+                        expected_epoch=self._expected_epoch,
+                        operation="batch_prepare",
+                        runtime=self._runtime,
+                        effect=effect,
+                    )
+                    if result["status"] != "COMPLETED":
+                        raise ValueError("live_control_changed_before_batch_prepare")
+                    return result.get("value")
+                return granular(*args, effect_guard=guard, **kwargs)
+            return guarded_batch
+
         def guarded(*args, **kwargs):
             result = execute_fenced_effect(
                 self._control_endpoint,

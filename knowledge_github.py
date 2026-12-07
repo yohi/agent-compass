@@ -1213,8 +1213,17 @@ class GitHubPipelineEndpoint:
             "error": None,
         }
 
-    def create_batch(self, batch_id, base, branch, files, expected_tree):
+    def create_batch_fenced(self, batch_id, base, branch, files, expected_tree, *, effect_guard):
+        return self.create_batch(
+            batch_id, base, branch, files, expected_tree, _effect_guard=effect_guard,
+        )
+
+    def create_batch(self, batch_id, base, branch, files, expected_tree, *, _effect_guard=None):
         """Create one immutable batch commit and its ordinary pull request."""
+        def post(path, payload):
+            effect = lambda: self._request("POST", path, payload)
+            return _effect_guard(effect) if _effect_guard is not None else effect()
+
         if not isinstance(batch_id, str) \
                 or not knowledge_state.SHA256_RE.fullmatch(batch_id):
             raise ValueError("github_batch_id")
@@ -1256,8 +1265,7 @@ class GitHubPipelineEndpoint:
             }
             for path, content in normalized.items()
         ]
-        tree = self._request(
-            "POST",
+        tree = post(
             f"repos/{REPOSITORY}/git/trees",
             {"base_tree": base_tree, "tree": entries},
         )
@@ -1291,8 +1299,7 @@ class GitHubPipelineEndpoint:
                 raise ValueError("github_batch_existing_commit")
             commit_sha = existing_commit_sha
         else:
-            commit = self._request(
-                "POST",
+            commit = post(
                 f"repos/{REPOSITORY}/git/commits",
                 {
                     "message": f"Prepare knowledge batch {batch_id[:12]}",
@@ -1310,8 +1317,7 @@ class GitHubPipelineEndpoint:
                     or parents[0].get("sha") != base:
                 raise ValueError("github_batch_commit_readback")
 
-            created_ref = self._request(
-                "POST",
+            created_ref = post(
                 f"repos/{REPOSITORY}/git/refs",
                 {"ref": full_ref, "sha": commit_sha},
             )
@@ -1322,8 +1328,7 @@ class GitHubPipelineEndpoint:
                     or obj.get("sha") != commit_sha:
                 raise ValueError("github_batch_ref_readback")
 
-        pr = self._request(
-            "POST",
+        pr = post(
             f"repos/{REPOSITORY}/pulls",
             {
                 "title": f"Knowledge batch {batch_id[:12]}",

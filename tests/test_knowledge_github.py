@@ -13,6 +13,7 @@ from unittest import mock
 
 import knowledge_github
 import knowledge_batch
+import knowledge_pipeline
 import knowledge_curator
 import knowledge_domains
 import knowledge_state
@@ -2561,6 +2562,45 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         api.responses["repos/yohi/agent-compass/git/refs"] = []
         with self.assertRaisesRegex(ValueError, "github_batch_ref_readback"):
             endpoint.create_batch(batch_id, base, branch, files, expected_tree)
+
+        api.responses["repos/yohi/agent-compass/git/refs"] = {
+            "ref": "refs/heads/" + branch,
+            "object": {"type": "commit", "sha": commit_sha},
+        }
+        paths = [
+            "repos/yohi/agent-compass/git/trees",
+            "repos/yohi/agent-compass/git/commits",
+            "repos/yohi/agent-compass/git/refs",
+            "repos/yohi/agent-compass/pulls",
+        ]
+        for stop_path in paths:
+            with self.subTest(control_changes_after=stop_path):
+                control = {
+                    "epoch": 7, "master_sha": base, "control_blob_sha": "f" * 40,
+                    "writer_authority": "pipeline", "pipeline_mode": "assisted",
+                }
+
+                class StopAfterPost(RecordingAPI):
+                    def __call__(self, method, path, payload=None):
+                        result = super().__call__(method, path, payload)
+                        if method == "POST" and path == stop_path:
+                            control["epoch"] = 8
+                        return result
+
+                test_api = StopAfterPost(api.responses)
+                fenced = knowledge_pipeline._FencedEndpoint(
+                    endpoint_type(api=test_api, env={}), 7, {"master_sha": base},
+                )
+                with (
+                    mock.patch.object(knowledge_pipeline, "load_live_control",
+                                      side_effect=lambda _endpoint: dict(control)),
+                    mock.patch.object(knowledge_pipeline, "authorize_mutation",
+                                      side_effect=lambda current, epoch, *_: current["epoch"] == epoch),
+                ):
+                    with self.assertRaises(ValueError):
+                        fenced.create_batch(batch_id, base, branch, files, expected_tree)
+                posts = [path for method, path, _ in test_api.calls if method == "POST"]
+                self.assertEqual(posts, paths[:paths.index(stop_path) + 1])
 
     def test_create_batch_reuses_exact_existing_ref_after_interruption(self):
         (
