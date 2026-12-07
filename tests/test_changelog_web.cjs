@@ -194,6 +194,7 @@ if (hasScript) {
     };
     async function cleanup() {
       try {
+        defer = false;
         if (deferred !== null) {
           const resolve = deferred;
           deferred = null;
@@ -406,6 +407,22 @@ if (hasScript) {
     }
   });
 
+  test("cleanup settles changelog fetch that starts after cleanup begins", async () => {
+    const pending = await harness({
+      defer: true,
+      loadScript: () => {
+        const status = globalThis.document.getElementById("changelog-status");
+        status.textContent = "Verifying";
+        setImmediate(async () => {
+          await globalThis.fetch("./api/v1/changelog.json");
+          status.textContent = "Verified";
+        });
+      },
+    });
+    await pending.cleanup();
+    assert.equal(pending.nodes.get("changelog-status").textContent, "Verified");
+  });
+
   test("harness restores globals before rejecting a script-load failure", async () => {
     const keys = ["document", "fetch", "crypto"];
     const before = new Map(keys.map(key => [
@@ -413,6 +430,7 @@ if (hasScript) {
       Object.getOwnPropertyDescriptor(globalThis, key),
     ]));
     const setupFailure = new Error("injected script-load failure");
+    let terminalObservedWithHarnessGlobals = false;
     const restored = () => keys.every(key => {
       const expected = before.get(key);
       const actual = Object.getOwnPropertyDescriptor(globalThis, key);
@@ -428,12 +446,17 @@ if (hasScript) {
           loadScript: () => {
             const statusNode = globalThis.document.getElementById("changelog-status");
             statusNode.textContent = "Verifying";
-            setImmediate(() => { statusNode.textContent = "Verified"; });
+            const harnessDocument = globalThis.document;
+            setImmediate(() => {
+              terminalObservedWithHarnessGlobals = globalThis.document === harnessDocument;
+              statusNode.textContent = "Verified";
+            });
             throw setupFailure;
           },
         }),
         error => error === setupFailure,
       );
+      assert.equal(terminalObservedWithHarnessGlobals, true);
       assert.equal(restored(), true, "globals must be restored before setup rejects");
     } finally {
       if (!restored()) await until(restored, "harness globals to be restored");
