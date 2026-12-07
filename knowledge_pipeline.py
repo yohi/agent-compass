@@ -2283,6 +2283,8 @@ def resume(batch, endpoint, store, runtime=None):
             # The dispatch may have succeeded while run indexing is delayed.
             # Keep the intent durable and never issue a second POST on absence.
             return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if isinstance(intent, dict) and observed_status == "MISMATCH":
+            return {"status": "HOLD", "reason": "dispatch_ambiguous", "batch_id": batch_id}
         if observed_status not in {"NOT_FOUND", "FAILED", "OUTDATED"}:
             return {"status": "MANIFEST_MISMATCH", "batch_id": batch_id}
 
@@ -2353,6 +2355,8 @@ def resume(batch, endpoint, store, runtime=None):
         next_attempt = attempt_getter(batch_id, merge_sha)
         if type(next_attempt) is not int or next_attempt <= 0:
             return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+        if isinstance(intent, dict) and next_attempt > intent.get("attempt", 0) + 1:
+            return {"status": "HOLD", "reason": "dispatch_ambiguous", "batch_id": batch_id}
         attempt = max(
             intent.get("attempt", 0) + 1
             if isinstance(intent, dict) else 1,

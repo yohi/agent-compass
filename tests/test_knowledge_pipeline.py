@@ -2128,6 +2128,20 @@ class KnowledgePipelineTests(unittest.TestCase):
             self.assertEqual(delayed["status"], "PUBLICATION_PENDING")
             self.assertEqual(endpoint.dispatch_calls, 2)
 
+    def test_extra_dispatch_requires_manual_reconciliation_without_new_post(self):
+        def setup(endpoint):
+            endpoint.publication_results = [{"status": "NOT_FOUND"}, {"status": "IN_PROGRESS"}]
+
+        _result, store, endpoint = self._run_autonomous_flow(endpoint_setup=setup)
+        batch_id = endpoint.plan["batch_id"]
+        before = copy.deepcopy(store.load()[1]["batches"][batch_id]["publication_dispatch"])
+        endpoint.publication_results = [{"status": "FAILED"}]
+        endpoint.publication_dispatch_attempt = lambda *_: before["attempt"] + 2
+        result = knowledge_pipeline.resume(store.load()[1]["batches"][batch_id], endpoint, store)
+        self.assertEqual(result["status"], "HOLD")
+        self.assertEqual(endpoint.dispatch_calls, 1)
+        self.assertEqual(store.load()[1]["batches"][batch_id]["publication_dispatch"], before)
+
     def test_resume_publishes_pending_publication_with_explicit_runtime(self):
         result, store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),
