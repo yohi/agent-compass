@@ -322,7 +322,7 @@ def build_providers(endpoint, *, env=None):
                 "candidates": normalized_pairs,
             })
             observed_candidates[index_id] = {
-                discovery.identity(kind, value): (kind, value)
+                discovery.identity(kind, value): [kind, value]
                 for kind, value in normalized_pairs
             }
 

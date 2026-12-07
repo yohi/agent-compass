@@ -42,6 +42,13 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(receipt["practice_extraction"], "AFTER_MERGE_EXISTING_MAINTENANCE")
         self.assertIn("Lifecycle (owner-reviewed snapshot): preview", files["docs/BEST_PRACTICES.md"])
 
+    def test_registration_accepts_json_observation_pairs(self):
+        self.candidates = {
+            key: list(pair) for key, pair in self.candidates.items()
+        }
+        files, _receipt = self.plan()
+        self.assertIn("registry/targets.json", files)
+
     def test_reject_unobserved_or_mismatched_source(self):
         for update in ({"candidate_value": "gemini-other-999"}, {"source_url": "https://evil.invalid/model"},
                        {"source_url": "https://aistudio.google.com/docs/unobserved"},

@@ -59,7 +59,10 @@ def parse_request(raw):
 def scope_request(d, index, targets, candidates):
     require(d["index"] == index["id"], "unknown_index")
     ident = discovery.identity(d["candidate_kind"], d["candidate_value"])
-    require(candidates.get(ident) == (d["candidate_kind"], d["candidate_value"]),
+    require(candidates.get(ident) in (
+                (d["candidate_kind"], d["candidate_value"]),
+                [d["candidate_kind"], d["candidate_value"]],
+            ),
             "candidate_not_currently_observed")
     existing = targets.get(d["target_id"])
     if d["candidate_kind"] == "model-mention":
@@ -69,7 +72,8 @@ def scope_request(d, index, targets, candidates):
         require(existing is None or (existing["kind"] == "model" and existing["name"] == d["target_name"]),
                 "target_conflict")
         require(d["source_url"] == index["url"] or
-                candidates.get(discovery.identity("link", d["source_url"])) == ("link", d["source_url"]),
+                candidates.get(discovery.identity("link", d["source_url"])) in (
+                    ("link", d["source_url"]), ["link", d["source_url"]]),
                 "source_not_observed")
     else:
         require(d["source_url"] == d["candidate_value"] and existing is not None

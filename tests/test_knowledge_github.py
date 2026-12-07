@@ -705,7 +705,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             mock.patch.object(discovery, "load_indexes", return_value={
                 index["id"]: index,
             }),
-            mock.patch.object(discovery, "extract", return_value={}),
+            mock.patch.object(discovery, "extract", return_value={
+                "one": ("model-mention", "gpt-7"),
+            }),
             mock.patch.object(
                 knowledge_domains, "discover_candidates",
                 return_value=[candidate],
@@ -717,6 +719,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertEqual(discovered, [candidate])
         bound = context["candidate_contexts"][candidate["candidate_id"]]
+        self.assertEqual(
+            bound["observed_candidates"][index["id"]][
+                discovery.identity("model-mention", "gpt-7")
+            ],
+            ["model-mention", "gpt-7"],
+        )
+        canonical(bound["observed_candidates"])
         self.assertEqual(bound["verified_evidence"], candidate["evidence"])
         self.assertEqual(
             bound["evidence_digest"],
