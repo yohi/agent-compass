@@ -1949,6 +1949,18 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
 
+    def test_verified_run_identity_is_preserved_when_publication_is_recorded(self):
+        def setup(endpoint):
+            endpoint.publication_results = [
+                {"status": "NOT_FOUND"},
+                {"manifest_sha256": endpoint.verified_manifest, "run_id": 909, "run_attempt": 2},
+            ]
+
+        result, store, endpoint = self._run_autonomous_flow(endpoint_setup=setup)
+        self.assertEqual(result["status"], "PUBLISHED")
+        row = store.load()[1]["batches"][endpoint.plan["batch_id"]]
+        self.assertEqual((row["published_run_id"], row["published_run_attempt"]), (909, 2))
+
     def test_autonomous_publication_rebases_fence_to_verified_merge_commit(self):
         def advance_master_on_merge(endpoint):
             original_merge = endpoint.merge_batch

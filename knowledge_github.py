@@ -2879,6 +2879,14 @@ class GitHubPipelineEndpoint:
                     merge_sha, intent["attempt"],
                 )
             )
+        elif "published_run_id" in row or "published_run_attempt" in row:
+            self._positive_id(row.get("published_run_id"), "github_pages_run_id")
+            self._positive_id(row.get("published_run_attempt"), "github_pages_run_attempt")
+            pages = self._pages_run_status(
+                merge_sha,
+                run_id=row.get("published_run_id"),
+                expected_attempt=row.get("published_run_attempt"),
+            )
         else:
             pages = self._pages_run_status(merge_sha)
         if pages.get("status") != "SUCCESS":
@@ -2902,7 +2910,10 @@ class GitHubPipelineEndpoint:
             return {"status": "OUTDATED"}
         except Exception:
             return {"status": "IN_PROGRESS"}
-        return {"manifest_sha256": expected_sha}
+        result = {"manifest_sha256": expected_sha}
+        if type(pages.get("run_id")) is int and type(pages.get("run_attempt")) is int:
+            result.update({"run_id": pages["run_id"], "run_attempt": pages["run_attempt"]})
+        return result
 
     def dispatch_pages(self, batch_id):
         """Dispatch the existing Pages workflow only for the current merge."""

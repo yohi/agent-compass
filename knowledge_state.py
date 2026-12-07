@@ -375,6 +375,16 @@ def validate_state(state: dict) -> KnowledgeState:
                 value["published_build_date"],
                 "batch_published_date",
             )
+        if "published_run_id" in value or "published_run_attempt" in value:
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_manifest_sha256" in value
+                and type(value.get("published_run_id")) is int
+                and value["published_run_id"] > 0
+                and type(value.get("published_run_attempt")) is int
+                and value["published_run_attempt"] > 0,
+                "batch_published_run",
+            )
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)

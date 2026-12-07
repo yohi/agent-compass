@@ -2363,6 +2363,14 @@ def resume(batch, endpoint, store, runtime=None):
             row["status"] = "PUBLISHED"
             row["publication_manifest_sha256"] = expected_manifest
             row["published_build_date"] = build_date
+            run_id = observed.get("run_id")
+            run_attempt = observed.get("run_attempt")
+            if run_id is not None or run_attempt is not None:
+                if type(run_id) is not int or run_id <= 0 \
+                        or type(run_attempt) is not int or run_attempt <= 0:
+                    return False
+                row["published_run_id"] = run_id
+                row["published_run_attempt"] = run_attempt
             row.pop("publication_dispatch", None)
             _FencedStore(
                 store, endpoint, current["control_epoch"], runtime,

@@ -1932,7 +1932,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         observed = endpoint.verify_publication(batch_id)
 
-        self.assertEqual(observed, {"manifest_sha256": manifest_sha})
+        self.assertEqual(observed, {
+            "manifest_sha256": manifest_sha, "run_id": 909, "run_attempt": 1,
+        })
         endpoint.expected_publication_manifest.assert_called_once_with(
             batch_id, merge_sha, build_date="2026-12-05",
         )
@@ -2166,13 +2168,22 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint._pages_run_status = mock.Mock(return_value={
             "status": "SUCCESS",
             "run_id": 909,
+            "run_attempt": 2,
         })
 
         observed = endpoint.verify_publication(batch_id)
 
-        self.assertEqual(observed, {"manifest_sha256": manifest_sha})
+        self.assertEqual(observed, {
+            "manifest_sha256": manifest_sha, "run_id": 909, "run_attempt": 2,
+        })
         endpoint.expected_publication_manifest.assert_called_once_with(
             batch_id, merge_sha, build_date="2026-12-05",
+        )
+        row["published_run_id"] = 909
+        row["published_run_attempt"] = 2
+        endpoint.verify_publication(batch_id)
+        endpoint._pages_run_status.assert_called_with(
+            merge_sha, run_id=909, expected_attempt=2,
         )
 
         endpoint._portal_verifier = lambda _expected: False
