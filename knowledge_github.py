@@ -2901,7 +2901,7 @@ class GitHubPipelineEndpoint:
                 or cached.get("build_date") != build_date \
                 or hashlib.sha256(cached.get("bytes", b"")).hexdigest() \
                 != expected_sha:
-            return {"status": "OUTDATED"}
+            return {"status": "IN_PROGRESS"}
         import check_portal
         try:
             if self._portal_verifier is not None:

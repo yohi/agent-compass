@@ -2198,6 +2198,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint._pages_run_status.assert_called_with(
             merge_sha, run_id=909, expected_attempt=2,
         )
+        endpoint._publication_manifests[(batch_id, merge_sha)]["bytes"] = b"wrong"
+        self.assertEqual(endpoint.verify_publication(batch_id), {"status": "IN_PROGRESS"})
+        endpoint._publication_manifests[(batch_id, merge_sha)]["bytes"] = manifest
 
         endpoint._portal_verifier = lambda _expected: False
         self.assertEqual(
