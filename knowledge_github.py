@@ -3197,10 +3197,7 @@ class GitHubPipelineEndpoint:
                     for comment in result
                 ):
             raise ValueError("github_comment_page")
-        return [
-            comment for comment in result
-            if isinstance(comment.get("body"), str) and marker in comment["body"]
-        ]
+        return result
 
     def attest_receipt(self, receipt, pointer):
         if not isinstance(receipt, dict) or receipt.get("kind") not in {

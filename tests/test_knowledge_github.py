@@ -96,6 +96,20 @@ def publication_batch_fixture(base, merge_sha):
 
 
 class GitHubPipelineEndpointTests(unittest.TestCase):
+    def test_receipt_search_continues_after_full_page_without_marker(self):
+        issue = 77
+        page_size = knowledge_state.MAX_RECEIPT_LOOKUP
+        issue_url = f"https://api.github.com/repos/yohi/agent-compass/issues/{issue}"
+        first = [{"issue_url": issue_url, "body": "ordinary comment"}] * page_size
+        receipt = {"issue_url": issue_url, "body": knowledge_state.RECEIPT_MARKER}
+        api = RecordingAPI({
+            f"repos/yohi/agent-compass/issues/{issue}/comments?per_page={page_size}&page=1": first,
+            f"repos/yohi/agent-compass/issues/{issue}/comments?per_page={page_size}&page=2": [receipt],
+        })
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        comments = list(knowledge_state._iter_receipt_comments(endpoint, issue))
+        self.assertIn(receipt, comments)
+
     def require_endpoint(self):
         self.assertIsNotNone(
             knowledge_github,
