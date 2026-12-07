@@ -344,6 +344,10 @@ def build_providers(endpoint, *, env=None):
         page_fetches = 0
         page_bytes = 0
         for candidate in candidates[:knowledge_batch.MAX_BATCH_CANDIDATES]:
+            try:
+                candidate = validate_candidate(candidate)
+            except (KeyError, TypeError, ValueError):
+                continue
             proposed = candidate.get("proposed", {})
             index = indexes.get(proposed.get("index"))
             source_url = proposed.get("source_url")
@@ -435,7 +439,10 @@ def build_providers(endpoint, *, env=None):
                     break
                 content = evidence_snapshot.get("normalized_content")
                 locator = item.get("locator")
-                if not isinstance(content, str) or not isinstance(locator, dict):
+                if not isinstance(content, str) or not isinstance(locator, dict) \
+                        or evidence_snapshot.get("complete") is not True \
+                        or evidence_snapshot.get("sha256") != item.get("source_sha256") \
+                        or compass.digest(content) != item.get("source_sha256"):
                     evidence_context_valid = False
                     break
                 start, end = locator.get("start"), locator.get("end")
@@ -488,6 +495,9 @@ def build_providers(endpoint, *, env=None):
             if not evidence_context_valid or not source_context:
                 continue
 
+            if candidate["state"] == "DISCOVERED":
+                candidate["state"] = "VALIDATED"
+                candidate = validate_candidate(candidate)
             current_practices = [
                 deepcopy(row) for row in practices.values()
                 if isinstance(row, dict) and row.get("target") == candidate["target"]

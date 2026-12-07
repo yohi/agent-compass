@@ -674,6 +674,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
     def test_discovery_provider_supplies_verified_excerpt_to_curator_context(self):
         endpoint_type = self.require_endpoint()
         candidate = make_candidate()
+        candidate["state"] = "DISCOVERED"
         index = {
             "id": "fixture-index",
             "url": "https://fixture.example/docs",
@@ -718,7 +719,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 {"context": context}, "2026-12-05",
             )
 
-        self.assertEqual(discovered, [candidate])
+        self.assertEqual(len(discovered), 1)
+        self.assertEqual(discovered[0]["state"], "VALIDATED")
         bound = context["candidate_contexts"][candidate["candidate_id"]]
         self.assertEqual(
             bound["observed_candidates"][index["id"]][
@@ -737,6 +739,17 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             candidate["provenance"]["source_snapshot"]["sha256"],
             json.dumps(bound["source_context"]),
         )
+        mismatched = json.loads(json.dumps(candidate))
+        mismatched["evidence"][0]["source_sha256"] = "0" * 64
+        with (
+            mock.patch.object(discovery, "load_indexes", return_value={index["id"]: index}),
+            mock.patch.object(discovery, "extract", return_value={}),
+            mock.patch.object(knowledge_domains, "discover_candidates", return_value=[mismatched]),
+        ):
+            self.assertEqual(
+                providers["discover_candidates"]({"context": context}, "2026-12-05"),
+                [],
+            )
 
     def test_discovery_provider_binds_linked_document_as_separate_evidence(self):
         endpoint_type = self.require_endpoint()
