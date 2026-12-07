@@ -867,7 +867,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         ).hexdigest()
         context["verified_evidence"] = copy.deepcopy(candidate["evidence"])
         context["candidate_contexts"] = {
-            candidate["candidate_id"]: copy.deepcopy(context),
+            candidate["candidate_id"]: make_context(candidate),
         }
         endpoint = PipelineEndpoint()
         endpoint.snapshot["context"] = copy.deepcopy(context)
@@ -875,25 +875,27 @@ class KnowledgePipelineTests(unittest.TestCase):
         state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
         store = CountingStore(state)
         calls = []
+        outcomes = []
+
+        def curate(*args):
+            calls.append("curate")
+            outcome = knowledge_curator.curate(*args)
+            outcomes.append(outcome)
+            return outcome
+
         providers = {
             "discover_candidates": lambda *_: calls.append("discover") or [],
             "fetch_source": lambda *_: calls.append("fetch"),
-            "curate": lambda value, candidate_context, *_: (
-                calls.append("curate")
-                or make_curator_result(value, candidate_context)
-            ),
+            "curate": curate,
         }
 
-        with patch(
-            "knowledge_pipeline._candidate_result", return_value=True,
-        ), patch("knowledge_pipeline._prepare_and_publish"):
-            result = knowledge_pipeline.run(
-                "assisted", store, providers, endpoint, Clock(), stage="curate",
-            )
-
-        self.assertEqual(
-            result["ready_candidate_ids"], [candidate["candidate_id"]],
+        result = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
         )
+
+        self.assertEqual(result["ready_candidate_ids"], [])
+        self.assertEqual(result["held_candidate_ids"], [candidate["candidate_id"]])
+        self.assertEqual(outcomes[0]["reason"], "candidate_not_validated")
         self.assertEqual(calls, ["curate"])
 
     def test_discovery_candidate_context_survives_until_curation(self):
