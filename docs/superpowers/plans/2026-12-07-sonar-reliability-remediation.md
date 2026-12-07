@@ -40,7 +40,7 @@
 
 - [x] **Step 1: Add a script-loader seam and the failing setup-cleanup regression**
 
-Add an optional `loadScript` harness argument, defaulting to `() => require(appPath)`, and call it where the harness currently requires the application. Add a test that snapshots the descriptors for `document`, `fetch`, and `crypto`, injects a loader that sets the changelog status to “Verifying”, schedules a terminal status with `setImmediate`, and then throws a sentinel error. Assert that setup rejects with that sentinel and that all three global descriptors match their snapshots after rejection.
+Add `options.loadScript` to `harness(options)`, defaulting to `() => require(appPath)`, and call it where the harness currently requires the application. Snapshot the descriptors for `document`, `fetch`, and `crypto`. Inject a loader that sets `document.getElementById("changelog-status").textContent` to `"Verifying"`, schedules `"Verified"` with `setImmediate`, records that the callback ran while the harness document was installed, and throws a sentinel. Use `await assert.rejects(async () => harness({loadScript}), error => error === sentinel)` so the RED version's synchronous throw is observed. Assert callback completion before rejection and all three descriptors restored after rejection.
 
 - [x] **Step 2: Run the focused test and confirm it fails**
 
@@ -50,7 +50,7 @@ Expected: the new test fails because the current synchronous harness propagates 
 
 - [x] **Step 3: Make setup asynchronous and await cleanup**
 
-Change `harness` to `async`, invoke the injectable loader in place of the direct `require`, await `cleanup()` in the catch path before rethrowing, and update every test caller to await harness creation.
+Change `harness` to `async`, await `cleanup()` in the catch path before rethrowing, and update every test caller to await harness creation.
 
 - [x] **Step 4: Run focused and complete Node tests**
 
@@ -66,4 +66,4 @@ Expected: both Node test commands pass and `git diff --check` reports no whitesp
 
 - [x] **Step 5: Commit and update PR #26**
 
-Stage only the test and the two remediation documents, commit as `fix: Sonar Reliabilityの非同期cleanupを修正`, then push the existing branch normally. Do not merge.
+Stage only the test and the two remediation documents, commit as `fix: Sonar Reliabilityの非同期cleanupを修正`, then push the existing branch normally. Check the normal PR #26 SonarCloud rerun for the pushed HEAD: require a passing quality gate, `new_reliability_rating` A, and no remaining `javascript:S9383` finding. If unavailable or failing, report the actual state rather than marking the goal complete. Do not merge.

@@ -47,7 +47,11 @@ publication boundary.
    `knowledge-batches/<batch_id>` ref already exists, verify its commit has the
    exact expected base parent and tree before reusing it to create or recover
    the ordinary PR. Any mismatch remains a hard hold; no ref is moved or
-   deleted. Cover interruption after ref creation and PR recovery.
+   deleted. PR recovery must bind a single open, non-draft ordinary PR to the
+   verified head ref and commit, the expected base ref and SHA, and the
+   repository; duplicate or mismatching candidates hold rather than being
+   selected by guesswork. Closed PRs are not reusable. Cover interruption
+   after ref creation and PR recovery.
 3. Extend the existing Pages workflow with an optional, validated UTC build
    date input and have the site build honor that date when supplied. Before a
    workflow dispatch, persist a publication intent bound to the batch, merge
@@ -57,7 +61,24 @@ publication boundary.
    a new fenced intent. Preserve pending intent across an ambiguous crash; do
    not silently clear it or dispatch again. On success, clear the pending
    intent but retain its build date with the published manifest digest for
-   deterministic read-only reconciliation later.
+   deterministic read-only reconciliation later. The `workflow_dispatch`
+   input is `build_date`: omitted or empty means the current UTC day; a
+   nonempty value must be a real calendar date in exact `YYYY-MM-DD` format,
+   otherwise fail closed. Pass it through `PAGES_BUILD_DATE` and the quoted
+   `build_site.py --today-utc` argument, not shell interpolation.
+
+   Match a run by workflow, repository, `workflow_dispatch` event, branch,
+   merge SHA and the persisted run ID when available. Without a run ID,
+   `attempt` counts matching dispatch runs rather than GitHub's per-run
+   `run_attempt`: fewer than the ordinal is pending and more is a mismatch.
+   This count assumes no indistinguishable external dispatch; where that
+   assumption cannot be established, hold for manual reconciliation rather
+   than claiming a run is uniquely correlated. An identity mismatch in the
+   intent, expected manifest, state or canonical merge must hold without
+   clearing the intent or dispatching. An existing intent with no matching run
+   is pending even across repeated `NOT_FOUND`; only a matching visible
+   terminal failure or outdated run can permit a retry. An HTTP `NOT_FOUND`
+   alone is not evidence that an existing dispatch failed.
 4. Add regression coverage for repeated `NOT_FOUND`, delayed visibility,
    dispatch-date pinning across UTC midnight, and state/merge identity
    mismatches. Run the full offline gates after the fixes.

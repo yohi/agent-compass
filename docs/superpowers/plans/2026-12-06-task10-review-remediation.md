@@ -159,19 +159,19 @@ Stage only `build_site.py`, `.github/workflows/pages.yml`, `tests/test_site.py`,
 ### Task 4: Persist and Reconcile Pages Dispatch Intents
 
 **Files:**
-- Modify: `knowledge_state.py` batch validation
+- Modify: `knowledge_state.py:validate_state` batch validation
 - Modify: `knowledge_pipeline.py:resume`
-- Modify: `knowledge_github.py` publication date, dispatch, and run-status methods
+- Modify: `knowledge_github.py:publication_build_date`, `expected_publication_manifest`, `publication_dispatch_attempt`, `dispatch_pages`, `verify_publication`, `_pages_dispatch_run_status`, and `_pages_run_status`
 - Test: `tests/test_knowledge_state.py`
 - Test: `tests/test_knowledge_pipeline.py`
 - Test: `tests/test_knowledge_github.py`
 
 **Interfaces:**
 - Add an optional `publication_dispatch` object to a `MERGED` batch row with exactly these fields: `merge_sha` (40-character Git SHA), `manifest_sha256` (64-character SHA-256), `build_date` (valid UTC `YYYY-MM-DD`), `attempt` (positive integer), and `run_id` (positive integer or `null`). Add optional `published_build_date` to completed rows and retain it with `publication_manifest_sha256`.
-- Add `publication_build_date(batch_id, merge_sha) -> str`. It returns the matching persisted intent date when present; otherwise use the exact Pages run’s `created_at` UTC date, or the current UTC date when no run exists.
+- Add `publication_build_date(batch_id, merge_sha) -> str`. Use the matching persisted intent date, otherwise the published row's `published_build_date` when present, otherwise the selected Pages run’s `created_at` UTC date, otherwise the current UTC date when no run exists.
 - Extend `expected_publication_manifest(batch_id, merge_sha, build_date=None) -> str` to build/cache against the supplied pinned date.
 - `resume()` persists a new or terminal-retry intent through `_FencedStore` before calling `dispatch_pages`. A matching intent plus `NOT_FOUND` returns `PUBLICATION_PENDING` without another dispatch. A matching visible terminal failure/outdated run may advance `attempt`, clear the old `run_id`, and dispatch again. Verified publication clears the pending intent, records `published_build_date` with the manifest digest, and preserves deterministic read-only reconciliation.
-- `dispatch_pages(batch_id)` sends `inputs.build_date` from the persisted intent. Validate and store a positive `workflow_run_id` from a dispatch response when present; if the response is lost or has no body, preserve the intent and rely on exact run-list reconciliation. When a persisted run ID exists, verify that run directly and retain all existing workflow, repository, branch, SHA, attempt, and job checks.
+- `dispatch_pages(batch_id)` sends `inputs.build_date` from the persisted intent and returns `{"workflow_run_id": positive_int}` when supplied, `True` for an accepted no-body response or reconciled run, or `False` when it cannot proceed. Only `resume()` persists the validated run ID through `_FencedStore`; the adapter never writes state. If the response is lost or has no body, preserve the intent and reconcile the `workflow_dispatch` run list. With no run ID, `attempt` is the ordinal count of matching dispatch runs, not GitHub's per-run `run_attempt`: fewer runs means pending, more means mismatch, and exactly that count selects the latest matching run. This assumes no indistinguishable external dispatch; an ambiguous origin requires a hold and manual reconciliation. When a persisted run ID exists, verify it directly and retain all existing workflow, repository, branch, SHA, attempt, and job checks.
 
 - [x] **Step 1: Add state-marker and published-date validation tests**
 
@@ -199,15 +199,17 @@ Expected: the second `NOT_FOUND` resume dispatches again under the current orche
 
 - [x] **Step 6: Persist the fenced intent in `resume()`**
 
-Derive the pinned date and expected manifest, then write the exact intent through `_FencedStore` before dispatch. If the matching intent already exists and verification is still `NOT_FOUND`, return pending without invoking the dispatch effect. Allow a new attempt only after the previous exact run is visible and terminal; clear the marker only when publishing state is committed.
+Derive the pinned date and expected manifest, then write the exact intent through `_FencedStore` before dispatch. Persist a returned run ID through the same fenced owner. If the matching intent already exists and verification is still `NOT_FOUND`, return pending without invoking the dispatch effect. Allow a new attempt only after the previous exact run is visible and terminal; when publishing state is committed, clear the marker and record `published_build_date`.
 
 - [x] **Step 7: Add adapter tests for date, response ID, and direct run reconciliation**
 
 Add tests asserting the dispatch request contains `inputs.build_date`, a valid returned `workflow_run_id` is persisted, that run ID is directly queried and identity-checked, an ambiguous/lost response does not clear the persisted intent or enable a second POST, and a run created on the following UTC day still builds the manifest using the persisted date. Add a published-row regression proving later read-only verification uses `published_build_date`, not the Pages run’s `created_at`.
 
+Run `python3 -m unittest discover -s tests -p 'test_knowledge_github.py' -v` before Step 8; expect the new adapter tests to fail for the missing behavior, not for fixture errors. Run the pipeline suite after Step 6 when its adapter dependencies are isolated, otherwise run it after Step 8.
+
 - [x] **Step 8: Implement adapter dispatch and reconciliation**
 
-Use the persisted intent date for the expected manifest. Pass it to the existing Pages workflow; accept only a valid documented run ID or the existing no-body response shape. On run-ID lookup 404, return pending and do not dispatch again. When recording `PUBLISHED`, move the exact intent date to `published_build_date` alongside the manifest digest; use that stored date for later read-only verification even if the run’s `created_at` date differs. Keep all existing exact-run and endpoint verification requirements.
+Use the persisted intent date for the expected manifest. Pass it to the existing Pages workflow; return only a valid documented run ID or the existing no-body response shape to `resume()`. On run-ID lookup 404, return pending and do not dispatch again. `resume()` records `PUBLISHED` and moves the intent date to `published_build_date` alongside the manifest digest; use that stored date for later read-only verification even if the run’s `created_at` date differs. Keep all existing exact-run and endpoint verification requirements.
 
 - [x] **Step 9: Run focused suites**
 
@@ -233,7 +235,7 @@ Stage only `knowledge_state.py`, `knowledge_pipeline.py`, `knowledge_github.py`,
 - [x] Run `node --check web/app.js` and `node --check web/changelog.js`.
 - [x] Run `node --test tests/*.cjs`.
 - [x] Run `actionlint .github/workflows/knowledge-pipeline.yml .github/workflows/pages.yml`.
-- [x] Run a strict site build into a fresh directory under `/tmp/opencode`.
+- [x] Run `site_parent=$(mktemp -d /tmp/opencode/agent-compass-site.XXXXXX)` followed by `python3 build_site.py --output "$site_parent/site"`. Expect exit 0 and `$site_parent/site/api/v1/manifest.json`; strict history is the default (do not pass `--allow-incomplete-history`). The temporary directory may be retained for inspection.
 - [x] Run `python3 -m py_compile knowledge_github.py knowledge_pipeline.py knowledge_state.py build_site.py` and `git diff --check`.
 - [x] Review the complete branch diff against both specs, address any Critical/Important findings with TDD, and rerun the affected tests.
-- [x] Update the progress ledger, commit only intended files, push the existing branch, and update PR #26. Stop before merge and all live acceptance actions.
+- [x] Update `.superpowers/sdd/2026-12-06-task10-review-remediation/progress.md` with task commits, verification commands/results, review decisions, and PR update; it is a local ignored ledger, not a deliverable to commit. Commit only intended files, push the existing branch, and update PR #26. Stop before merge and all live acceptance actions.
