@@ -39,7 +39,7 @@ class RecordingAPI:
         return response
 
 
-def receipt_batch_files(base):
+def receipt_batch_plan(base):
     candidate = make_candidate()
     candidate_context = make_context(candidate)
     candidate_context.update({
@@ -58,6 +58,11 @@ def receipt_batch_files(base):
         candidate["candidate_id"]: candidate_context,
     }
     plan = knowledge_batch.plan_batch([candidate], context)
+    return plan
+
+
+def receipt_batch_files(base):
+    plan = receipt_batch_plan(base)
     return plan["batch_id"], plan["files"], plan["expected_tree"]
 
 
@@ -1437,6 +1442,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             master_sha=base,
             control_epoch=1,
         )
+        shared["source_snapshots"] = binding["source_snapshots"]
         shared["candidate_contexts"] = {
             receipt["items"][0]["candidate_id"]: binding,
         }
@@ -1535,6 +1541,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             ["candidate_state"],
             "BATCHED",
         )
+        plan = receipt_batch_plan(base)
+        candidate = plan["items"][0]["candidate"]
+        decision = make_curator_result(candidate, binding)["decision"]
+        endpoint._git_tree_entries.side_effect = [base_tree, head_tree] * 2
+        with mock.patch.object(knowledge_batch, "authenticate_receipt", return_value=decision):
+            validated = knowledge_batch.validate_batch(plan, base, head, endpoint, authority)
+        self.assertTrue(validated["valid"])
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
         api.responses["repos/yohi/agent-compass/pulls/71"] = []
         with self.assertRaisesRegex(ValueError, "github_validation_pull_identity"):
