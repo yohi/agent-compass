@@ -240,5 +240,18 @@
       "glm-"
     ],
     "publisher": "Z.ai"
+  },
+  {
+    "id": "claude-articles",
+    "target": "claude",
+    "url": "https://claude.com/resources/articles",
+    "format": "html",
+    "prefixes": [
+      "/resources/articles/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
   }
 ]
