@@ -116,6 +116,37 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         comments = list(knowledge_state._iter_receipt_comments(endpoint, issue))
         self.assertIn(receipt, comments)
 
+    def test_committed_workflow_blob_sha_returns_committed_file_blob(self):
+        master = "a" * 40
+        path = ".github/workflows/knowledge-pipeline.yml"
+        url = f"repos/yohi/agent-compass/contents/{path}?ref={master}"
+        api = RecordingAPI({
+            url: {"type": "file", "path": path, "sha": "b" * 40, "size": 64},
+        })
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        self.assertEqual(
+            endpoint.committed_workflow_blob_sha(master, path), "b" * 40,
+        )
+        self.assertEqual(api.calls, [("GET", url, None)])
+
+    def test_committed_workflow_blob_sha_fails_closed_for_wrong_shape_and_api_errors(self):
+        master = "a" * 40
+        path = ".github/workflows/knowledge-pipeline.yml"
+        url = f"repos/yohi/agent-compass/contents/{path}?ref={master}"
+        for broken in (
+            {"type": "directory", "path": path, "sha": "b" * 40},
+            {"type": "file", "path": "other/workflow.yml", "sha": "b" * 40},
+            {"type": "file", "path": path, "sha": "short"},
+            knowledge_github.GitHubAPIError(404),
+        ):
+            with self.subTest(response=type(broken).__name__):
+                endpoint = knowledge_github.GitHubPipelineEndpoint(
+                    api=RecordingAPI({url: broken}), env={},
+                )
+                with self.assertRaises(ValueError) as caught:
+                    endpoint.committed_workflow_blob_sha(master, path)
+                self.assertEqual(str(caught.exception), "workflow_blob_unavailable")
+
     def require_endpoint(self):
         self.assertIsNotNone(
             knowledge_github,

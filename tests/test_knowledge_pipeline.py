@@ -499,6 +499,32 @@ def pipeline_authority(endpoint):
     return authority
 
 
+def stale_recovered_under_dual_change(candidate, endpoint, *, runtime_blob="d" * 40):
+    """Mutate to a new master + workflow blob and run maintenance recovery the
+    same way knowledge_pipeline assembles the stale-retry context."""
+    endpoint.runtime.update({
+        "master_sha": "c" * 40,
+        "workflow_blob_sha": runtime_blob,
+        "run_id": 103,
+        "job_id": 104,
+    })
+    context = copy.deepcopy(endpoint.snapshot["context"])
+    context["master_sha"] = "c" * 40
+    context["workflow_blob_sha"] = runtime_blob
+    scoped = context["candidate_contexts"].get(candidate["candidate_id"])
+    receipt_context = copy.deepcopy(context)
+    if isinstance(scoped, dict):
+        receipt_context.update(copy.deepcopy(scoped))
+    for field in (
+        "context_digest", "policy_identity", "master_sha",
+        "workflow_blob_sha", "control_epoch",
+    ):
+        receipt_context[field] = context.get(field)
+    return knowledge_state.recover_maintenance_receipt_for_candidate(
+        candidate, receipt_context, endpoint, pipeline_authority(endpoint),
+    )
+
+
 def seed_authenticated_curated(endpoint, store, provider, candidate, context, clock):
     """Create a real attested CURATOR receipt and persist its CURATED state."""
     authority = pipeline_authority(endpoint)
@@ -1367,29 +1393,42 @@ class KnowledgePipelineTests(unittest.TestCase):
 
     def test_changed_master_and_workflow_receipt_certified_stale_master(self):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
-        endpoint.runtime.update({
-            "master_sha": "c" * 40,
-            "workflow_blob_sha": "d" * 40,
-            "run_id": 103,
-            "job_id": 104,
-        })
-        context = copy.deepcopy(endpoint.snapshot["context"])
-        context["master_sha"] = "c" * 40
-        context["workflow_blob_sha"] = "d" * 40
-        bindings = context.get("candidate_contexts", {})
-        scoped = bindings.get(candidate["candidate_id"])
-        receipt_context = copy.deepcopy(context)
-        if isinstance(scoped, dict):
-            receipt_context.update(copy.deepcopy(scoped))
-        for field in (
-            "context_digest", "policy_identity", "master_sha",
-            "workflow_blob_sha", "control_epoch",
-        ):
-            receipt_context[field] = context.get(field)
-        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
-            candidate, receipt_context, endpoint, pipeline_authority(endpoint),
-        )
+        recovered = stale_recovered_under_dual_change(candidate, endpoint)
         self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_wrong_workflow_blob_in_old_receipt_is_not_certified_stale_master(self):
+        candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
+        authority = pipeline_authority(endpoint)
+        binding = copy.deepcopy(
+            endpoint.snapshot["context"]["candidate_contexts"][
+                candidate["candidate_id"]
+            ],
+        )
+        forged = knowledge_domains.maintenance_receipt(
+            candidate, observation, binding, authority,
+        )
+        forged["workflow_blob_sha"] = "1" * 40
+        target = next(
+            key for key, comment in endpoint.comments.items()
+            if candidate["candidate_id"] in comment["body"]
+        )
+        del endpoint.comments[target]
+        knowledge_state.publish_receipt(
+            forged, endpoint, {**authority, "workflow_blob_sha": "1" * 40},
+        )
+        endpoint.attest(forged)
+        recovered = stale_recovered_under_dual_change(candidate, endpoint)
+        self.assertNotEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_workflow_blob_unavailable_does_not_certify_stale_master(self):
+        candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
+
+        def unavailable(*_args):
+            raise ValueError("workflow_blob_unavailable")
+
+        endpoint.committed_workflow_blob_sha = unavailable
+        recovered = stale_recovered_under_dual_change(candidate, endpoint)
+        self.assertEqual(recovered["status"], "UNAVAILABLE", recovered)
 
     def test_stale_same_id_receipt_is_reissued_and_recovered(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

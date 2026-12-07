@@ -1012,6 +1012,26 @@ class GitHubPipelineEndpoint:
         value = self._git_output("rev-parse", f"{commit}:{path}")
         return self._checked_sha(value, "github_checkout_blob")
 
+    def committed_workflow_blob_sha(self, master_sha, path):
+        """Return the committed blob sha of `path` at `master_sha` from the
+        repository API, independent of the local checkout depth."""
+        self._checked_sha(master_sha, "github_commit_sha")
+        if not isinstance(path, str) or not path or path.startswith("-") \
+                or "\x00" in path or ".." in path.split("/"):
+            raise ValueError("github_checkout_path")
+        try:
+            result = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/contents/{quote(path, safe='/')}"
+                f"?ref={master_sha}",
+            )
+        except GitHubAPIError:
+            raise ValueError("workflow_blob_unavailable") from None
+        if not isinstance(result, dict) or result.get("type") != "file" \
+                or result.get("path") != path:
+            raise ValueError("workflow_blob_unavailable")
+        return self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
+
     def runtime_context(self):
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")

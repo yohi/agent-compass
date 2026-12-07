@@ -134,6 +134,21 @@ class ReceiptEndpoint:
         self.step_logs = {}
         self.next_comment_id = 1000
         self.post_count = 0
+        self.committed_workflow_blobs = {}
+        runtime = getattr(self, "runtime", None)
+        if isinstance(runtime, dict):
+            master_sha = runtime.get("master_sha")
+            path = runtime.get("workflow_path")
+            blob = runtime.get("workflow_blob_sha")
+            if isinstance(master_sha, str) and isinstance(path, str) \
+                    and isinstance(blob, str):
+                self.committed_workflow_blobs[master_sha] = {path: blob}
+
+    def committed_workflow_blob_sha(self, master_sha, path):
+        blob = self.committed_workflow_blobs.get(master_sha, {}).get(path)
+        if isinstance(blob, str):
+            return blob
+        raise ValueError("workflow_blob_unavailable")
 
     def create_comment(self, issue_number, body):
         self.post_count += 1

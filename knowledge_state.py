@@ -1541,17 +1541,19 @@ def recover_maintenance_receipt_for_candidate(
                     return {"status": "UNAVAILABLE"}
                 old_master = receipt.get("master_sha")
                 if isinstance(old_master, str) and old_master != authority["master_sha"]:
+                    # The attested receipt alone is not independent evidence
+                    # for the workflow binding; cross-check the committed
+                    # workflow file at the receipt's master first.
+                    real_blob = endpoint.committed_workflow_blob_sha(
+                        old_master, authority["workflow_path"],
+                    )
                     old_authority = deepcopy(authority)
                     old_authority["master_sha"] = old_master
-                    # The receipt content itself is re-attested against the
-                    # producing run's step log below, so binding the recorded
-                    # workflow blob for the former-master retry is legitimate.
-                    old_blob = receipt.get("workflow_blob_sha")
-                    old_authority["workflow_blob_sha"] = old_blob
+                    old_authority["workflow_blob_sha"] = real_blob
                     old_context = deepcopy(bound_context)
                     old_context.update({
                         "master_sha": old_master,
-                        "workflow_blob_sha": old_blob,
+                        "workflow_blob_sha": real_blob,
                         "context_digest": receipt.get("context_digest"),
                         "policy_identity": receipt.get("policy_identity"),
                     })
