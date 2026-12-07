@@ -266,5 +266,20 @@
       "kimi-"
     ],
     "publisher": "Moonshot AI"
+  },
+  {
+    "id": "zai-research",
+    "target": "glm",
+    "url": "https://www.zhipuai.cn/en/research",
+    "format": "html",
+    "prefixes": [
+      "/en/research/",
+      "/research/",
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "glm-"
+    ],
+    "publisher": "Z.ai"
   }
 ]
