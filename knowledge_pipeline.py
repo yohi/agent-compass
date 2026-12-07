@@ -1833,6 +1833,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             ident: deepcopy(bindings)
             for ident, bindings in discovered_contexts.items()
             if isinstance(ident, str) and isinstance(bindings, dict)
+            and ident not in candidate_contexts
         })
     context["candidate_contexts"] = candidate_contexts
 

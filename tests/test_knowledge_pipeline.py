@@ -734,6 +734,9 @@ class KnowledgePipelineTests(unittest.TestCase):
             candidate["source_id"]: copy.deepcopy(source_row),
         }
         live_snapshot = copy.deepcopy(endpoint.snapshot)
+        live_snapshot["context"]["candidate_contexts"] = {
+            candidate["candidate_id"]: {"stale": True},
+        }
         endpoint.pipeline_snapshot = lambda: live_snapshot
         fetched_content = (
             "Require signed requests and reject unauthenticated access in each "
