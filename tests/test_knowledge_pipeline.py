@@ -1751,6 +1751,46 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
         self.assertEqual(fetched, [candidate["source_id"]])
 
+    def test_stale_maintenance_resume_does_not_suppress_pending_extraction(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_id = candidate["source_id"]
+        source_row = endpoint.snapshot["context"]["sources"][source_id]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        head, state = store.load()
+        knowledge_state.begin_extraction(state, source_id, "a" * 64)
+        store.commit(head, state)
+        content = "Synthetic stale source can resume extraction."
+        fetched, extracted = [], []
+
+        def fetch(row, _):
+            fetched.append(row["id"])
+            return {
+                "complete": True, "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(knowledge_domains, "observe_source", return_value=[]):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: extracted.append(row["id"]) or {
+                        "status": "CONTINUE", "candidates": [],
+                    },
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(result["due_source_ids"], [source_id])
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(extracted, [source_id])
+
     def test_stale_maintenance_same_day_observation_reaches_maintainer(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]

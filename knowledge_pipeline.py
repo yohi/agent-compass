@@ -1635,6 +1635,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         state_head, state = "", None
         quota_unknown = False
 
+    extraction_pending = set()
+    candidate_context_pending = set()
+    eligible = set()
     try:
         snapshot = endpoint.pipeline_snapshot()
         if not isinstance(snapshot, dict):
@@ -1663,38 +1666,11 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
                 and candidate.get("provenance", {}).get("origin") == "gemini-extractor"
             }
-            ready_maintenance_sources = {
-                candidate.get("source_id") for candidate in state["candidates"].values()
-                if isinstance(candidate, dict)
-                and candidate.get("state") in {"RECOVERABLE", "READY"}
-                and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
-                and isinstance(candidate.get("source_id"), str)
-            }
-            extraction_pending -= ready_maintenance_sources
-            candidate_context_pending -= ready_maintenance_sources
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
             }
-            pending = sorted(
-                ((extraction_pending | candidate_context_pending) & eligible)
-                - {row["source_id"] for row in due},
-                key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
-            )
-            if pending:
-                source_id = pending[0]
-                reason = "extraction_resume" if source_id in extraction_pending \
-                    else "candidate_context_resume"
-                resume_selection = {"source_id": source_id, "priority": "DUE",
-                                    "reason": reason}
-                if len(due) < knowledge_domains._REVALIDATION_SLOTS:
-                    due.append(resume_selection)
-                else:
-                    for index in range(len(due) - 1, -1, -1):
-                        if due[index].get("priority") != "PROTECTIVE":
-                            due[index] = resume_selection
-                            break
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
     if stage == "curate":
@@ -1811,6 +1787,29 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if saved and all(status == "STALE_MASTER" for status in statuses):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
+    if stage != "curate" and state is not None:
+        pending = sorted(
+            ((extraction_pending | candidate_context_pending) & eligible)
+            - {row["source_id"] for row in due}
+            - ready_resume_source_ids,
+            key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
+        )
+        if pending:
+            source_id = pending[0]
+            reason = "extraction_resume" if source_id in extraction_pending \
+                else "candidate_context_resume"
+            resume_selection = {"source_id": source_id, "priority": "DUE",
+                                "reason": reason}
+            if len(due) < knowledge_domains._REVALIDATION_SLOTS:
+                due.append(resume_selection)
+            else:
+                for index in range(len(due) - 1, -1, -1):
+                    if due[index].get("priority") != "PROTECTIVE":
+                        due[index] = resume_selection
+                        break
+        result["due_count"] = len(due)
+        result["due_source_ids"] = [row["source_id"] for row in due]
+        result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
