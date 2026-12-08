@@ -17,6 +17,7 @@ const selection = {schema_version:1, policy:{ranking:"disabled"}, evaluations:[]
   matrix:{[task]:[{model:{id:model}, evidence:[evidence]}]}};
 const path = "api/v1/model-selection.json";
 const normal = {schema_version:1, version:"test", registry_sha256:"a".repeat(64),
+  last_knowledge_update:"2026-12-04T18:00:00Z",
   practices:[], sources:[], targets:[], generation:{harnesses:{}, frameworks:[]}};
 function fixtureFor(value){
   const bytes=Buffer.from(JSON.stringify(value));
@@ -30,15 +31,17 @@ function deferred(){
   return {promise, resolve, reject};
 }
 class Element {
-  constructor(){this.children=[];this.value="";this.checked=false;this.disabled=false;this.selected=false;this.handlers={};this.text="";}
+  constructor(){this.children=[];this.attrs={};this.value="";this.checked=false;this.disabled=false;this.selected=false;this.handlers={};this.text="";}
   get textContent(){return this.text+this.children.map(x=>x.textContent).join("");}
   set textContent(value){this.text=String(value);this.children=[];}
   append(...nodes){this.children.push(...nodes);}
   prepend(...nodes){this.children.unshift(...nodes);}
   replaceChildren(...nodes){this.text="";this.children=nodes;}
   get selectedOptions(){return this.children.filter(x=>x.selected);}
+  setAttribute(name,value){this.attrs[name]=String(value);}
+  getAttribute(name){return this.attrs[name]??null;}
   addEventListener(event, fn){this.handlers[event]=fn;}
-  fire(event){this.handlers[event]();}
+  fire(event){this.handlers[event]?.();}
 }
 const response = obj => ({ok:true,json:async()=>obj});
 const binary = raw => ({ok:true,arrayBuffer:async()=>raw});
@@ -49,14 +52,20 @@ async function until(predicate){
   }
   assert.fail("expected asynchronous state not reached");
 }
-function harness(selectionPayload=selection){
+function harness(selectionPayload=selection, storedTimezone=null, registryPayload=normal){
   const fixture=fixtureFor(selectionPayload);
   const pending = Object.fromEntries(["./data.json","./api/v1/manifest.json","./"+path]
     .map(p=>[p,deferred()]));
   const nodes=new Map();
+  const storage=new Map();
+  if(storedTimezone!==null)storage.set("agent-compass-timezone",storedTimezone);
   const get=id=>{
     if(!nodes.has(id)){
-      nodes.set(id,new Element());
+      const node=new Element();
+      if(id==="timezone-toggle")node.textContent="UTC";
+      if(id==="knowledge-updated-label")node.textContent="ナレッジ更新（UTC）";
+      if(id==="knowledge-updated")node.textContent="—";
+      nodes.set(id,node);
     }
     return nodes.get(id);
   };
@@ -65,6 +74,7 @@ function harness(selectionPayload=selection){
   }
   const globals={document:{getElementById:get,createElement:()=>new Element(),
     querySelectorAll:()=>[],documentElement:{}}, fetch:url=>pending[url].promise,
+    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
     crypto:webcrypto, Date:FixedDate};
   const previous=new Map();
   const appPath=require.resolve("../web/app.js");
@@ -89,19 +99,90 @@ function harness(selectionPayload=selection){
     }
     delete require.cache[appPath];
     require("../web/app.js");
-    return {get,pending,cleanup,fixture};
+    return {get,pending,cleanup,fixture,storage,registryPayload};
   }catch(error){
     cleanup();
     throw error;
   }
 }
+test("overview reflects saved timezone before registry fetch completes",()=>{
+  const h=harness(selection,"JST");
+  try{
+    assert.equal(h.get("timezone-toggle").textContent,"JST");
+    assert.equal(h.get("knowledge-updated-label").textContent,"ナレッジ更新 (JST)");
+    assert.equal(h.get("knowledge-updated").textContent,"—");
+  }finally{
+    h.cleanup();
+  }
+});
+test("overview timezone defaults to UTC and toggle saves JST",async()=>{
+  const h=harness();
+  try{
+    await ordinaryReady(h);
+    assert.match(h.get("knowledge-updated").textContent,/2026-12-04 18:00 UTC/);
+    h.get("gen-output").hidden=false;
+    h.get("gen-status").textContent="Draft generated";
+    h.get("audit-output").append(new Element());
+    h.get("timezone-toggle").fire("click");
+    assert.match(h.get("knowledge-updated").textContent,/2026-12-05 03:00 JST/);
+    assert.equal(h.storage.get("agent-compass-timezone"),"JST");
+    assert.equal(h.get("gen-output").hidden,false);
+    assert.equal(h.get("gen-status").textContent,"Draft generated");
+    assert.equal(h.get("audit-output").children.length,1);
+  }finally{
+    h.cleanup();
+  }
+});
+test("overview restores saved JST and rejects an invalid timezone preference",async()=>{
+  const saved=harness(selection,"JST");
+  try{
+    await ordinaryReady(saved);
+    assert.match(saved.get("knowledge-updated").textContent,/2026-12-05 03:00 JST/);
+  }finally{
+    saved.cleanup();
+  }
+  const invalid=harness(selection,"PST");
+  try{
+    await ordinaryReady(invalid);
+    assert.match(invalid.get("knowledge-updated").textContent,/2026-12-04 18:00 UTC/);
+  }finally{
+    invalid.cleanup();
+  }
+});
+test("practice cards render not_verified as a separate badge",async()=>{
+  const registry={
+    ...normal,
+    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
+    practices:[{
+      id:"BP-001",target:"opencode",category:"review",status:"active",
+      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+    }],
+  };
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    const card=h.get("practice-list").children[0];
+    const descendants=[];
+    const visit=node=>{descendants.push(node);for(const child of node.children)visit(child);};
+    visit(card);
+    const badge=descendants.find(node=>node.className==="tag"
+      &&node.textContent==="not_verified");
+    assert.ok(badge,"not_verified should have badge styling");
+    assert.ok(descendants.some(node=>node!==badge
+      &&node.textContent.includes("2026-12-01")));
+  }finally{
+    h.cleanup();
+  }
+});
 function failClosed(h){
   assert.equal(h.get("ms-run").disabled,true);
   assert.match(h.get("ms-output").textContent,/INSUFFICIENT_EVIDENCE/);
   assert.doesNotMatch(h.get("ms-output").textContent,/CONDITIONAL/);
 }
-async function ordinaryReady(h){
-  h.pending["./data.json"].resolve(response(normal));
+async function ordinaryReady(h,payload=h.registryPayload){
+  h.pending["./data.json"].resolve(response(payload));
   await until(()=>h.get("generate").disabled===false);
 }
 async function selectionReady(h){

@@ -13,6 +13,34 @@ import compass
 import generator
 
 class SiteTests(unittest.TestCase):
+    def test_public_portal_color_schemes_have_distinct_palettes(self):
+        stylesheet = (build_site.ROOT / "web" / "style.css").read_text(
+            encoding="utf-8",
+        )
+        light, dark = stylesheet.split(
+            "@media(prefers-color-scheme:dark){:root{",
+            maxsplit=1,
+        )
+
+        for token in (
+            "--bg",
+            "--surface",
+            "--ink",
+            "--muted",
+            "--line",
+            "--accent",
+            "--accent-soft",
+            "--shadow",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token + ":", light)
+                self.assertIn(token + ":", dark)
+
+        self.assertIn("--bg:#fffaf9", light)
+        self.assertIn("--accent:#a51f35", light)
+        self.assertIn("--bg:#12090b", dark)
+        self.assertIn("--accent:#ff6b7a", dark)
+
     def test_site_build_cli_honors_pinned_utc_date(self):
         with tempfile.TemporaryDirectory() as tmp:
             for day in ("2027-02-27", "2027-02-28"):
