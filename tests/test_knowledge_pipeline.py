@@ -672,6 +672,61 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def _run_extraction_pick(self, endpoint, store, selected, content):
+        def fetch(row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(knowledge_domains, "observe_source", return_value=[]):
+            return knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: selected.append(row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+    def _run_with_due_source(self, endpoint, store, source_id, providers):
+        with patch.object(
+            knowledge_domains, "select_revalidation",
+            return_value=[{"source_id": source_id, "priority": "DUE", "reason": "expired"}],
+        ), patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 1), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            return knowledge_pipeline.run(
+                "assisted", store, providers, endpoint, Clock(), stage="maintenance",
+            )
+
+    def _saved_extracted_candidate_fixture(self):
+        text = "Codex settings require verified workflow guidance."
+        candidate = make_candidate(
+            source_text=text, scope="Codex workflow settings",
+            en="Configure Codex workflow settings.",
+        )
+        candidate["state"] = "EXTRACTED"
+        candidate["provenance"]["origin"] = "gemini-extractor"
+        context = make_context(candidate)
+        row = copy.deepcopy(context["sources"][candidate["source_id"]])
+        row.update(
+            verification_state="ACTIVE", content_sha256=None,
+            inspected="2026-12-04", expires="2027-03-01",
+            last_attempt_at="2026-12-04T01:00:00Z",
+        )
+        endpoint = PipelineEndpoint(sources=[row])
+        endpoint.snapshot["context"].update(context)
+        endpoint.snapshot["context"]["sources"][candidate["source_id"]] = row
+        store = CountingStore()
+        return text, candidate, endpoint, store
+
     def test_extraction_stages_persist_and_bind_candidate_for_curator(self):
         row = source("fixture")
         row.update(target="claude", publisher="Anthropic")
@@ -839,27 +894,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         selected = []
         content = "Agents can verify changes."
 
-        def fetch(row, _):
-            return {
-                "complete": True,
-                "normalized_content": content,
-                "final_url": row["url"],
-                "sha256": hashlib.sha256(content.encode()).hexdigest(),
-            }
-
-        with patch.object(knowledge_domains, "observe_source", return_value=[]):
-            knowledge_pipeline.run(
-                "assisted",
-                store,
-                {
-                    "fetch_source": fetch,
-                    "extract": lambda row, *_: selected.append(row["id"])
-                    or {"status": "CONTINUE", "candidates": []},
-                },
-                endpoint,
-                Clock(),
-                stage="maintenance",
-            )
+        self._run_extraction_pick(endpoint, store, selected, content)
 
         self.assertEqual(selected, ["a-resume"])
 
@@ -921,22 +956,17 @@ class KnowledgePipelineTests(unittest.TestCase):
         state["budgets"]["extractor"]["reconciliation_required"] = True
         store.commit(head, state)
         fetched, extracted = [], []
-        with patch.object(
-            knowledge_domains, "select_revalidation",
-            return_value=[{"source_id": "due", "priority": "DUE", "reason": "expired"}],
-        ), patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 1), patch.object(
-            knowledge_domains, "observe_source", return_value=[],
-        ):
-            result = knowledge_pipeline.run(
-                "assisted", store,
-                {
-                    "fetch_source": lambda row, _: fetched.append(row["id"]) or {},
-                    "extract": lambda row, *_: extracted.append(row["id"]) or {
-                        "status": "CONTINUE", "candidates": [],
-                    },
+        result = self._run_with_due_source(
+            endpoint,
+            store,
+            "due",
+            {
+                "fetch_source": lambda row, _: fetched.append(row["id"]) or {},
+                "extract": lambda row, *_: extracted.append(row["id"]) or {
+                    "status": "CONTINUE", "candidates": [],
                 },
-                endpoint, Clock(), stage="maintenance",
-            )
+            },
+        )
 
         self.assertEqual(result["due_source_ids"], ["due"])
         self.assertEqual(fetched, ["due"])
@@ -954,22 +984,17 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.snapshot["sources"] = [other]
         endpoint.snapshot["context"]["sources"][other["id"]] = other
         fetched, extracted = [], []
-        with patch.object(
-            knowledge_domains, "select_revalidation",
-            return_value=[{"source_id": "other-due", "priority": "DUE", "reason": "expired"}],
-        ), patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 1), patch.object(
-            knowledge_domains, "observe_source", return_value=[],
-        ):
-            result = knowledge_pipeline.run(
-                "assisted", store,
-                {
-                    "fetch_source": lambda row, _: fetched.append(row["id"]) or {},
-                    "extract": lambda row, *_: extracted.append(row["id"]) or {
-                        "status": "CONTINUE", "candidates": [],
-                    },
+        result = self._run_with_due_source(
+            endpoint,
+            store,
+            "other-due",
+            {
+                "fetch_source": lambda row, _: fetched.append(row["id"]) or {},
+                "extract": lambda row, *_: extracted.append(row["id"]) or {
+                    "status": "CONTINUE", "candidates": [],
                 },
-                endpoint, Clock(), stage="maintenance",
-            )
+            },
+        )
 
         self.assertNotEqual(resume_source_id, "other-due")
         self.assertEqual(result["due_source_ids"], ["other-due"])
@@ -977,24 +1002,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(extracted, [])
 
     def test_candidate_context_resume_fetches_source_without_assigning_extraction(self):
-        text = "Codex settings require verified workflow guidance."
-        candidate = make_candidate(
-            source_text=text, scope="Codex workflow settings",
-            en="Configure Codex workflow settings.",
-        )
-        candidate["state"] = "EXTRACTED"
-        candidate["provenance"]["origin"] = "gemini-extractor"
-        context = make_context(candidate)
-        row = copy.deepcopy(context["sources"][candidate["source_id"]])
-        row.update(
-            verification_state="ACTIVE", content_sha256=None,
-            inspected="2026-12-04", expires="2027-03-01",
-            last_attempt_at="2026-12-04T01:00:00Z",
-        )
-        endpoint = PipelineEndpoint(sources=[row])
-        endpoint.snapshot["context"].update(context)
-        endpoint.snapshot["context"]["sources"][candidate["source_id"]] = row
-        store = CountingStore()
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
         head, state = store.load()
         state["candidates"][candidate["candidate_id"]] = candidate
         store.commit(head, state)
@@ -1029,24 +1037,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["due_source_ids"], [candidate["source_id"]])
 
     def test_duplicate_extracted_candidate_is_added_to_work_once(self):
-        text = "Codex settings require verified workflow guidance."
-        candidate = make_candidate(
-            source_text=text, scope="Codex workflow settings",
-            en="Configure Codex workflow settings.",
-        )
-        candidate["state"] = "EXTRACTED"
-        candidate["provenance"]["origin"] = "gemini-extractor"
-        context = make_context(candidate)
-        row = copy.deepcopy(context["sources"][candidate["source_id"]])
-        row.update(
-            verification_state="ACTIVE", content_sha256=None,
-            inspected="2026-12-04", expires="2027-03-01",
-            last_attempt_at="2026-12-04T01:00:00Z",
-        )
-        endpoint = PipelineEndpoint(sources=[row])
-        endpoint.snapshot["context"].update(context)
-        endpoint.snapshot["context"]["sources"][candidate["source_id"]] = row
-        store = CountingStore()
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
         real_validate = knowledge_pipeline.validate_candidate
         validated_ids = []
 
