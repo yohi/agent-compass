@@ -655,6 +655,52 @@ class ExtractorReservationTests(unittest.TestCase):
         self.assertEqual(completed["reservation_id"], reservation_id)
         self.assertEqual(completed["chunk_end"], saved_end)
 
+    def test_resumed_partial_chunk_remains_marked_truncated(self):
+        source = {"id": "fixture", "target": "common", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        content = "Agents have a documented workflow.\n" * 2000
+        small = copy.deepcopy(self.config)
+        small["max_input_bytes"] = 10000
+        large = copy.deepcopy(self.config)
+        large["max_input_bytes"] = 60000
+        now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+        source_hash = hashlib.sha256(content.encode()).hexdigest()
+        row = {"identity": maintenance.identity(source, source_hash),
+               "fingerprint": source_hash, "cursor": 0, "origin": "initial"}
+        _, _, _, saved_end = maintenance.make_prompt(
+            source, content, row, {}, small, False, allowed_targets=["common"],
+        )
+        head, state = self.store.load()
+        progress = knowledge_state.begin_extraction(state, source["id"], source_hash)
+        work_id = knowledge_state.register_extraction_work(
+            state, source["id"], source_hash, 0, saved_end, "analyze",
+        )
+        reservation = knowledge_state.reserve(state, work_id, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "analyze", "model": large["models"]["analyze"]["id"],
+            "role_limit": large["models"]["analyze"]["daily_limit"],
+            "min_interval_seconds": large["min_interval_seconds"],
+        }, now)
+        self.assertEqual(reservation["status"], "RESERVED")
+        progress.update(
+            stage="analyze", work_id=work_id,
+            reservation_id=reservation["reservation_id"], next_cursor=saved_end,
+        )
+        self.store.commit(head, state)
+
+        with patch.object(maintenance, "_prepare_model_transport",
+                          return_value=lambda: {"proposals": []}), \
+                patch.object(maintenance, "validate_proposals",
+                             wraps=maintenance.validate_proposals) as validate:
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, content, {"common": {"id": "common", "kind": "common",
+                                            "name": "Shared conventions"}},
+                {}, "b" * 64, "synthetic-key", True, large, now,
+            )
+
+        self.assertTrue(validate.call_args.args[7])
+
     def test_saved_chunk_range_that_exceeds_current_budget_gets_new_work(self):
         source = {"id": "fixture", "target": "common", "publisher": "Anthropic",
                   "url": "https://example.com/"}

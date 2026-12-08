@@ -243,11 +243,12 @@ def extract_observation(store, endpoint, runtime, epoch, source, content, target
             saved_work = state["extraction_work"].get(progress["work_id"])
             saved_end = saved_work.get("chunk_end") if isinstance(saved_work, dict) else None
             if type(saved_end) is int and saved_end <= chunk_end:
-                prompt, excerpt, truncated, chunk_end = maintenance.make_prompt(
+                prompt, excerpt, _, chunk_end = maintenance.make_prompt(
                     source, content[:saved_end], row, practices, config,
                     stage == "classify",
                     allowed_targets=sorted(targets) if stage != "classify" else None,
                 )
+                truncated = truncated or saved_end < len(content)
         work_id = knowledge_state.register_extraction_work(
             state, source["id"], source_hash, cursor, chunk_end, stage,
         )
