@@ -1041,6 +1041,35 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "provider bundle must expose bounded evidence expansion",
         )
 
+        # The mandatory-only handoff previously made this expansion impossible.
+        scoped = knowledge_github._scope_handoff_binding(candidate, context)
+        self.assertEqual(set(scoped["source_snapshots"]), {candidate["source_id"]})
+        optional = knowledge_github._expansion_snapshots(candidate, context, {})
+        self.assertEqual(set(optional), {independent_id})
+        payload = {
+            "schema_version": 1,
+            "repository": knowledge_github.REPOSITORY,
+            "run_id": 101,
+            "run_attempt": 2,
+            **{field: context[field] for field in (
+                "master_sha", "workflow_blob_sha", "control_epoch",
+                "context_digest", "policy_identity",
+            )},
+            "candidate_contexts": {candidate["candidate_id"]: scoped},
+        }
+        fitted = knowledge_github._fit_handoff_payload(
+            payload, {candidate["candidate_id"]: optional},
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "handoff.json"
+            knowledge_github._write_candidate_handoff(path, fitted)
+            restored = knowledge_github._read_candidate_handoff(
+                path, context, {"run_id": 101, "run_attempt": 2},
+            )
+        endpoint._pipeline_context["candidate_contexts"] = restored
+        self.assertEqual(
+            restored[candidate["candidate_id"]]["verified_evidence"], candidate["evidence"],
+        )
         expanded = fetch_evidence(
             candidate, ["independent signed service requests"],
         )
@@ -1063,6 +1092,79 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             independent_url,
         )
         self.assertEqual(endpoint._api.calls, [])
+
+    def test_handoff_expansion_selection_respects_scope_integrity_and_capacity(self):
+        candidate = make_candidate()
+        binding = make_context(candidate)
+        original = candidate["source_id"]
+        snapshot = binding["source_snapshots"][original]
+        binding["source_context"] = [{
+            "source_id": original, "source_sha256": candidate["source_sha256"],
+            "complete": True, "url": snapshot["final_url"],
+            "excerpt": snapshot["normalized_content"][
+                candidate["evidence"][0]["locator"]["start"]:
+                candidate["evidence"][0]["locator"]["end"]
+            ][:2000],
+        }]
+        observed = {}
+        def add(ident, target, **changes):
+            url = f"https://official.example/{ident}"
+            binding["sources"][ident] = {
+                "id": ident, "target": target, "publisher": "Official", "url": url,
+            }
+            observed[ident] = {**snapshot, "final_url": url, **changes}
+        for index in range(40):
+            add(f"optional-{index:02d}", candidate["target"])
+        add("bad-hash", candidate["target"], sha256="0" * 64)
+        add("incomplete", candidate["target"], complete=False)
+        add("bad-url", candidate["target"], final_url="https://wrong.example/")
+        add("wrong-target", "unrelated")
+        scoped = knowledge_github._scope_handoff_binding(candidate, binding)
+        options = knowledge_github._expansion_snapshots(candidate, binding, observed)
+        self.assertEqual(set(options), {f"optional-{index:02d}" for index in range(40)})
+        self.assertEqual(
+            knowledge_github._expansion_snapshots(candidate, binding, {}),
+            {},
+        )
+        ident = candidate["candidate_id"]
+        payload = {"candidate_contexts": {ident: scoped}}
+        fitted = knowledge_github._fit_handoff_payload(payload, {ident: options})
+        expected = {original} | {f"optional-{index:02d}" for index in range(31)}
+        self.assertEqual(set(fitted["candidate_contexts"][ident]["source_snapshots"]), expected)
+        knowledge_github._validate_handoff_binding(ident, fitted["candidate_contexts"][ident], binding)
+        reversed_options = dict(reversed(list(options.items())))
+        self.assertEqual(fitted, knowledge_github._fit_handoff_payload(
+            payload, {ident: reversed_options},
+        ))
+        self.assertEqual(set(scoped["source_snapshots"]), {original})
+        self.assertEqual(scoped["verified_evidence"], candidate["evidence"])
+
+        # A later candidate's mandatory snapshot must fit before any optional one.
+        second = "f" * 64 if ident != "f" * 64 else "e" * 64
+        pair = {"candidate_contexts": {ident: scoped, second: scoped}}
+        required_bytes = len(canonical(
+            pair, max_text_chars=knowledge_github.compass.MAX_BYTES,
+        )) + 1
+        with mock.patch.object(knowledge_github, "_HANDOFF_MAX_BYTES", required_bytes):
+            limited = knowledge_github._fit_handoff_payload(
+                pair, {ident: options, second: options},
+            )
+            self.assertEqual(limited, pair)
+            self.assertEqual(set(limited["candidate_contexts"]), {ident, second})
+
+    def test_handoff_expansion_preserves_required_registration_snapshot(self):
+        candidate = make_candidate()
+        binding = make_context(candidate)
+        candidate["type"] = "SOURCE_REGISTER"
+        url = "https://official.example/registration"
+        candidate["proposed"]["source_url"] = url
+        snapshot = {**binding["source_snapshots"][candidate["source_id"]], "final_url": url}
+        binding["registration_snapshots"] = {
+            url: snapshot, "https://official.example/irrelevant": snapshot,
+        }
+        scoped = knowledge_github._scope_handoff_binding(candidate, binding)
+        self.assertEqual(scoped["registration_snapshots"], {url: snapshot})
+        self.assertEqual(scoped["verified_evidence"], candidate["evidence"])
 
     def test_cli_manual_mode_does_not_initialize_live_adapter(self):
         environment = dict(os.environ)

@@ -135,8 +135,8 @@ def _candidate_handoff_path(env, root):
     return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
 
 
-def _fit_handoff_payload(payload):
-    """Keep independently fitting candidates; never truncate source documents."""
+def _fit_handoff_payload(payload, expansion_snapshots=None):
+    """Fit every mandatory binding before spending capacity on optional evidence."""
     contexts = payload["candidate_contexts"]
     fitted = {**payload, "candidate_contexts": {}}
     if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
@@ -151,6 +151,37 @@ def _fit_handoff_payload(payload):
             size = _HANDOFF_MAX_BYTES + 1
         if size > _HANDOFF_MAX_BYTES:
             del fitted["candidate_contexts"][candidate_id]
+    # Keep the optional pool out of the serialized envelope. Only selected
+    # complete snapshots enter the existing map, without changing the schema.
+    remaining = _HANDOFF_MAX_BYTES - (
+        len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1
+    )
+    for candidate_id, binding in sorted(fitted["candidate_contexts"].items()):
+        optional = (expansion_snapshots or {}).get(candidate_id, {})
+        if not optional:
+            continue
+        snapshots = dict(binding["source_snapshots"])
+        fitted["candidate_contexts"][candidate_id] = {
+            **binding, "source_snapshots": snapshots,
+        }
+        for source_id in sorted(optional):
+            if len(snapshots) >= 32:
+                break
+            if source_id in snapshots:
+                continue
+            snapshot = optional[source_id]
+            # Compact canonical JSON: a new map entry adds its encoded key,
+            # value and, for a nonempty map, one comma. No document is trimmed.
+            try:
+                cost = len(canonical(
+                    {source_id: snapshot}, max_text_chars=compass.MAX_BYTES,
+                )) - 2 + bool(snapshots)
+            except (TypeError, ValueError, UnicodeError):
+                continue
+            if cost > remaining:
+                continue
+            snapshots[source_id] = snapshot
+            remaining -= cost
     return fitted
 
 
@@ -262,6 +293,96 @@ def _validate_handoff_binding(candidate_id, binding, context):
                 or source_row.get("url") != snapshot.get("final_url") \
                 or source_row.get("excerpt") != excerpt[:2000]:
             raise ValueError("handoff_candidate_excerpt")
+
+
+def _allowed_evidence_sources(checked, sources, indexes, snapshots):
+    allowed = {}
+    for source_id, source in sources.items():
+        if not isinstance(source, dict) or source.get("id") != source_id \
+                or source.get("target") not in {checked["target"], "common"}:
+            continue
+        allowed[source_id] = {
+            "url": source.get("url"),
+            "publisher": source.get("publisher"),
+        }
+    for index_id, index in indexes.items():
+        if not isinstance(index, dict) or index.get("id") != index_id \
+                or index.get("target") != checked["target"]:
+            continue
+        allowed[index_id] = {
+            "url": index.get("url"),
+            "publisher": index.get("publisher"),
+        }
+    proposed = checked.get("proposed", {})
+    proposed_source_id = proposed.get("source_id")
+    proposed_url = proposed.get("source_url")
+    proposed_index = indexes.get(proposed.get("index")) \
+        if isinstance(indexes, dict) else None
+    if isinstance(proposed_source_id, str) and isinstance(proposed_url, str) \
+            and isinstance(proposed_index, dict):
+        try:
+            import discovery
+            parsed_url = urlsplit(proposed_url)
+            index_url = urlsplit(proposed_index["url"])
+            in_scope = (
+                discovery.candidate_url(
+                    proposed_url, proposed_index["url"], proposed_index,
+                ) == proposed_url
+                and parsed_url.hostname == index_url.hostname
+            )
+        except (KeyError, TypeError, ValueError):
+            in_scope = False
+        snapshot = snapshots.get(proposed_source_id)
+        if in_scope and isinstance(snapshot, dict) \
+                and snapshot.get("final_url") == proposed_url:
+            allowed[proposed_source_id] = {
+                "url": proposed_url,
+                "publisher": proposed_index.get("publisher"),
+            }
+
+    return allowed
+
+
+def _expansion_snapshots(candidate, binding, maintenance_snapshots):
+    """Select only already observed, in-scope, intact optional documents."""
+    sources = binding.get("sources")
+    indexes = binding.get("discovery_indexes", {})
+    snapshots = binding.get("source_snapshots")
+    if not all(isinstance(value, dict) for value in (
+        sources, indexes, snapshots, maintenance_snapshots,
+    )):
+        return {}
+    # Prefer the candidate's own observation when both maps contain a source.
+    # Required evidence is retained separately, without replacing its snapshot.
+    observed = {**maintenance_snapshots, **snapshots}
+    allowed = _allowed_evidence_sources(candidate, sources, indexes, observed)
+    existing = {item["source_id"] for item in candidate["evidence"]}
+    optional = {}
+    for source_id in sorted(allowed):
+        if source_id in existing:
+            continue
+        source = allowed[source_id]
+        snapshot = observed.get(source_id)
+        if (
+            not isinstance(source.get("publisher"), str)
+            or not source["publisher"].strip()
+            or not isinstance(source.get("url"), str)
+            or not isinstance(snapshot, dict)
+            or snapshot.get("complete") is not True
+            or snapshot.get("final_url") != source["url"]
+        ):
+            continue
+        content = snapshot.get("normalized_content")
+        if not isinstance(content, str) or not content:
+            continue
+        try:
+            if compass.digest(content) != snapshot.get("sha256"):
+                continue
+            canonical(snapshot, max_text_chars=compass.MAX_BYTES)
+        except (TypeError, ValueError, UnicodeError):
+            continue
+        optional[source_id] = snapshot
+    return optional
 
 
 def _scope_handoff_binding(candidate, binding):
@@ -698,49 +819,7 @@ def build_providers(endpoint, *, env=None):
         if not isinstance(sources, dict) or not isinstance(indexes, dict) \
                 or not isinstance(snapshots, dict):
             raise ValueError("evidence_sources_unavailable")
-        allowed = {}
-        for source_id, source in sources.items():
-            if not isinstance(source, dict) or source.get("id") != source_id \
-                    or source.get("target") not in {checked["target"], "common"}:
-                continue
-            allowed[source_id] = {
-                "url": source.get("url"),
-                "publisher": source.get("publisher"),
-            }
-        for index_id, index in indexes.items():
-            if not isinstance(index, dict) or index.get("id") != index_id \
-                    or index.get("target") != checked["target"]:
-                continue
-            allowed[index_id] = {
-                "url": index.get("url"),
-                "publisher": index.get("publisher"),
-            }
-        proposed = checked.get("proposed", {})
-        proposed_source_id = proposed.get("source_id")
-        proposed_url = proposed.get("source_url")
-        proposed_index = indexes.get(proposed.get("index")) \
-            if isinstance(indexes, dict) else None
-        if isinstance(proposed_source_id, str) and isinstance(proposed_url, str) \
-                and isinstance(proposed_index, dict):
-            try:
-                import discovery
-                parsed_url = urlsplit(proposed_url)
-                index_url = urlsplit(proposed_index["url"])
-                in_scope = (
-                    discovery.candidate_url(
-                        proposed_url, proposed_index["url"], proposed_index,
-                    ) == proposed_url
-                    and parsed_url.hostname == index_url.hostname
-                )
-            except (KeyError, TypeError, ValueError):
-                in_scope = False
-            snapshot = snapshots.get(proposed_source_id)
-            if in_scope and isinstance(snapshot, dict) \
-                    and snapshot.get("final_url") == proposed_url:
-                allowed[proposed_source_id] = {
-                    "url": proposed_url,
-                    "publisher": proposed_index.get("publisher"),
-                }
+        allowed = _allowed_evidence_sources(checked, sources, indexes, snapshots)
 
         existing_ids = {item["source_id"] for item in checked["evidence"]}
         expanded_evidence = deepcopy(checked["evidence"])
@@ -3526,6 +3605,7 @@ def main(argv=None):
                 raise ValueError("pipeline_handoff_context")
             operation = "maintenance_candidate_context"
             selected_contexts = {}
+            expansion_contexts = {}
             invalid_contexts = []
             for candidate_id, candidate in candidates.items():
                 binding = candidate_contexts.get(candidate_id)
@@ -3552,6 +3632,13 @@ def main(argv=None):
                     })
                     continue
                 selected_contexts[candidate_id] = scoped
+                try:
+                    expansion_contexts[candidate_id] = _expansion_snapshots(
+                        candidate, binding, context.get("source_snapshots", {}),
+                    )
+                except (KeyError, TypeError, ValueError, UnicodeError):
+                    # A malformed optional observation cannot evict mandatory evidence.
+                    expansion_contexts[candidate_id] = {}
             payload = {
                 "schema_version": 1,
                 "repository": REPOSITORY,
@@ -3565,7 +3652,10 @@ def main(argv=None):
                 "candidate_contexts": selected_contexts,
             }
             operation = "maintenance_handoff_fit"
-            payload = _fit_handoff_payload(payload)
+            payload = _fit_handoff_payload(payload, expansion_contexts)
+            # Reuse strict binding validation on the final fitted map before write.
+            for candidate_id, binding in payload["candidate_contexts"].items():
+                _validate_handoff_binding(candidate_id, binding, context)
             omitted = sorted(set(selected_contexts) - set(payload["candidate_contexts"]))
             if invalid_contexts or omitted:
                 result["handoff_held_candidate_ids"] = sorted(
