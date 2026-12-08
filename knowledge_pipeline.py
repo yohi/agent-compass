@@ -1804,7 +1804,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 due.append(resume_selection)
             else:
                 for index in range(len(due) - 1, -1, -1):
-                    if due[index].get("priority") != "PROTECTIVE":
+                    if due[index].get("priority") != "PROTECTIVE" \
+                            and due[index].get("source_id") not in extraction_pending:
                         due[index] = resume_selection
                         break
         result["due_count"] = len(due)
@@ -1997,7 +1998,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             if isinstance(state, dict) else {}
         extraction_eligible = [
             item for item in extraction_fetches
-            if item[0]["source_id"] not in ready_resume_source_ids
+            if item[0]["source_id"] in eligible
+            and item[0]["source_id"] not in ready_resume_source_ids
             and not (
                 isinstance(progress_rows.get(item[0]["source_id"]), dict)
                 and progress_rows[item[0]["source_id"]].get("status") == "COMPLETE"
@@ -2018,6 +2020,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         )
         if extraction_pick is not None:
             selected, source_row, fetched = extraction_pick
+            saved_state = None
             try:
                 extraction = extractor(
                     deepcopy(source_row), fetched["normalized_content"], context,
@@ -2048,6 +2051,18 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             except Exception:
                 result["exceptions"].append({"source_id": selected["source_id"],
                                              "reason": "extraction_failed"})
+                try:
+                    _, saved_state = store.load()
+                except Exception:  # noqa: BLE001 - fail closed if quota state is unavailable
+                    saved_state = None
+            if isinstance(saved_state, dict):
+                quota_unknown = (
+                    saved_state["budgets"]["curator"]["reconciliation_required"]
+                    or saved_state["budgets"]["extractor"]["reconciliation_required"]
+                )
+            else:
+                quota_unknown = True
+            result["quota_reconciliation_required"] = quota_unknown
 
     for candidate in work:
         if not isinstance(candidate, dict) \

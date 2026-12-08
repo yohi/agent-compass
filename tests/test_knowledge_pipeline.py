@@ -856,6 +856,131 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(observed[0][0]["id"], "fixture")
         self.assertEqual(observed[0][1], content)
 
+    def test_suppressed_source_is_not_selected_for_extraction(self):
+        row = source("suppressed")
+        row["verification_state"] = "SUPPRESSED"
+        endpoint = PipelineEndpoint(sources=[row])
+        endpoint.snapshot["context"]["sources"] = {"suppressed": row}
+        content = "Previously suppressed source content."
+        selected = []
+
+        def fetch(source_row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": source_row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation",
+            return_value=[{
+                "source_id": "suppressed", "priority": "DUE",
+                "reason": "restore_probe",
+            }],
+        ), patch.object(knowledge_domains, "observe_source", return_value=[]):
+            knowledge_pipeline.run(
+                "assisted",
+                CountingStore(),
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda source_row, *_: selected.append(source_row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertEqual(selected, [])
+
+    def test_extractor_quota_reconciliation_blocks_discovery(self):
+        row = source("fixture")
+        endpoint = PipelineEndpoint(sources=[row])
+        endpoint.snapshot["context"]["sources"] = {"fixture": row}
+        content = "Agents can verify changes."
+        store = CountingStore()
+        discovered = []
+
+        def fetch(source_row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": source_row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        def extract(*_):
+            head, state = store.load()
+            state["budgets"]["extractor"]["reconciliation_required"] = True
+            store.commit(head, state)
+            return {"status": "CONTINUE", "candidates": []}
+
+        with patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": fetch,
+                    "extract": extract,
+                    "discover_candidates": lambda *_: discovered.append(True) or [],
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertEqual(discovered, [])
+        self.assertTrue(result["quota_reconciliation_required"])
+
+    def test_extractor_exception_refreshes_quota_reconciliation(self):
+        row = source("fixture")
+        endpoint = PipelineEndpoint(sources=[row])
+        endpoint.snapshot["context"]["sources"] = {"fixture": row}
+        content = "Agents can verify changes."
+        store = CountingStore()
+        load_calls = []
+        original_load = store.load
+
+        def load():
+            load_calls.append(True)
+            return original_load()
+
+        store.load = load
+        loads_at_failure = []
+
+        def fetch(source_row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": source_row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        def extract(*_):
+            head, state = store.load()
+            state["budgets"]["extractor"]["reconciliation_required"] = True
+            store.commit(head, state)
+            loads_at_failure.append(len(load_calls))
+            raise RuntimeError("extractor interrupted after persistence")
+
+        with patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {"fetch_source": fetch, "extract": extract},
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertTrue(result["quota_reconciliation_required"])
+        self.assertGreater(len(load_calls), loads_at_failure[0])
+
     def test_pending_extraction_is_refetched_within_existing_revalidation_limit(self):
         row = source("pending")
         row.update(verification_state="ACTIVE", content_sha256="a" * 64,
@@ -1000,6 +1125,55 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["due_source_ids"], ["other-due"])
         self.assertEqual(fetched, ["other-due"])
         self.assertEqual(extracted, [])
+
+    def test_candidate_context_resume_does_not_evict_pending_extraction(self):
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        resume_source_id = candidate["source_id"]
+        pending = source("pending-extraction")
+        pending["verification_state"] = "ACTIVE"
+        endpoint.snapshot["sources"] = [pending, endpoint.snapshot["sources"][0]]
+        endpoint.snapshot["context"]["sources"][pending["id"]] = pending
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        knowledge_state.begin_extraction(state, pending["id"], "a" * 64)
+        store.commit(head, state)
+        extracted = []
+
+        def fetch(source_row, _):
+            return {
+                "complete": True,
+                "normalized_content": text,
+                "final_url": source_row["url"],
+                "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation",
+            return_value=[{
+                "source_id": pending["id"], "priority": "DUE",
+                "reason": "expired",
+            }],
+        ), patch.object(
+            knowledge_domains, "_REVALIDATION_SLOTS", 1,
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda source_row, *_: extracted.append(source_row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertNotEqual(resume_source_id, pending["id"])
+        self.assertEqual(result["due_source_ids"], [pending["id"]])
+        self.assertEqual(extracted, [pending["id"]])
 
     def test_candidate_context_resume_fetches_source_without_assigning_extraction(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
