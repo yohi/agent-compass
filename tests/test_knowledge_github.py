@@ -26,6 +26,13 @@ from knowledge_pipeline_fixtures import (
 )
 
 
+def state_blob_sha(content):
+    return hashlib.sha1(
+        f"blob {len(content)}\0".encode("ascii") + content,
+        usedforsecurity=False,
+    ).hexdigest()
+
+
 class RecordingAPI:
     def __init__(self, responses):
         self.responses = responses
@@ -406,8 +413,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             {"path": path, "mode": "040000", "type": "tree", "sha": "1" * 40}
             for path in ("state", "state/extraction_work")
         ]
-        for index, (path, content) in enumerate(sorted(files.items())):
-            sha = f"{index + 2:040x}"
+        for path, content in sorted(files.items()):
+            sha = state_blob_sha(content)
             entries.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
             responses[f"repos/yohi/agent-compass/git/blobs/{sha}"] = {
                 "sha": sha, "encoding": "base64", "size": len(content),
@@ -442,8 +449,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
     def test_state_reader_ignores_valid_git_tree_directories(self):
         endpoint_type = self.require_endpoint()
         tree_sha = "b" * 40
-        blob_sha = "e" * 40
         content = b'{"schema_version":1}\n'
+        blob_sha = state_blob_sha(content)
         api = RecordingAPI({
             f"repos/yohi/agent-compass/git/commits/{'a' * 40}": {
                 "tree": {"sha": tree_sha},
@@ -473,6 +480,119 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         result = endpoint_type(api=api, env={}).get_tree("a" * 40)
 
         self.assertEqual(result, {"state/meta.json": content})
+
+    def test_state_blob_cache_reuses_verified_bytes_but_refreshes_tree_and_ref(self):
+        repo = "repos/yohi/agent-compass/git"
+        ref = "refs/heads/knowledge-state/v1"
+        ref_path = f"{repo}/ref/heads/knowledge-state/v1"
+        commit_a, commit_b = "a" * 40, "b" * 40
+        tree_a, tree_b = "c" * 40, "d" * 40
+        meta_path = "state/meta.json"
+        candidate_path = "state/candidates/" + "1" * 64 + ".json"
+        meta_a, meta_b, candidate = b'{"version":1}', b'{"version":2}', b'{}'
+        def entry(path, content):
+            return {"path": path, "mode": "100644", "type": "blob",
+                    "sha": state_blob_sha(content), "size": len(content)}
+        def blob(content):
+            return {"sha": state_blob_sha(content), "encoding": "base64",
+                    "size": len(content),
+                    "content": base64.b64encode(content).decode("ascii")}
+        responses = {
+            ref_path: {"ref": ref, "object": {"type": "commit", "sha": commit_a}},
+            f"{repo}/commits/{commit_a}": {"tree": {"sha": tree_a}},
+            f"{repo}/commits/{commit_b}": {"tree": {"sha": tree_b}},
+            f"{repo}/trees/{tree_a}?recursive=1": {
+                "truncated": False, "tree": [entry(meta_path, meta_a),
+                                              entry(candidate_path, candidate)]},
+            f"{repo}/trees/{tree_b}?recursive=1": {
+                "truncated": False, "tree": [entry(meta_path, meta_b),
+                                              entry(candidate_path, candidate)]},
+        }
+        for content in (meta_a, meta_b, candidate):
+            responses[f"{repo}/blobs/{state_blob_sha(content)}"] = blob(content)
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={})
+        def read():
+            head = endpoint.get_ref(ref)
+            return endpoint.get_tree(head)
+
+        self.assertEqual(read(), {meta_path: meta_a, candidate_path: candidate})
+        self.assertEqual(len(api.calls), 5)
+        api.calls.clear()
+        self.assertEqual(read(), {meta_path: meta_a, candidate_path: candidate})
+        self.assertEqual(len(api.calls), 3)
+        self.assertEqual(api.calls[0][1], ref_path)
+
+        responses[ref_path]["object"]["sha"] = commit_b
+        api.calls.clear()
+        self.assertEqual(read(), {meta_path: meta_b, candidate_path: candidate})
+        self.assertEqual(len(api.calls), 4)
+        self.assertEqual(api.calls[-1][1], f"{repo}/blobs/{state_blob_sha(meta_b)}")
+        self.assertNotIn(state_blob_sha(meta_a), endpoint._state_blob_cache)
+
+        # Even a warm cache must not mask a bad tree or unavailable ref.
+        responses[f"{repo}/trees/{tree_b}?recursive=1"]["tree"][1]["size"] += 1
+        with self.assertRaisesRegex(ValueError, "github_state_blob_size"):
+            read()
+        responses[ref_path] = knowledge_github.GitHubAPIError(503)
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            read()
+
+    def test_state_blob_cache_rejects_wrong_content_and_does_not_cache_failed_read(self):
+        repo = "repos/yohi/agent-compass/git"
+        commit, tree = "a" * 40, "b" * 40
+        content = b"{}"
+        sha = state_blob_sha(content)
+        path = f"{repo}/blobs/{sha}"
+        api = RecordingAPI({
+            f"{repo}/commits/{commit}": {"tree": {"sha": tree}},
+            f"{repo}/trees/{tree}?recursive=1": {
+                "truncated": False, "tree": [
+                    {"path": "state/meta.json", "type": "blob", "mode": "100644",
+                     "sha": sha, "size": 2}]},
+            path: {"sha": sha, "encoding": "base64", "size": 2,
+                   "content": base64.b64encode(b"[]").decode("ascii")},
+        })
+        endpoint = self.require_endpoint()(api=api, env={})
+        with self.assertRaisesRegex(ValueError, "github_state_blob_digest"):
+            endpoint.get_tree(commit)
+        self.assertEqual(endpoint._state_blob_cache, {})
+        api.responses[path]["content"] = base64.b64encode(content).decode("ascii")
+        self.assertEqual(endpoint.get_tree(commit), {"state/meta.json": content})
+        self.assertEqual(endpoint._state_blob_cache, {sha: content})
+
+    def test_git_read_rate_limit_diagnostic_uses_only_safe_numeric_headers(self):
+        path = "repos/yohi/agent-compass/git/commits/" + "a" * 40
+        secret = "never-log-this-secret"
+        response = (
+            "HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n"
+            "X-RateLimit-Reset: 1796732400\r\nRetry-After: 60\r\n"
+            f"X-Other: {secret}\r\n\r\n"
+            f'{{"message":"{secret}"}}'
+        )
+        failure = subprocess.CalledProcessError(
+            1, ["gh"], output=response, stderr="gh: API rate limit exceeded (HTTP 403)",
+        )
+        with mock.patch.object(knowledge_github.subprocess, "run", side_effect=failure):
+            with self.assertRaises(knowledge_github.GitHubAPIError) as raised:
+                self.require_endpoint()._default_api("GET", path)
+        self.assertEqual(knowledge_github._adapter_error_code(raised.exception),
+                         "GITHUB_API_ERROR")
+        self.assertEqual(raised.exception.diagnostic(), {
+            "http_status": 403, "rate_limit_remaining": 0,
+            "rate_limit_reset": 1796732400, "retry_after": 60,
+            "rate_limited": True,
+        })
+        self.assertNotIn(secret, str(raised.exception))
+        self.assertNotIn(secret, json.dumps(raised.exception.diagnostic()))
+
+        success = subprocess.CompletedProcess(
+            ["gh"], 0, stdout='HTTP/2.0 200 OK\nX-RateLimit-Remaining: 5\n\n{"ok":true}',
+            stderr="",
+        )
+        with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
+            self.assertEqual(self.require_endpoint()._default_api("GET", path), {"ok": True})
+            self.assertIn("--include", run.call_args.args[0])
 
     def test_receipt_issue_and_comment_methods_normalize_github_rest_shapes(self):
         endpoint_type = self.require_endpoint()
