@@ -204,6 +204,47 @@ class KnowledgeStateTests(unittest.TestCase):
         restored = GitStateBackend._state_from_tree(GitStateBackend.files_for(state))
         self.assertEqual(restored, state)
 
+    def test_extraction_snapshot_eligibility_matches_start_without_mutation(self):
+        state = empty_state()
+        state["migration"]["source_cursors"] = {
+            "done": {"fingerprint": "a" * 64, "cursor": 20, "stage": "done"},
+            "ready": {"fingerprint": "a" * 64, "cursor": 20, "stage": "ready"},
+            "pending": {"fingerprint": "a" * 64, "cursor": 20, "stage": "analyze"},
+        }
+        original = copy.deepcopy(state)
+        for source_id, digest, expected in (
+            ("done", "a" * 64, False), ("done", "b" * 64, True),
+            ("ready", "a" * 64, False), ("ready", "b" * 64, False),
+            ("pending", "a" * 64, True), ("pending", "b" * 64, True),
+            ("new", "a" * 64, True),
+        ):
+            with self.subTest(source=source_id, digest=digest):
+                self.assertEqual(knowledge_state.extraction_snapshot_eligible(
+                    state, source_id, digest,
+                ), expected)
+                preview = copy.deepcopy(state)
+                row = knowledge_state.begin_extraction(preview, source_id, digest)
+                self.assertEqual(row is not None and row["status"] == "PENDING", expected)
+        self.assertEqual(state, original)
+
+    def test_malformed_migrated_stage_is_ineligible_without_mutation(self):
+        for stage in ([], ["analyze"], {}, {"stage": "analyze"}, None, 1, True):
+            for digest in ("a" * 64, "b" * 64):
+                with self.subTest(stage=stage, digest=digest):
+                    state = empty_state()
+                    state["migration"]["source_cursors"]["agents-md"] = {
+                        "fingerprint": "a" * 64, "cursor": 20, "stage": stage,
+                    }
+                    validate_state(state)
+                    before = copy.deepcopy(state)
+                    self.assertFalse(knowledge_state.extraction_snapshot_eligible(
+                        state, "agents-md", digest,
+                    ))
+                    self.assertIsNone(knowledge_state.begin_extraction(
+                        state, "agents-md", digest,
+                    ))
+                    self.assertEqual(state, before)
+
     def test_migrated_cursor_only_resumes_exact_known_snapshot(self):
         state = empty_state()
         state["migration"]["source_cursors"]["agents-md"] = {

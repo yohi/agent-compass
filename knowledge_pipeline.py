@@ -1874,7 +1874,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             "statuses": [
                 status if status in (
                     "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
-                    "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
+                    "PENDING_ATTESTATION", "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
                 ) else "UNAVAILABLE"
                 for status in statuses
             ],
@@ -2134,11 +2134,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             item for item in extraction_fetches
             if item[0]["source_id"] in eligible
             and item[0]["source_id"] not in ready_resume_source_ids
-            and not (
-                isinstance(progress_rows.get(item[0]["source_id"]), dict)
-                and progress_rows[item[0]["source_id"]].get("status") == "COMPLETE"
-                and progress_rows[item[0]["source_id"]].get("source_sha256")
-                == item[2].get("sha256")
+            and isinstance(state, dict)
+            and knowledge_state.extraction_snapshot_eligible(
+                state, item[0]["source_id"], item[2]["sha256"],
             )
         ]
         extraction_eligible.sort(key=lambda item: item[0]["source_id"])
