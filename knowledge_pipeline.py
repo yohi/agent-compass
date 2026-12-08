@@ -1615,12 +1615,11 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     selected = list(due)
     limit = knowledge_domains._REVALIDATION_SLOTS
     protected = set(extraction_pending)
-    # Preserve the routine reservation when protective work competes with
-    # routine work. Changed-only rows are not part of that reservation.
-    if any(row.get("priority") == "PROTECTIVE" for row in selected):
-        routine = [row["source_id"] for row in selected
-                   if row.get("priority") == "DUE" and row.get("reason") != "changed"]
-        protected.update(routine[:knowledge_domains._REVALIDATION_RESERVED_NONURGENT])
+    # Preserve routine revalidation slots from candidate-context resumption.
+    # Changed-only rows are not part of that reservation.
+    routine = [row["source_id"] for row in selected
+               if row.get("priority") == "DUE" and row.get("reason") != "changed"]
+    protected.update(routine[:knowledge_domains._REVALIDATION_RESERVED_NONURGENT])
 
     def order(ident):
         return hashlib.sha256((today + "\0" + ident).encode()).hexdigest(), ident
@@ -2093,7 +2092,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     candidate_contexts.pop(ident, None)
                     if isinstance(context.get("candidate_contexts"), dict):
                         context["candidate_contexts"].pop(ident, None)
-                    result["held_candidate_ids"].append(ident)
+                    if ident not in result["held_candidate_ids"]:
+                        result["held_candidate_ids"].append(ident)
                 continue
             if required is None and _staged_evidence_matches(
                 saved, candidate_contexts.get(ident), context,

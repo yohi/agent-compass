@@ -1200,6 +1200,24 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(chosen, due)
         self.assertEqual(held, ["candidate-a"])
 
+    def test_candidate_groups_preserve_routine_reservation_without_protective_due(self):
+        due = [
+            {"source_id": "routine-a", "priority": "DUE", "reason": "unverified_source"},
+            {"source_id": "routine-b", "priority": "DUE", "reason": "unverified_source"},
+            {"source_id": "changed", "priority": "DUE", "reason": "changed"},
+        ]
+        with patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 3):
+            chosen, held = knowledge_pipeline._select_resume_sources(
+                due, set(), {"candidate": {"source-a", "source-b"}},
+                {"source-a", "source-b"}, set(), "2026-12-05",
+            )
+
+        self.assertEqual(
+            {row["source_id"] for row in chosen},
+            {"routine-a", "routine-b", "changed"},
+        )
+        self.assertEqual(held, ["candidate"])
+
     def test_multi_source_recovery_round_trips_handoff_without_curate_fetch(self):
         import tempfile
         from pathlib import Path
