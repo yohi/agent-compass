@@ -889,8 +889,8 @@ def _extraction_start_row(state, source_id, source_sha256):
     if legacy is not None:
         old_hash = legacy.get("fingerprint")
         old_stage = legacy.get("stage")
-        if old_stage == "ready" or not isinstance(old_hash, str) \
-                or SHA256_RE.fullmatch(old_hash) is None:
+        if not isinstance(old_stage, str) or old_stage == "ready" \
+                or not isinstance(old_hash, str) or SHA256_RE.fullmatch(old_hash) is None:
             return None
         if old_hash == source_sha256:
             if old_stage == "done":

@@ -1478,7 +1478,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(selected, ["a-new"])
 
     def test_migrated_held_sources_do_not_consume_the_extraction_slot(self):
-        rows = [source("fixture-a"), source("fixture-b"), source("fixture-c")]
+        rows = [source("fixture-a"), source("fixture-b"), source("fixture-c"),
+                source("fixture-d"), source("fixture-e")]
         endpoint = PipelineEndpoint(sources=rows)
         endpoint.snapshot["context"]["sources"] = {row["id"]: row for row in rows}
         content = "Agents can verify changes."
@@ -1487,6 +1488,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         state["migration"]["source_cursors"] = {
             "fixture-a": {"stage": "done", "fingerprint": digest, "cursor": len(content)},
             "fixture-b": {"stage": "ready", "fingerprint": "a" * 64, "cursor": 1},
+            "fixture-d": {"stage": ["analyze"], "fingerprint": digest, "cursor": 1},
+            "fixture-e": {"stage": {}, "fingerprint": "a" * 64, "cursor": 1},
         }
         store = CountingStore(state)
         selected, fetched = [], []
@@ -1506,7 +1509,8 @@ class KnowledgePipelineTests(unittest.TestCase):
                     or {"status": "CONTINUE", "candidates": []},
                 }, endpoint, Clock(), stage="maintenance",
             )
-        self.assertEqual(fetched, ["fixture-a", "fixture-b", "fixture-c"])
+        self.assertEqual(fetched, ["fixture-a", "fixture-b", "fixture-c",
+                                   "fixture-d", "fixture-e"])
         self.assertEqual(selected, ["fixture-c"])
         self.assertEqual(result["extractor"]["source_id"], "fixture-c")
         self.assertEqual(store.load()[1]["migration"], state["migration"])

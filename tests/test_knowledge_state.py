@@ -227,6 +227,24 @@ class KnowledgeStateTests(unittest.TestCase):
                 self.assertEqual(row is not None and row["status"] == "PENDING", expected)
         self.assertEqual(state, original)
 
+    def test_malformed_migrated_stage_is_ineligible_without_mutation(self):
+        for stage in ([], ["analyze"], {}, {"stage": "analyze"}, None, 1, True):
+            for digest in ("a" * 64, "b" * 64):
+                with self.subTest(stage=stage, digest=digest):
+                    state = empty_state()
+                    state["migration"]["source_cursors"]["agents-md"] = {
+                        "fingerprint": "a" * 64, "cursor": 20, "stage": stage,
+                    }
+                    validate_state(state)
+                    before = copy.deepcopy(state)
+                    self.assertFalse(knowledge_state.extraction_snapshot_eligible(
+                        state, "agents-md", digest,
+                    ))
+                    self.assertIsNone(knowledge_state.begin_extraction(
+                        state, "agents-md", digest,
+                    ))
+                    self.assertEqual(state, before)
+
     def test_migrated_cursor_only_resumes_exact_known_snapshot(self):
         state = empty_state()
         state["migration"]["source_cursors"]["agents-md"] = {
