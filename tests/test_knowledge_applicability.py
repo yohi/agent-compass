@@ -38,6 +38,13 @@ class ApplicabilityTests(unittest.TestCase):
             with self.subTest(target=target, quote=quote):
                 self.assertFalse(permits(self.source, target, self.targets, quote, scope, recommendation))
 
+    def test_unhashable_target_is_rejected_without_raising(self):
+        self.assertFalse(permits(
+            self.source, ["claude"], self.targets,
+            "Claude settings configure permissions.", "Claude settings",
+            "Configure Claude settings.",
+        ))
+
     def test_vendor_specific_japanese_recommendation_cannot_be_common(self):
         self.assertFalse(permits(
             self.source, "common", self.targets,

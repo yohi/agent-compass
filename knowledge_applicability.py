@@ -19,6 +19,7 @@ _GENERAL_AGENT = re.compile(r"\bagents?\b", re.IGNORECASE)
 
 def permits(source, target, targets, excerpt, scope, recommendation, recommendation_ja=""):
     if not isinstance(source, dict) or not isinstance(targets, dict) \
+            or not isinstance(target, str) \
             or target not in targets or not isinstance(targets[target], dict) \
             or targets[target].get("id") != target \
             or not isinstance(recommendation_ja, str) \
