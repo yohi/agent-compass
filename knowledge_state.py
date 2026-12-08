@@ -242,7 +242,7 @@ def _validate_blocked(value, code, *, extractor=False):
         ), code)
 
 
-def _validate_attempts(attempts, candidates):
+def _validate_attempts(attempts, candidates, work):
     _require(isinstance(attempts, dict) and len(attempts) <= MAX_STATE_ITEMS,
              "state_attempts")
     fields = {
@@ -251,12 +251,20 @@ def _validate_attempts(attempts, candidates):
     }
     for ident, row in attempts.items():
         _sha256(ident, "attempt_id")
-        _require(isinstance(row, dict) and set(row) == fields, "attempt_shape")
+        _require(isinstance(row, dict) and set(row) in (fields, fields | {"work_id"}),
+                 "attempt_shape")
         _require(row["reservation_id"] == ident, "attempt_id_mismatch")
         candidate_id = row["candidate_id"]
-        _require(candidate_id is None or candidate_id in candidates, "attempt_candidate")
+        _require(candidate_id is None or isinstance(candidate_id, str)
+                 and candidate_id in candidates, "attempt_candidate")
         _require(isinstance(row["kind"], str) and row["kind"] in {"curator", "extractor"},
                  "attempt_kind")
+        if "work_id" in row:
+            _sha256(row["work_id"], "attempt_work_id")
+            _require(row["kind"] == "extractor" and candidate_id is None
+                     and row["work_id"] in work
+                     and row["role"] == work[row["work_id"]]["stage"],
+                     "attempt_work")
         _require(isinstance(row["provider"], str) and 0 < len(row["provider"]) <= 96
                  and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", row["provider"]),
                  "attempt_provider")
@@ -271,8 +279,10 @@ def _validate_attempts(attempts, candidates):
         _require(isinstance(row["reserved_at"], str)
                  and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z",
                                   row["reserved_at"]), "attempt_time")
-        _require(row["status"] in {"RESERVED", "CONSUMED", "LEGACY_IMPORTED"},
+        _require(isinstance(row["status"], str)
+                 and row["status"] in {"RESERVED", "CONSUMED", "FINISHED", "LEGACY_IMPORTED"},
                  "attempt_status")
+        _require(row["status"] != "FINISHED" or "work_id" in row, "attempt_finished_kind")
         _record_size(row)
 
 
@@ -297,10 +307,9 @@ def validate_state(state: dict) -> KnowledgeState:
     root_fields = {
         "schema_version", "candidates", "attempts", "batches", "budgets", "migration",
     }
-    shape_fields = (
-        root_fields, root_fields | {"drain_obligations"},
-    )
-    _require(isinstance(state, dict) and set(state) in shape_fields, "state_shape")
+    optional_fields = {"drain_obligations", "extraction_work", "extraction_progress"}
+    _require(isinstance(state, dict) and root_fields <= set(state)
+             and set(state) <= root_fields | optional_fields, "state_shape")
     _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
              "state_schema")
     try:
@@ -320,7 +329,151 @@ def validate_state(state: dict) -> KnowledgeState:
         _require(candidate["candidate_id"] == ident, "state_candidate_key")
         _record_size(candidate, "candidate_record_size")
 
-    _validate_attempts(state["attempts"], candidates)
+    work = state.get("extraction_work", {})
+    _require(isinstance(work, dict) and len(work) <= MAX_STATE_ITEMS, "extraction_work")
+    for ident, row in work.items():
+        work_fields = {
+            "source_id", "source_sha256", "chunk_start", "chunk_end", "stage", "attempts",
+        }
+        _require(isinstance(row, dict) and set(row) in (
+            work_fields, work_fields | {"disposition", "completed_reservation"},
+        ), "extraction_work_shape")
+        _require(ident == extraction_work_identity(
+            row["source_id"], row["source_sha256"], row["chunk_start"],
+            row["chunk_end"], row["stage"]), "extraction_work_identity")
+        _require(type(row["attempts"]) is int and 0 <= row["attempts"] <= 4,
+                 "extraction_work_attempts")
+        _record_size(row)
+    _validate_attempts(state["attempts"], candidates, work)
+    work_counts = {ident: 0 for ident in work}
+    for attempt in state["attempts"].values():
+        if "work_id" in attempt:
+            work_counts[attempt["work_id"]] += 1
+    for ident, row in work.items():
+        _require(row["attempts"] == work_counts[ident], "extraction_work_attempt_count")
+        if "disposition" in row:
+            _sha256(row["completed_reservation"], "extraction_work_reservation")
+            reservation = state["attempts"].get(row["completed_reservation"])
+            _require(isinstance(row["disposition"], str)
+                     and row["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+                     and isinstance(reservation, dict) and reservation.get("work_id") == ident
+                     and reservation.get("status") == "FINISHED", "extraction_work_disposition")
+    progress = state.get("extraction_progress", {})
+    _require(isinstance(progress, dict) and len(progress) <= MAX_STATE_ITEMS,
+             "extraction_progress")
+    for source_id, row in progress.items():
+        _require(isinstance(source_id, str) and SAFE_ID_RE.fullmatch(source_id)
+                 and isinstance(row, dict) and set(row) == {
+                     "source_sha256", "cursor", "stage", "status",
+                     "work_id", "reservation_id", "next_cursor", "failure", "completed", "history",
+                 }, "extraction_progress_shape")
+        _sha256(row["source_sha256"], "extraction_progress_hash")
+        history = row["history"]
+        _require(isinstance(history, list) and len(history) <= 32, "extraction_progress_history")
+        for prior in history:
+            _require(isinstance(prior, dict) and set(prior) == {
+                "source_sha256", "cursor", "stage", "status", "work_id",
+                "reservation_id", "next_cursor", "failure", "completed",
+            } and type(prior["cursor"]) is int and prior["cursor"] >= 0
+                and isinstance(prior["status"], str)
+                and prior["status"] in {"PENDING", "COMPLETE"}
+                and isinstance(prior["stage"], str)
+                and prior["stage"] in {"classify", "analyze", "complex", "alternate", "done"},
+                "extraction_progress_history_record")
+            _sha256(prior["source_sha256"], "extraction_progress_history_hash")
+            for field in ("work_id", "reservation_id"):
+                if prior[field] is not None:
+                    _sha256(prior[field], "extraction_progress_history_reference")
+            _require(prior["next_cursor"] is None or type(prior["next_cursor"]) is int
+                     and prior["next_cursor"] > prior["cursor"], "extraction_progress_history_next")
+            prior_failure = prior["failure"]
+            if prior_failure is not None:
+                _require(isinstance(prior_failure, dict) and set(prior_failure) == {
+                    "code", "day", "time", "stage", "count", "reservation_id",
+                } and isinstance(prior_failure["code"], str)
+                    and prior_failure["code"] in {"http_401", "http_403", "http_404",
+                                                 "http_429", "http_503", "schema", "network", "other"}
+                    and isinstance(prior_failure["stage"], str)
+                    and prior_failure["stage"] in {"classify", "analyze", "complex", "alternate"}
+                    and type(prior_failure["time"]) is int and prior_failure["time"] >= 0
+                    and type(prior_failure["count"]) is int and 1 <= prior_failure["count"] <= 2,
+                    "extraction_progress_history_failure")
+                _valid_day(prior_failure["day"], "extraction_progress_history_day")
+                _sha256(prior_failure["reservation_id"], "extraction_progress_history_reservation")
+            prior_completed = prior["completed"]
+            if prior_completed is not None:
+                _require(isinstance(prior_completed, dict) and set(prior_completed) == {
+                    "work_id", "reservation_id", "disposition", "chunk_end",
+                } and isinstance(prior_completed["disposition"], str)
+                    and prior_completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+                    and type(prior_completed["chunk_end"]) is int
+                    and 0 < prior_completed["chunk_end"] <= prior["cursor"],
+                    "extraction_progress_history_completed")
+                _sha256(prior_completed["work_id"], "extraction_progress_history_work")
+                _sha256(prior_completed["reservation_id"], "extraction_progress_history_reservation")
+            _record_size(prior, "extraction_progress_history_size")
+        _require(type(row["cursor"]) is int and row["cursor"] >= 0
+                 and isinstance(row["stage"], str)
+                 and row["stage"] in {"classify", "analyze", "complex", "alternate", "done"}
+                 and isinstance(row["status"], str)
+                 and row["status"] in {"PENDING", "COMPLETE"}, "extraction_progress_value")
+        failure = row["failure"]
+        if failure is not None:
+            _require(isinstance(failure, dict) and set(failure) == {
+                         "code", "day", "time", "stage", "count", "reservation_id",
+                     }
+                      and isinstance(failure["code"], str)
+                      and failure["code"] in {"http_401", "http_403", "http_404", "http_429",
+                                              "http_503", "schema", "network", "other"}
+                      and isinstance(failure["stage"], str)
+                      and failure["stage"] in {"classify", "analyze", "complex", "alternate"}
+                     and type(failure["time"]) is int and failure["time"] >= 0
+                     and type(failure["count"]) is int and 1 <= failure["count"] <= 2,
+                     "extraction_progress_failure")
+            _valid_day(failure["day"], "extraction_progress_failure_day")
+            _sha256(failure["reservation_id"], "extraction_progress_failure_reservation")
+            _require(failure["reservation_id"] in state["attempts"], "extraction_progress_failure_reservation")
+        _require(row["next_cursor"] is None or type(row["next_cursor"]) is int
+                 and row["next_cursor"] > row["cursor"], "extraction_progress_next")
+        for field in ("work_id", "reservation_id"):
+            if row[field] is not None:
+                _sha256(row[field], "extraction_progress_reference")
+        if row["work_id"] is not None:
+            _require(row["work_id"] in work and work[row["work_id"]]["source_id"] == source_id
+                     and work[row["work_id"]]["source_sha256"] == row["source_sha256"]
+                     and work[row["work_id"]]["chunk_start"] == row["cursor"]
+                     and work[row["work_id"]]["chunk_end"] == row["next_cursor"]
+                     and work[row["work_id"]]["stage"] == row["stage"]
+                     and row["reservation_id"] is not None and row["status"] == "PENDING",
+                     "extraction_progress_work")
+        else:
+            _require(row["reservation_id"] is None and row["next_cursor"] is None,
+                     "extraction_progress_work")
+        if row["reservation_id"] is not None:
+            attempt = state["attempts"].get(row["reservation_id"])
+            _require(isinstance(attempt, dict) and attempt.get("work_id") == row["work_id"],
+                     "extraction_progress_reservation")
+        completed = row["completed"]
+        _require((row["status"] == "COMPLETE") == (row["stage"] == "done")
+                 and (row["status"] != "COMPLETE" or completed is not None),
+                 "extraction_progress_disposition")
+        if completed is not None:
+            _require(isinstance(completed, dict) and set(completed) == {
+                "work_id", "reservation_id", "disposition", "chunk_end",
+            }, "extraction_progress_completed_shape")
+            _sha256(completed["work_id"], "extraction_progress_completed_work")
+            _sha256(completed["reservation_id"], "extraction_progress_completed_reservation")
+            _require(isinstance(completed["disposition"], str)
+                and completed["disposition"] in {"NO_ACTION", "NO_PROPOSAL", "CANDIDATES"}
+                and type(completed["chunk_end"]) is int
+                and completed["work_id"] in work
+                and completed["reservation_id"] in state["attempts"]
+                and state["attempts"][completed["reservation_id"]].get("work_id") == completed["work_id"]
+                and state["attempts"][completed["reservation_id"]]["status"] == "FINISHED"
+                and work[completed["work_id"]]["source_id"] == source_id
+                and work[completed["work_id"]]["source_sha256"] == row["source_sha256"]
+                and completed["chunk_end"] == work[completed["work_id"]]["chunk_end"]
+                and completed["chunk_end"] <= row["cursor"], "extraction_progress_completed")
     batches = state["batches"]
     _require(isinstance(batches, dict) and len(batches) <= MAX_STATE_ITEMS, "state_batches")
     for ident, value in batches.items():
@@ -521,6 +674,10 @@ class GitStateBackend:
         }
         if "drain_obligations" in state:
             meta["drain_obligations"] = state["drain_obligations"]
+        if "extraction_progress" in state:
+            meta["extraction_progress"] = state["extraction_progress"]
+        if "extraction_work" in state:
+            meta["extraction_work_present"] = True
         files = {
             "state/meta.json": _canonical_bytes(
                 meta, max_object_items=MAX_STATE_ITEMS, max_list_items=MAX_STATE_ITEMS,
@@ -532,6 +689,8 @@ class GitStateBackend:
             files[f"state/attempts/{ident}.json"] = _canonical_bytes(value)
         for ident, value in state["batches"].items():
             files[f"state/batches/{ident}.json"] = _canonical_bytes(value)
+        for ident, value in state.get("extraction_work", {}).items():
+            files[f"state/extraction_work/{ident}.json"] = _canonical_bytes(value)
         _require(sum(len(body) for body in files.values()) <= MAX_STATE_BYTES, "state_size")
         return files
 
@@ -547,7 +706,7 @@ class GitStateBackend:
     @staticmethod
     def _state_from_tree(tree):
         _require(isinstance(tree, dict) and "state/meta.json" in tree, "state_tree")
-        _require(len(tree) <= MAX_STATE_ITEMS * 3 + 1, "state_tree_items")
+        _require(len(tree) <= MAX_STATE_ITEMS * 4 + 1, "state_tree_items")
         total = 0
         for path, body in tree.items():
             _require(isinstance(path, str) and path and not path.startswith("/")
@@ -555,7 +714,7 @@ class GitStateBackend:
                      and all(part not in {"", ".", ".."} for part in path.split("/")),
                      "state_tree_path")
             _require(path == "state/meta.json"
-                     or re.fullmatch(r"state/(?:candidates|attempts|batches)/[0-9a-f]{64}\.json",
+                     or re.fullmatch(r"state/(?:candidates|attempts|batches|extraction_work)/[0-9a-f]{64}\.json",
                                      path) is not None,
                      "state_tree_path")
             _require(isinstance(body, (bytes, bytearray)), "state_tree_content")
@@ -570,8 +729,13 @@ class GitStateBackend:
         # Older durable trees carry no drain obligations; the key stays
         # optional so states written before the field exist keep loading.
         meta_fields = {"schema_version", "budgets", "migration"}
-        meta_shapes = (meta_fields, meta_fields | {"drain_obligations"})
-        _require(set(meta) in meta_shapes, "state_meta_shape")
+        _require(meta_fields <= set(meta)
+                 and set(meta) <= meta_fields | {
+                     "drain_obligations", "extraction_progress", "extraction_work_present",
+                 },
+                 "state_meta_shape")
+        if "extraction_work_present" in meta:
+            _require(meta["extraction_work_present"] is True, "state_meta_work_present")
         state = {
             "schema_version": meta["schema_version"],
             "candidates": {},
@@ -582,12 +746,18 @@ class GitStateBackend:
         }
         if "drain_obligations" in meta:
             state["drain_obligations"] = meta["drain_obligations"]
+        if "extraction_progress" in meta:
+            state["extraction_progress"] = meta["extraction_progress"]
+        if meta.get("extraction_work_present") is True:
+            state["extraction_work"] = {}
         for path, body in tree.items():
             if path == "state/meta.json":
                 continue
-            match = re.fullmatch(r"state/(candidates|attempts|batches)/([0-9a-f]{64})\.json", path)
+            match = re.fullmatch(r"state/(candidates|attempts|batches|extraction_work)/([0-9a-f]{64})\.json", path)
             _require(match is not None, "state_tree_path")
             collection, ident = match.groups()
+            if collection == "extraction_work":
+                state.setdefault(collection, {})
             _require(ident not in state[collection], "state_tree_duplicate")
             value = _decode_json(body)
             _record_size(value)
@@ -674,12 +844,85 @@ def _wait(reason):
     return {"status": "WAIT_QUOTA", "reason": reason}
 
 
+def extraction_work_identity(source_id, source_sha256, chunk_start, chunk_end, stage):
+    _require(isinstance(source_id, str) and SAFE_ID_RE.fullmatch(source_id),
+             "extraction_source")
+    _sha256(source_sha256, "extraction_source_hash")
+    _require(type(chunk_start) is int and type(chunk_end) is int
+             and 0 <= chunk_start < chunk_end, "extraction_chunk")
+    _require(isinstance(stage, str)
+             and stage in {"classify", "analyze", "complex", "alternate"},
+             "extraction_stage")
+    return hashlib.sha256(_canonical_bytes({
+        "source_id": source_id, "source_sha256": source_sha256,
+        "chunk_start": chunk_start, "chunk_end": chunk_end, "stage": stage,
+    })).hexdigest()
+
+
+def register_extraction_work(state, source_id, source_sha256, chunk_start, chunk_end, stage):
+    validate_state(state)
+    ident = extraction_work_identity(source_id, source_sha256, chunk_start, chunk_end, stage)
+    state.setdefault("extraction_work", {}).setdefault(ident, {
+        "source_id": source_id, "source_sha256": source_sha256,
+        "chunk_start": chunk_start, "chunk_end": chunk_end, "stage": stage, "attempts": 0,
+    })
+    validate_state(state)
+    return ident
+
+
+def begin_extraction(state, source_id, source_sha256):
+    """Resume a known snapshot without discarding migrated pending proposals."""
+    validate_state(state)
+    _require(isinstance(source_id, str) and SAFE_ID_RE.fullmatch(source_id),
+             "extraction_source")
+    _sha256(source_sha256, "extraction_source_hash")
+    current = state.get("extraction_progress", {}).get(source_id)
+    history = []
+    if current is not None:
+        if current["source_sha256"] == source_sha256:
+            return current
+        if len(current["history"]) >= 32:
+            return None
+        history = deepcopy(current["history"])
+        history.append({key: deepcopy(value) for key, value in current.items() if key != "history"})
+    legacy = state["migration"]["source_cursors"].get(source_id) if current is None else None
+    cursor, stage = 0, "classify"
+    if legacy is not None:
+        old_hash = legacy.get("fingerprint")
+        old_stage = legacy.get("stage")
+        if old_stage == "ready" or not isinstance(old_hash, str) \
+                or SHA256_RE.fullmatch(old_hash) is None:
+            return None
+        if old_hash == source_sha256:
+            if old_stage == "done":
+                return None
+            if old_stage not in {"classify", "analyze", "complex", "alternate"} \
+                    or type(legacy.get("cursor")) is not int or legacy["cursor"] < 0:
+                return None
+            cursor, stage = legacy["cursor"], old_stage
+        elif old_stage != "done" and (
+            old_stage not in {"classify", "analyze", "complex", "alternate"}
+            or type(legacy.get("cursor")) is not int or legacy["cursor"] < 0
+        ):
+            return None
+    row = {
+        "source_sha256": source_sha256, "cursor": cursor, "stage": stage,
+        "status": "PENDING", "work_id": None, "reservation_id": None,
+        "next_cursor": None, "failure": None, "completed": None, "history": history,
+    }
+    state.setdefault("extraction_progress", {})[source_id] = row
+    validate_state(state)
+    return row
+
+
 def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime) -> dict:
     """Reserve quota in the state before inference; reservations are never refunded."""
     validate_state(state)
     _sha256(candidate_id, "reservation_candidate")
-    _require(candidate_id in state["candidates"], "reservation_candidate_missing")
     _require(isinstance(route, dict), "reservation_route")
+    work = state.get("extraction_work", {}).get(candidate_id)
+    is_work = work is not None and route.get("kind") == "extractor"
+    _require(is_work or candidate_id in state["candidates"], "reservation_candidate_missing")
     instant = _utc_datetime(now)
     kind = route.get("kind")
     if kind == "curator":
@@ -713,22 +956,74 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
             raise ValueError("extractor_route")
         if role not in {"classify", "analyze", "complex", "alternate"}:
             raise ValueError("extractor_role")
+        if is_work:
+            _require(role == work["stage"], "reservation_work_stage")
         budget = state["budgets"]["extractor"]
         if budget["reconciliation_required"]:
             return _wait("reconciliation_required")
         _roll_extractor_window(budget, instant)
+        if is_work and any(
+            prior.get("kind") == "extractor" and "work_id" in prior
+            and prior.get("status") == "CONSUMED"
+            and datetime.fromisoformat(prior["reserved_at"].replace("Z", "+00:00"))
+                .astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat()
+                == budget["day_pacific"]
+            for prior in state["attempts"].values()
+        ):
+            return _wait("extractor_inflight_unknown")
         if "all" in budget["blocked"] or model in budget["blocked"]:
             return _wait("extractor_provider_blocked")
         model_count = budget["usage"].get(model, 0)
+        if is_work:
+            maximum = {"classify": 50, "analyze": 10, "complex": 5, "alternate": 5}[role]
+            role_limit = route.get("role_limit", maximum)
+            _require(type(role_limit) is int and 1 <= role_limit <= maximum,
+                     "extractor_role_limit")
+            recorded_by_model = {}
+            recorded_for_role = 0
+            for prior in state["attempts"].values():
+                if prior["kind"] != "extractor":
+                    continue
+                prior_time = datetime.fromisoformat(prior["reserved_at"].replace("Z", "+00:00"))
+                if prior_time.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat() \
+                        != budget["day_pacific"]:
+                    continue
+                recorded_by_model[prior["model"]] = recorded_by_model.get(prior["model"], 0) + 1
+                recorded_for_role += prior["role"] == role
+            # Migrated counters have no trustworthy role attribution, especially
+            # when model overrides were used. Charge all unattributed attempts
+            # conservatively against each role until the Pacific day rolls over.
+            unattributed = sum(
+                max(0, count - recorded_by_model.get(name, 0))
+                for name, count in budget["usage"].items()
+            )
+            if recorded_for_role + unattributed >= role_limit:
+                return _wait("extractor_role_limit")
         if model_count >= maintenance.model_cap(model):
             return _wait("extractor_model_limit")
         if sum(budget["usage"].values()) >= sum(maintenance.CAPS.values()):
             return _wait("extractor_daily_limit")
-        attempts = state["candidates"][candidate_id]["attempts"]["extraction"]
+        attempts = work["attempts"] if is_work else state["candidates"][candidate_id]["attempts"]["extraction"]
         if attempts >= 4:
             return _wait("candidate_attempt_limit")
-        if budget["last_request"] and instant.timestamp() - budget["last_request"] < 15:
-            return _wait("extractor_minimum_interval")
+        interval = route.get("min_interval_seconds", 15) if is_work else 15
+        _require(type(interval) is int and 15 <= interval <= 120, "extractor_interval")
+        if budget["last_request"]:
+            last_request = budget["last_request"]
+            if is_work:
+                matching = [
+                    datetime.fromisoformat(item["reserved_at"].replace("Z", "+00:00")).timestamp()
+                    for item in state["attempts"].values()
+                    if item.get("kind") == "extractor" and "work_id" in item
+                    and int(datetime.fromisoformat(
+                        item["reserved_at"].replace("Z", "+00:00"),
+                    ).timestamp()) == budget["last_request"]
+                ]
+                # Older ledgers stored only whole seconds. Conservatively wait
+                # the rest of that second when no precise work timestamp exists.
+                last_request = max(matching) if matching else last_request + 1
+            if instant.timestamp() - last_request < interval:
+                return _wait("extractor_minimum_interval")
         purpose = role
     else:
         raise ValueError("reservation_kind")
@@ -737,8 +1032,7 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
     if reservation_id is None:
         reservation_id = _next_reservation_id(
             candidate_id, route, instant,
-            state["candidates"][candidate_id]["attempts"]["curation" if kind == "curator"
-                                                                 else "extraction"],
+            attempts,
         )
     _sha256(reservation_id, "reservation_id")
     if reservation_id in state["attempts"]:
@@ -746,19 +1040,25 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
 
     record = {
         "reservation_id": reservation_id,
-        "candidate_id": candidate_id,
+        "candidate_id": None if is_work else candidate_id,
         "kind": kind,
         "provider": provider,
         "model": model,
         "purpose": purpose,
         "role": role,
-        "reserved_at": _timestamp(instant),
+        "reserved_at": instant.isoformat(timespec="microseconds").replace("+00:00", "Z")
+        if is_work else _timestamp(instant),
         "status": "RESERVED",
     }
+    if is_work:
+        record["work_id"] = candidate_id
     _record_size(record)
     state["attempts"][reservation_id] = record
     key = "curation" if kind == "curator" else "extraction"
-    state["candidates"][candidate_id]["attempts"][key] += 1
+    if is_work:
+        work["attempts"] += 1
+    else:
+        state["candidates"][candidate_id]["attempts"][key] += 1
     if kind == "curator":
         budget["daily"] += 1
         budget["monthly"] += 1

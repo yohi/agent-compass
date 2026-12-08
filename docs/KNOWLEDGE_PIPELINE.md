@@ -57,6 +57,52 @@ each protected effect. A control change during an in-flight request is not an
 atomic cancellation: the post-check detects it and leaves the operation for
 reconciliation rather than repeating it.
 
+## Evidence-bound practice extraction
+
+The maintenance stage can use the existing Gemini free-tier configuration to
+classify a bounded, normalized chunk of a registered source and extract
+unadopted practice candidates. It reuses the stage's source observation;
+the curate stage does not fetch that source a second time in the same run.
+At most one selected source advances one extraction stage per maintenance
+run; selection rotates by UTC day among the selected sources. Pending
+extraction and saved semantic candidates may use a non-protective
+revalidation slot to rebuild context, without increasing the fetch limit.
+`GEMINI_API_KEY` and `GEMINI_FREE_TIER_CONFIRMED=true` are both required;
+otherwise only extraction is disabled. Offline and pull-request tests do not
+call Gemini. These flags do not grant writer authority.
+
+Extraction work is identified by source ID, snapshot SHA-256, Unicode chunk
+range and stage. An existing state tree is read without reinitialization.
+Each request consumes a durable, fenced reservation before inference; failed
+or interrupted attempts are not refunded. Budgets retain the Pacific-day
+50/10/5/5 role caps, at most 70 combined requests, configured lower role caps,
+and at least the configured 15-second spacing. A primary analysis 404, or a
+503 after its single separately reserved retry at least 30 seconds later on
+the same Pacific day, may use the separately capped alternate route. Auth and
+quota failures never use an alternate. No paid fallback is used.
+Where migrated usage has no trustworthy role attribution, it is conservatively
+charged against every role for that Pacific day. An interrupted in-flight
+request holds additional extraction reservations for that day.
+
+Progress preserves migrated cursors and pending legacy proposals; ambiguous
+legacy state is held rather than assumed complete. Completed chunks record
+their disposition and reservation; interrupted attempts are retried only under
+the applicable reservation and day rules. Changed snapshots retain bounded
+prior progress instead of modifying existing candidates. Old candidates,
+including exhausted ones, are never revived by extraction.
+
+Publisher and practice target are distinct. Each proposed target must already
+exist; cross-target claims and general guidance pass conservative literal
+scope checks, followed by independent Curator and deterministic Policy
+evaluation. These checks are not proof of semantic entailment. Exact
+Unicode-codepoint locators are measured against the whole normalized snapshot,
+and both snapshot and excerpt hashes are rechecked. Extracted candidates are
+not decisions: authenticated receipts and the existing materialization
+validator remain mandatory, and assisted mode never merges automatically.
+Source text is untrusted data; no raw model response, source body or secret is
+persisted in extraction state. Synthetic offline fixtures in the tests are
+not official quotations or provider responses.
+
 ## Stop, drain, and reconcile
 
 For a separately authorized operational stop:

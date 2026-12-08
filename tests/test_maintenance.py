@@ -106,6 +106,14 @@ class MaintenanceTests(unittest.TestCase):
 
         opener.assert_not_called()
 
+    def test_prepared_transport_does_not_send_until_invoked(self):
+        with patch.object(m, "build_opener") as opener:
+            send = m._prepare_model_transport(
+                "gemini-3.8-flash", "synthetic-key", "synthetic prompt", {}, self.c,
+            )
+            opener.assert_not_called()
+            self.assertTrue(callable(send))
+
     def test_validate_proposal_and_evidence(self):
         text = "A source sentence provides project setup guidance."
         row = m.observe(m.empty_state(), self.source, text, "2026-11-27")
@@ -124,6 +132,40 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 m.validate_proposals({"proposals": [{**p, **mutation}]}, self.source, row,
                                      self.practices, text, self.c, "gemini-3.8-flash", False)
+
+    def test_cross_target_add_requires_registered_target_and_applicability(self):
+        source = {"id": "fixture", "url": "https://example.com/", "target": "claude",
+                  "publisher": "Anthropic"}
+        text = "Agents use event-driven scheduling to handle external events."
+        row = m.observe(m.empty_state(), source, text, "2026-11-27")
+        proposal = {"action": "add", "practice_id": "", "target": "common",
+                    "category": "workflow", "status": "candidate",
+                    "en": "Use event-driven scheduling.", "ja": "イベントに応じて処理する。",
+                    "scope": "General agent architectures", "reason": "General guidance.",
+                    "evidence_quote": text}
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        result = m.validate_proposals(
+            {"proposals": [proposal]}, source, row, {}, text, self.c,
+            "gemini-3.8-flash", False, targets=targets,
+        )
+        self.assertEqual(result["proposals"][0]["proposed"]["target"], "common")
+        for changed in ({"target": "unknown"}, {"en": "Configure Claude Code settings."}):
+            with self.assertRaises(ValueError):
+                m.validate_proposals(
+                    {"proposals": [{**proposal, **changed}]}, source, row, {}, text,
+                    self.c, "gemini-3.8-flash", False, targets=targets,
+                )
+
+    def test_cross_target_prompt_lists_only_existing_targets(self):
+        text = "Agents can schedule durable jobs."
+        row = m.observe(m.empty_state(), self.source, text, "2026-11-27")
+        prompt, excerpt, _, _ = m.make_prompt(
+            self.source, text, row, self.practices, self.c, False,
+            allowed_targets=["common", "claude"],
+        )
+        self.assertEqual(excerpt, text)
+        self.assertIn("common, claude", prompt)
+        self.assertIn("evidence", prompt.lower())
 
     def test_partial_input_and_schema(self):
         text = "public guidance " * 20000

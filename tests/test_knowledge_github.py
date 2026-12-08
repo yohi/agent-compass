@@ -101,6 +101,56 @@ def publication_batch_fixture(base, merge_sha):
     return batch_id, row, proof
 
 
+def _dispatch_pages_fixture(dispatch_response):
+    base, merge_sha = "a" * 40, "c" * 40
+    batch_id, row, proof = publication_batch_fixture(base, merge_sha)
+    row["publication_dispatch"] = {
+        "merge_sha": merge_sha,
+        "manifest_sha256": "e" * 64,
+        "build_date": "2026-12-05",
+        "attempt": 1,
+        "run_id": None,
+    }
+    workflow_id = 44
+    dispatch_path = (
+        f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches"
+    )
+    api = RecordingAPI({
+        "repos/yohi/agent-compass/actions/workflows/pages.yml": {
+            "id": workflow_id,
+            "path": ".github/workflows/pages.yml",
+        },
+        f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
+        f"?ref={merge_sha}": {
+            "type": "file",
+            "path": ".github/workflows/pages.yml",
+            "sha": "d" * 40,
+        },
+        f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
+        f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
+        "&event=workflow_dispatch": {
+            "total_count": 0,
+            "workflow_runs": [],
+        },
+        dispatch_path: dispatch_response,
+    })
+    endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+    endpoint.store = mock.Mock()
+    endpoint.store.load.return_value = ("f" * 40, {
+        "batches": {batch_id: row},
+    })
+    endpoint.canonical_merge = mock.Mock(return_value=proof)
+    endpoint.expected_publication_manifest = mock.Mock(
+        return_value="e" * 64,
+    )
+    endpoint.current_control_epoch = mock.Mock(return_value=1)
+    endpoint.current_ref = mock.Mock(return_value=merge_sha)
+    endpoint._pages_run_status = mock.Mock(return_value={
+        "status": "NOT_FOUND",
+    })
+    return endpoint, api, batch_id, dispatch_path, workflow_id, row, merge_sha
+
+
 class GitHubPipelineEndpointTests(unittest.TestCase):
     def test_receipt_search_continues_after_full_page_without_marker(self):
         issue = 77
@@ -672,6 +722,39 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(providers["curator_provider"].routes, [])
         self.assertTrue(callable(providers["maintain"]))
         self.assertTrue(callable(providers["discover_candidates"]))
+
+    def test_policy_identity_binds_extractor_and_applicability_implementation(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        endpoint._runtime_context = {
+            "master_sha": endpoint._local_head(), "workflow_blob_sha": "f" * 40,
+            "control_epoch": 7, "run_id": 101, "run_attempt": 1,
+        }
+        def blobs(changed):
+            return lambda _commit, path: hashlib.sha256(
+                (path + ("-changed" if path == changed else "")).encode(),
+            ).hexdigest()[:40]
+        with mock.patch.object(endpoint, "_git_blob", side_effect=blobs(None)):
+            initial = endpoint.pipeline_snapshot()["context"]["policy_identity"]
+        for name in ("knowledge_extractor.py", "knowledge_applicability.py", "maintenance.py",
+                     "registry/maintenance.json"):
+            with self.subTest(name=name), mock.patch.object(endpoint, "_git_blob", side_effect=blobs(name)):
+                self.assertNotEqual(initial, endpoint.pipeline_snapshot()["context"]["policy_identity"])
+
+    def test_extractor_provider_requires_free_flag_valid_key_and_non_pr_event(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        for env in (
+            {"GEMINI_API_KEY": "fixture"},
+            {"GEMINI_API_KEY": "bad\nkey", "GEMINI_FREE_TIER_CONFIRMED": "true"},
+            {"GEMINI_API_KEY": "fixture", "GEMINI_FREE_TIER_CONFIRMED": "true",
+             "GITHUB_EVENT_NAME": "pull_request"},
+        ):
+            with self.subTest(env=env):
+                self.assertIsNone(knowledge_github.build_providers(endpoint, env=env).get("extract"))
+        providers = knowledge_github.build_providers(endpoint, env={
+            "GEMINI_API_KEY": "fixture", "GEMINI_FREE_TIER_CONFIRMED": "true",
+            "GITHUB_EVENT_NAME": "schedule",
+        })
+        self.assertTrue(callable(providers.get("extract")))
 
     def test_maintenance_provider_publishes_only_a_canonical_typed_receipt(self):
         endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
@@ -2466,38 +2549,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint._pages_run_status(merge_sha, run_id=run_id)
 
     def test_dispatch_pages_is_bound_to_current_canonical_merge(self):
-        endpoint_type = self.require_endpoint()
-        base, merge_sha = "a" * 40, "c" * 40
-        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
-        row["publication_dispatch"] = {
-            "merge_sha": merge_sha,
-            "manifest_sha256": "e" * 64,
-            "build_date": "2026-12-05",
-            "attempt": 1,
-            "run_id": None,
-        }
-        workflow_id = 44
-        dispatch_path = (
-            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches"
-        )
-        api = RecordingAPI({
-            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
-                "id": workflow_id,
-                "path": ".github/workflows/pages.yml",
-            },
-            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
-            f"?ref={merge_sha}": {
-                "type": "file",
-                "path": ".github/workflows/pages.yml",
-                "sha": "d" * 40,
-            },
-            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
-            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
-            "&event=workflow_dispatch": {
-                "total_count": 0,
-                "workflow_runs": [],
-            },
-            dispatch_path: {
+        endpoint, api, batch_id, dispatch_path, workflow_id, row, merge_sha = (
+            _dispatch_pages_fixture({
                 "workflow_run_id": 909,
                 "run_url": (
                     "https://api.github.com/repos/yohi/agent-compass/"
@@ -2506,22 +2559,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "html_url": (
                     "https://github.com/yohi/agent-compass/actions/runs/909"
                 ),
-            },
-        })
-        endpoint = endpoint_type(api=api, env={})
-        endpoint.store = mock.Mock()
-        endpoint.store.load.return_value = ("f" * 40, {
-            "batches": {batch_id: row},
-        })
-        endpoint.canonical_merge = mock.Mock(return_value=proof)
-        endpoint.expected_publication_manifest = mock.Mock(
-            return_value="e" * 64,
+            })
         )
-        endpoint.current_control_epoch = mock.Mock(return_value=1)
-        endpoint.current_ref = mock.Mock(return_value=merge_sha)
-        endpoint._pages_run_status = mock.Mock(return_value={
-            "status": "NOT_FOUND",
-        })
 
         result = endpoint.dispatch_pages(batch_id)
 
@@ -2547,53 +2586,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
 
     def test_dispatch_pages_accepts_no_body_response(self):
-        endpoint_type = self.require_endpoint()
-        base, merge_sha = "a" * 40, "c" * 40
-        batch_id, row, proof = publication_batch_fixture(base, merge_sha)
-        row["publication_dispatch"] = {
-            "merge_sha": merge_sha,
-            "manifest_sha256": "e" * 64,
-            "build_date": "2026-12-05",
-            "attempt": 1,
-            "run_id": None,
-        }
-        workflow_id = 44
-        dispatch_path = (
-            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/dispatches"
+        endpoint, api, batch_id, dispatch_path, _, _, _ = (
+            _dispatch_pages_fixture(None)
         )
-        api = RecordingAPI({
-            "repos/yohi/agent-compass/actions/workflows/pages.yml": {
-                "id": workflow_id,
-                "path": ".github/workflows/pages.yml",
-            },
-            f"repos/yohi/agent-compass/contents/.github/workflows/pages.yml"
-            f"?ref={merge_sha}": {
-                "type": "file",
-                "path": ".github/workflows/pages.yml",
-                "sha": "d" * 40,
-            },
-            f"repos/yohi/agent-compass/actions/workflows/{workflow_id}/runs"
-            f"?branch=master&head_sha={merge_sha}&per_page=100&page=1"
-            "&event=workflow_dispatch": {
-                "total_count": 0,
-                "workflow_runs": [],
-            },
-            dispatch_path: None,
-        })
-        endpoint = endpoint_type(api=api, env={})
-        endpoint.store = mock.Mock()
-        endpoint.store.load.return_value = ("f" * 40, {
-            "batches": {batch_id: row},
-        })
-        endpoint.canonical_merge = mock.Mock(return_value=proof)
-        endpoint.expected_publication_manifest = mock.Mock(
-            return_value="e" * 64,
-        )
-        endpoint.current_control_epoch = mock.Mock(return_value=1)
-        endpoint.current_ref = mock.Mock(return_value=merge_sha)
-        endpoint._pages_run_status = mock.Mock(return_value={
-            "status": "NOT_FOUND",
-        })
 
         self.assertTrue(endpoint.dispatch_pages(batch_id))
         self.assertEqual(api.calls[-1], (

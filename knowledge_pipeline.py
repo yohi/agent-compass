@@ -6,7 +6,7 @@ Owner-authorized operation.
 """
 import base64
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import json
 import os
@@ -981,6 +981,7 @@ def _summary(status, **fields):
         "suppressed": 0,
         "refreshed": 0,
         "quota_holds": 0,
+        "curator_holds": [],
         "quota_reconciliation_required": False,
         "ready_candidate_ids": [],
         "held_candidate_ids": [],
@@ -989,6 +990,57 @@ def _summary(status, **fields):
         "exceptions": [],
         **fields,
     }
+
+
+# Curator outcomes are diagnostics, never evidence or authorization. Only
+# fixed codes may leave the provider boundary; arbitrary exception text may
+# contain source material, credentials or other untrusted data.
+_CURATOR_HOLD_REASONS = frozenset({
+    "WAIT_QUOTA", "no_free_curator_route", "prompt_unavailable",
+    "candidate_attempt_limit", "technical_recovery_exhausted",
+    "receipt_attestation_pending", "attestation_pending", "curator_inputs",
+    "context_invalid", "context_authority_mismatch",
+    "candidate_not_validated", "candidate_state_mismatch",
+    "pending_operation_reservation_missing",
+    "noncuration_candidate_has_reserved_attempt", "receipt_conflict",
+    "receipt_lookup_unavailable", "multiple_authenticated_receipts",
+    "pending_operation_receipt_unavailable", "pending_operation_receipt_mismatch",
+    "noncuration_candidate_receipt_contradiction", "pending_operation_type_mismatch",
+    "revision_limit", "revision_evidence_unavailable", "confirmation_requires_evidence",
+    "evidence_expansion_limit", "evidence_expansion_unavailable",
+    "terminal_candidate", "authenticated_receipt_unavailable",
+    "attestation_recovery_exhausted",
+})
+_CURATOR_WAIT_REASONS = frozenset({
+    "reconciliation_required", "curator_provider_blocked",
+    "curator_daily_limit", "curator_monthly_limit", "curator_minimum_interval",
+    "quota_unavailable",
+})
+
+
+def _curator_hold(result, candidate_id, curated):
+    outcome = curated if isinstance(curated, dict) else {}
+    state = outcome.get("state")
+    reason = outcome.get("reason")
+    # The current curator persists RECOVERABLE and returns WAIT_QUOTA as a
+    # reason, not a candidate state. Retain the historical adapter shape
+    # for diagnostics only; neither shape can authorize publication.
+    quota_wait = state == "WAIT_QUOTA" or (
+        state == "RECOVERABLE" and reason == "WAIT_QUOTA"
+    )
+    if quota_wait:
+        result["quota_holds"] += 1
+        wait_reason = outcome.get("wait_reason")
+        reason = "WAIT_QUOTA"
+        detail = (wait_reason if isinstance(wait_reason, str)
+                  and wait_reason in _CURATOR_WAIT_REASONS else "quota_unavailable")
+        row = {"candidate_id": candidate_id, "reason": reason, "wait_reason": detail}
+    else:
+        safe_reason = (reason if isinstance(reason, str) and reason in _CURATOR_HOLD_REASONS
+                       and reason != "WAIT_QUOTA" else "curation_not_eligible")
+        row = {"candidate_id": candidate_id, "reason": safe_reason}
+    result["curator_holds"].append(row)
+    result["held_candidate_ids"].append(candidate_id)
 
 
 def _receipt_summary(candidate_id, result):
@@ -1583,6 +1635,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         state_head, state = "", None
         quota_unknown = False
 
+    extraction_pending = set()
+    candidate_context_pending = set()
+    eligible = set()
     try:
         snapshot = endpoint.pipeline_snapshot()
         if not isinstance(snapshot, dict):
@@ -1600,6 +1655,22 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         due = knowledge_domains.select_revalidation(
             sources, evidence, observations, today,
         )
+        if stage != "curate" and state is not None:
+            extraction_pending = {
+                source_id for source_id, progress in state.get("extraction_progress", {}).items()
+                if isinstance(progress, dict) and progress.get("status") == "PENDING"
+            } if callable(providers.get("extract")) and not quota_unknown else set()
+            candidate_context_pending = {
+                candidate.get("source_id") for candidate in state["candidates"].values()
+                if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
+                and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and candidate.get("provenance", {}).get("origin") == "gemini-extractor"
+            }
+            eligible = {
+                row["id"] for row in sources if isinstance(row, dict)
+                and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
+                and isinstance(row.get("id"), str)
+            }
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
     if stage == "curate":
@@ -1716,6 +1787,30 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if saved and all(status == "STALE_MASTER" for status in statuses):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
+    if stage != "curate" and state is not None:
+        pending = sorted(
+            ((extraction_pending | candidate_context_pending) & eligible)
+            - {row["source_id"] for row in due}
+            - ready_resume_source_ids,
+            key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
+        )
+        if pending:
+            source_id = pending[0]
+            reason = "extraction_resume" if source_id in extraction_pending \
+                else "candidate_context_resume"
+            resume_selection = {"source_id": source_id, "priority": "DUE",
+                                "reason": reason}
+            if len(due) < knowledge_domains._REVALIDATION_SLOTS:
+                due.append(resume_selection)
+            else:
+                for index in range(len(due) - 1, -1, -1):
+                    if due[index].get("priority") != "PROTECTIVE" \
+                            and due[index].get("source_id") not in extraction_pending:
+                        due[index] = resume_selection
+                        break
+        result["due_count"] = len(due)
+        result["due_source_ids"] = [row["source_id"] for row in due]
+        result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))
@@ -1724,8 +1819,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     receipts = []
     fetcher = providers.get("fetch_source")
     maintainer = providers.get("maintain")
+    extractor = providers.get("extract")
     source_index = {row["id"]: row for row in sources if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
+    extraction_fetches = []
     for selected in due:
         if selected["source_id"] in ready_resume_source_ids:
             # A durable READY maintenance candidate is replayed from its
@@ -1751,13 +1848,25 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if isinstance(fetched, dict) and fetched.get("complete") is True \
                 and isinstance(fetched.get("normalized_content"), str) \
                 and isinstance(fetched.get("sha256"), str) \
-                and fetched.get("final_url") == source_row.get("url"):
+                and fetched.get("final_url") == source_row.get("url") \
+                and hashlib.sha256(fetched["normalized_content"].encode("utf-8")).hexdigest() \
+                == fetched["sha256"]:
             context.setdefault("source_snapshots", {})[source_row["id"]] = {
                 "final_url": fetched["final_url"],
                 "normalized_content": fetched["normalized_content"],
                 "complete": True,
                 "sha256": fetched["sha256"],
             }
+            for saved in work:
+                if isinstance(saved, dict) and saved.get("source_id") == source_row["id"] \
+                        and saved.get("operation_kind") == "SEMANTIC":
+                    binding = _observed_candidate_context(saved, context, source_row, fetched, today)
+                    if binding is not None:
+                        candidate_contexts[saved["candidate_id"]] = binding
+            if selected.get("reason") != "candidate_context_resume":
+                extraction_fetches.append((
+                    selected, deepcopy(source_row), deepcopy(fetched),
+                ))
         for item in items:
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids \
@@ -1883,6 +1992,77 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if observed_context is not None:
                     candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
+
+    if stage != "curate" and not quota_unknown and callable(extractor):
+        progress_rows = state.get("extraction_progress", {}) \
+            if isinstance(state, dict) else {}
+        extraction_eligible = [
+            item for item in extraction_fetches
+            if item[0]["source_id"] in eligible
+            and item[0]["source_id"] not in ready_resume_source_ids
+            and not (
+                isinstance(progress_rows.get(item[0]["source_id"]), dict)
+                and progress_rows[item[0]["source_id"]].get("status") == "COMPLETE"
+                and progress_rows[item[0]["source_id"]].get("source_sha256")
+                == item[2].get("sha256")
+            )
+        ]
+        extraction_eligible.sort(key=lambda item: item[0]["source_id"])
+        extraction_resume_pick = next((
+            item for item in extraction_eligible
+            if isinstance(progress_rows.get(item[0]["source_id"]), dict)
+            and progress_rows[item[0]["source_id"]].get("status") == "PENDING"
+        ), None)
+        extraction_pick = extraction_resume_pick or (
+            extraction_eligible[
+                date.fromisoformat(today).toordinal() % len(extraction_eligible)
+            ] if extraction_eligible else None
+        )
+        if extraction_pick is not None:
+            selected, source_row, fetched = extraction_pick
+            saved_state = None
+            try:
+                extraction = extractor(
+                    deepcopy(source_row), fetched["normalized_content"], context,
+                    store, endpoint, runtime, control["epoch"], _now_utc(clock),
+                    lambda: _now_utc(clock),
+                )
+                extracted = extraction.get("candidates", []) if isinstance(extraction, dict) else []
+                if not isinstance(extracted, list):
+                    raise ValueError("extractor_result")
+                _, saved_state = store.load()
+                staged_extracted = []
+                for candidate in extracted:
+                    checked = validate_candidate(candidate)
+                    stored = saved_state["candidates"].get(checked["candidate_id"])
+                    if not isinstance(stored, dict) or revision_digest(stored) != revision_digest(checked):
+                        raise ValueError("extractor_candidate_not_persisted")
+                    binding = _observed_candidate_context(
+                        checked, context, source_row, fetched, today,
+                    )
+                    if binding is None:
+                        raise ValueError("extractor_evidence_invalid")
+                    staged_extracted.append((checked, binding))
+                for checked, binding in staged_extracted:
+                    candidate_contexts[checked["candidate_id"]] = binding
+                    if checked["candidate_id"] not in persisted_work_ids:
+                        work.append(checked)
+                        persisted_work_ids.add(checked["candidate_id"])
+            except Exception:
+                result["exceptions"].append({"source_id": selected["source_id"],
+                                             "reason": "extraction_failed"})
+                try:
+                    _, saved_state = store.load()
+                except Exception:  # noqa: BLE001 - fail closed if quota state is unavailable
+                    saved_state = None
+            if isinstance(saved_state, dict):
+                quota_unknown = (
+                    saved_state["budgets"]["curator"]["reconciliation_required"]
+                    or saved_state["budgets"]["extractor"]["reconciliation_required"]
+                )
+            else:
+                quota_unknown = True
+            result["quota_reconciliation_required"] = quota_unknown
 
     for candidate in work:
         if not isinstance(candidate, dict) \
@@ -2069,11 +2249,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 "candidate_id": ident,
                 "reason": "curation_unavailable",
             })
+            result["curator_holds"].append({
+                "candidate_id": ident, "reason": "curation_unavailable",
+            })
             result["held_candidate_ids"].append(ident)
             continue
-        if isinstance(curated, dict) and curated.get("state") == "WAIT_QUOTA":
-            result["quota_holds"] += 1
-            result["held_candidate_ids"].append(ident)
+        if isinstance(curated, dict) and (
+            curated.get("state") == "WAIT_QUOTA"
+            or (curated.get("state") == "RECOVERABLE"
+                and curated.get("reason") == "WAIT_QUOTA")
+        ):
+            _curator_hold(result, ident, curated)
             continue
         if isinstance(candidate, dict) and candidate.get("state") == "BATCHED" \
                 and isinstance(curated, dict) and curated.get("authenticated") is True \
@@ -2088,7 +2274,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             candidate, curated, candidate_context, runtime,
             endpoint, receipt_authority,
         ):
-            result["held_candidate_ids"].append(ident)
+            _curator_hold(result, ident, curated)
             continue
         ready_candidate = validate_candidate(curated["candidate"])
         curated_results[ident] = deepcopy(curated)

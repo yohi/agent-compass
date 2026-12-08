@@ -1726,6 +1726,8 @@ def _validate_legacy_proposal(candidate, context, practices):
             maintenance.config(),
             "gemini-3.8-flash",
             False,
+            targets=context["targets"] if candidate["provenance"]["origin"] == "gemini-extractor"
+            else None,
         )
     except (ValueError, TypeError, KeyError):
         raise ValueError("existing_practice_validator_rejected") from None

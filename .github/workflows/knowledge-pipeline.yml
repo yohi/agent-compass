@@ -90,6 +90,12 @@ jobs:
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
           KNOWLEDGE_ATTESTATION_STEP: Maintain and attest evidence
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_FREE_TIER_CONFIRMED: ${{ vars.GEMINI_FREE_TIER_CONFIRMED }}
+          GEMINI_CLASSIFY_MODEL: ${{ vars.GEMINI_CLASSIFY_MODEL }}
+          GEMINI_ANALYZE_MODEL: ${{ vars.GEMINI_ANALYZE_MODEL }}
+          GEMINI_COMPLEX_MODEL: ${{ vars.GEMINI_COMPLEX_MODEL }}
+          GEMINI_ALTERNATE_MODEL: ${{ vars.GEMINI_ALTERNATE_MODEL }}
         run: |
           echo "KNOWLEDGE_STEP_LOG_BEGIN Maintain and attest evidence"
           python knowledge_github.py --stage maintenance

@@ -54,13 +54,17 @@ Default models and per-Pacific-day reserved attempts (overridable IDs below):
 - gemini-4-hydrogen: 5 (complex)
 - gemini-3.6-flash: 5 (alternate only for primary HTTP 404/503, not quota)
 
-The ledger persists reservation before each request, including failure and
-interruption. At least 15 seconds between requests, serialized. HTTP 503
-permits exactly one retry after 30 seconds, only if the same Pacific day and
-a new durable reservation is available. A second 503 stops the role for that
-run. No retry for authentication, quota, validation or other errors. Quota
-failures persistently block the model until the next Pacific day;
-authentication failures block all model calls for the same period.
+The ledger persists a new reservation before each request, including retry,
+failure and interruption. At least 15 seconds between requests, serialized.
+After HTTP 503, the same invocation waits at least 30 seconds and retries once
+only if the live clock still shows the reservation's Pacific day and a new
+durable reservation is available. The reservation is rechecked immediately
+before transport; if its Pacific day has passed, the request is not sent and
+the consumed reservation is not refunded. A later invocation must reserve
+against its current Pacific day. A second 503 stops that role for the run.
+No retry for authentication, quota, validation or other errors. Quota failures
+persistently block the model until the next Pacific day; authentication
+failures block all model calls for the same period.
 Configured Gemini IDs must satisfy the model-ID syntax; known model caps and
 role limits apply, and previously unknown IDs are capped at five attempts per
 Pacific day. Combined daily reservations cannot exceed 70, including earlier

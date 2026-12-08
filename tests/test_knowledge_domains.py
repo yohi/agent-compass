@@ -16,6 +16,19 @@ from knowledge_pipeline_fixtures import (
 
 
 class KnowledgeDomainTests(unittest.TestCase):
+    def test_legacy_materialization_validator_accepts_scoped_cross_target_add(self):
+        text = "Agents use event-driven scheduling to handle external events."
+        candidate = make_candidate(
+            target="common", source_text=text, scope="General agent architectures",
+            en="Use event-driven scheduling.",
+        )
+        candidate["provenance"]["origin"] = "gemini-extractor"
+        context = make_context(candidate)
+        context["sources"][candidate["source_id"]].update(target="claude", publisher="Anthropic")
+        context["source_snapshots"][candidate["source_id"]].update(
+            sha256=candidate["source_sha256"], normalized_content=text,
+        )
+        knowledge_domains._validate_legacy_proposal(candidate, context, context["practices"])
     def setUp(self):
         self.candidate = make_candidate()
         self.context = make_context(self.candidate)
