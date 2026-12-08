@@ -3,6 +3,43 @@ const $=id=>document.getElementById(id);
 let data, lang="ja", bundle=null, serial=0;
 const tr=(ja,en)=>lang==="ja"?ja:en;
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
+const TIMEZONE_KEY="agent-compass-timezone";
+let timezone=readTimezone();
+function readTimezone(){
+  try{return localStorage.getItem(TIMEZONE_KEY)==="JST"?"JST":"UTC";}
+  catch{return "UTC";}
+}
+function formatKnowledgeTimestamp(value){
+  const date=new Date(value);
+  if(!Number.isFinite(date.getTime()))return "";
+  const zone=timezone==="JST"?"Asia/Tokyo":"UTC";
+  const parts=Object.fromEntries(new Intl.DateTimeFormat("en-CA",{
+    timeZone:zone,year:"numeric",month:"2-digit",day:"2-digit",
+    hour:"2-digit",minute:"2-digit",second:"2-digit",hourCycle:"h23",
+  }).formatToParts(date).map(part=>[part.type,part.value]));
+  const seconds=parts.second==="00"?"":":"+parts.second;
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}${seconds} ${timezone}`;
+}
+function renderTimezoneControl(){
+  $("knowledge-updated-label").textContent=tr("ナレッジ更新","Knowledge updated")+" ("+timezone+")";
+  const button=$("timezone-toggle");
+  button.textContent=timezone;
+  button.setAttribute("aria-label",timezone==="UTC"
+    ?tr("JSTに切り替え","Switch to JST")
+    :tr("UTCに切り替え","Switch to UTC"));
+  button.setAttribute("aria-pressed",String(timezone==="JST"));
+}
+function renderKnowledgeTimestamp(){
+  $("knowledge-updated").textContent=data.last_knowledge_update
+    ? formatKnowledgeTimestamp(data.last_knowledge_update)
+    : tr("記録された更新なし","No committed knowledge update");
+}
+function toggleTimezone(){
+  timezone=timezone==="UTC"?"JST":"UTC";
+  try{localStorage.setItem(TIMEZONE_KEY,timezone);}catch{}
+  renderTimezoneControl();
+  if(data)renderKnowledgeTimestamp();
+}
 function link(text,url){
   const a=el("a",text);
   const parsed=new URL(url);
@@ -24,7 +61,9 @@ function card(p){
   const meta=el("div",undefined,"meta");meta.append(el("span",p.id),el("span",t.name,"tag"),el("span",p.category),el("span",p.status));n.append(meta);
   n.append(el("p",p[lang],"rule-text"));
   const scope=el("p",p.scope,"scope");scope.lang="en";n.append(scope);
-  n.append(el("p",tr("確認日 / 実測：","Reviewed / local eval: ")+p.reviewed+" · "+p.local_eval,"scope"));
+  n.append(el("p",tr("確認日：","Reviewed: ")+p.reviewed,"scope"));
+  const evaluation=el("p",tr("ローカル実測：","Local eval: "),"scope");
+  evaluation.append(el("span",p.local_eval,"tag"));n.append(evaluation);
   const evidence=el("div",undefined,"evidence");
   p.evidence.forEach(id=>evidence.append(link(s.get(id).publisher+" · "+id,s.get(id).url)));
   n.append(evidence);return n;
@@ -175,13 +214,12 @@ loadSelection().catch(()=>{
 function render(){
   document.documentElement.lang=lang;$("language").textContent=lang==="ja"?"EN":"日本語";
   for(const n of document.querySelectorAll("[data-ja][data-en]"))n.textContent=n.dataset[lang];
+  renderTimezoneControl();
   selectionOptions();renderSelectionState();
   if(!data)return;
   const stats=$("stats");stats.replaceChildren(...[[data.practices.length,tr("推奨事項","Practices")],[data.sources.length,tr("公式情報源","Sources")],[data.targets.length,tr("対象","Targets")]].map(([v,t])=>{const n=el("div",undefined,"stat");n.append(el("strong",String(v)),el("span",t));return n;}));
   $("version").textContent="v"+data.version+" · Registry "+data.registry_sha256.slice(0,12);
-  $("knowledge-updated").textContent=data.last_knowledge_update
-    ? data.last_knowledge_update.replace("T"," ").replace(/Z$/," UTC")
-    : tr("記録された更新なし","No committed knowledge update");
+  renderKnowledgeTimestamp();
   $("software-version").textContent="v"+data.version;
   $("latest-change-summary").textContent=data.latest_change_summary?.[lang]
     || data.latest_change_summary?.en
@@ -196,6 +234,7 @@ function render(){
   clearGenerator();$("audit-output").replaceChildren();
 }
 $("language").addEventListener("click",()=>{lang=lang==="ja"?"en":"ja";render();});
+$("timezone-toggle").addEventListener("click",toggleTimezone);
 $("query").addEventListener("input",()=>{if(data)list();});
 for(const id of ["kind","target","category","practice-status"])$(id).addEventListener("change",()=>{if(data){if(id==="kind")filters();list();}});
 for(const id of ["compare-a","compare-b"])$(id).addEventListener("change",()=>{if(data)comparison();});

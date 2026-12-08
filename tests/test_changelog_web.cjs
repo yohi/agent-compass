@@ -25,7 +25,7 @@ if (hasScript) {
         record_type: "practice",
         record_id: "BP-001",
         commit,
-        commit_utc: "2026-12-04T12:00:00Z",
+        commit_utc: "2026-12-04T18:00:00Z",
         summary: {
           en: "<img src=x onerror=alert(1)> New practice",
           ja: "新しいプラクティス",
@@ -145,13 +145,18 @@ if (hasScript) {
     historySource = null,
     defer = false,
     loadScript = null,
+    storedTimezone = null,
   } = {}) {
     const nodes = new Map();
     for (const id of [
       "language", "filter-all", "filter-knowledge", "filter-software",
-      "changelog-status", "changelog-list",
+      "changelog-status", "changelog-list", "timezone-toggle",
     ]) {
-      nodes.set(id, new Element(id.startsWith("filter-") || id === "language" ? "button" : "div"));
+      nodes.set(id, new Element(
+        id.startsWith("filter-") || id === "language" || id === "timezone-toggle"
+          ? "button"
+          : "div",
+      ));
     }
     const raw = Buffer.from(JSON.stringify(historySource ?? history));
     const manifest = {
@@ -167,6 +172,8 @@ if (hasScript) {
       },
     };
     let deferred = null;
+    const storage = new Map();
+    if (storedTimezone !== null) storage.set("agent-compass-timezone", storedTimezone);
     const previous = new Map();
     const appPath = scriptPath;
     const scriptLoader = loadScript ?? (() => require(appPath));
@@ -191,6 +198,10 @@ if (hasScript) {
       },
       fetch,
       crypto: webcrypto,
+      localStorage: {
+        getItem: key => storage.get(key) ?? null,
+        setItem: (key, value) => storage.set(key, value),
+      },
     };
     async function cleanup() {
       try {
@@ -226,6 +237,7 @@ if (hasScript) {
       scriptLoader();
       return {
         nodes,
+        storage,
         cleanup,
         ready: () => deferred !== null,
         resolve: () => deferred?.(binary(raw)),
@@ -240,6 +252,42 @@ if (hasScript) {
       throw error;
     }
   }
+
+  test("knowledge timestamps toggle from UTC to JST and persist across page loads", async () => {
+    const h = await harness();
+    try {
+      const list = h.nodes.get("changelog-list");
+      await until(() => list.children.length === 3);
+      assert.match(list.children[0].textContent, /2026-12-04 18:00 UTC/);
+      h.nodes.get("timezone-toggle").click();
+      assert.equal(h.storage.get("agent-compass-timezone"), "JST");
+      assert.match(list.children[0].textContent, /2026-12-05 03:00 JST/);
+      assert.match(list.children[1].textContent, /2026-12-03 21:00 JST/);
+      assert.match(list.children[2].textContent, /Unreleased/);
+    } finally {
+      await h.cleanup();
+    }
+
+    const saved = await harness({storedTimezone: "JST"});
+    try {
+      const list = saved.nodes.get("changelog-list");
+      await until(() => list.children.length === 3);
+      assert.match(list.children[0].textContent, /2026-12-05 03:00 JST/);
+      assert.ok(list.children[0].textContent.includes("New practice"));
+      assert.ok(list.children[1].textContent.includes("Source inspection"));
+    } finally {
+      await saved.cleanup();
+    }
+
+    const invalid = await harness({storedTimezone: "PST"});
+    try {
+      const list = invalid.nodes.get("changelog-list");
+      await until(() => list.children.length === 3);
+      assert.match(list.children[0].textContent, /2026-12-04 18:00 UTC/);
+    } finally {
+      await invalid.cleanup();
+    }
+  });
 
   test("changelog filters, language toggle and untrusted content fail safely", async () => {
     const h = await harness();

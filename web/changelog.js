@@ -8,8 +8,46 @@ let changelogLanguage = document.documentElement.lang === "en" ? "en" : "ja";
 let changelogFilter = "all";
 let changelogEntries = [];
 let changelogStatus = "verifying";
+const CHANGELOG_TIMEZONE_KEY = "agent-compass-timezone";
+let changelogTimezone = readChangelogTimezone();
 
 const changelogText = (ja, en) => changelogLanguage === "ja" ? ja : en;
+function readChangelogTimezone() {
+  try {
+    return localStorage.getItem(CHANGELOG_TIMEZONE_KEY) === "JST" ? "JST" : "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+function formatKnowledgeDate(value) {
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return "";
+  const timeZone = changelogTimezone === "JST" ? "Asia/Tokyo" : "UTC";
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", {
+    timeZone,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date).map(part => [part.type, part.value]));
+  const seconds = parts.second === "00" ? "" : ":" + parts.second;
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}${seconds} ${changelogTimezone}`;
+}
+
+function renderTimezoneControl() {
+  const button = changelogElement("timezone-toggle");
+  button.type = "button";
+  button.textContent = changelogTimezone;
+  button.setAttribute("aria-label", changelogTimezone === "UTC"
+    ? changelogText("JSTに切り替え", "Switch to JST")
+    : changelogText("UTCに切り替え", "Switch to UTC"));
+  button.setAttribute("aria-pressed", String(changelogTimezone === "JST"));
+}
+
 const changelogEl = (tag, text, className) => {
   const node = document.createElement(tag);
   if (text !== undefined && text !== null) node.textContent = String(text);
@@ -47,7 +85,7 @@ function changelogDate(entry) {
       || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/.test(entry.commit_utc)) {
     return "";
   }
-  return entry.commit_utc.replace("T", " ").replace(/:00Z$/, " UTC").replace(/Z$/, " UTC");
+  return formatKnowledgeDate(entry.commit_utc);
 }
 
 function timelineSortValue(entry) {
@@ -214,6 +252,7 @@ function renderChangelog() {
   document.documentElement.lang = changelogLanguage;
   changelogElement("language").type = "button";
   changelogElement("language").textContent = changelogLanguage === "ja" ? "EN" : "日本語";
+  renderTimezoneControl();
   const status = changelogElement("changelog-status");
   const labels = {
     verifying: ["履歴を確認しています。", "Verifying changelog…"],
@@ -266,6 +305,15 @@ async function loadChangelog() {
 
 changelogElement("language").addEventListener("click", () => {
   changelogLanguage = changelogLanguage === "ja" ? "en" : "ja";
+  renderChangelog();
+});
+changelogElement("timezone-toggle").addEventListener("click", () => {
+  changelogTimezone = changelogTimezone === "UTC" ? "JST" : "UTC";
+  try {
+    localStorage.setItem(CHANGELOG_TIMEZONE_KEY, changelogTimezone);
+  } catch {
+    // This page can still switch modes when browser storage is unavailable.
+  }
   renderChangelog();
 });
 for (const [filter, id] of [
