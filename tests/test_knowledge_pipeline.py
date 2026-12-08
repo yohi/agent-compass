@@ -1450,6 +1450,42 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(candidate["source_id"], "codex-harness")
         self.assertEqual(selected, ["aaa"])
 
+    def test_real_curator_transport_uses_pipeline_fence_not_legacy_guard(self):
+        endpoint = PipelineEndpoint()
+        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
+        provider = knowledge_curator.CuratorProvider(
+            [route], {"groq": "synthetic-key"}, endpoint,
+        )
+        response = {"model": route["model"], "choices": [{
+            "finish_reason": "stop", "message": {"content": "fixture"},
+        }]}
+        with patch("advisory._prepare_http_json", return_value=lambda: response) as transport:
+            with self.assertRaisesRegex(ValueError, "pipeline_control_required"):
+                provider.answer_items(route, "fixture")
+            transport.assert_not_called()
+            fenced = knowledge_pipeline._FencedProvider(provider, endpoint, 7, endpoint.runtime)
+            self.assertEqual(fenced.answer_items(route, "fixture"), "fixture")
+            self.assertEqual(transport.call_count, 1)
+            endpoint.control = control_snapshot(authority="stopped", mode="manual")
+            with self.assertRaisesRegex(ValueError, "live_control_changed_before_inference"):
+                fenced.answer_items(route, "fixture")
+            self.assertEqual(transport.call_count, 1)
+
+    def test_curate_stage_missing_candidate_context_does_not_invoke_provider(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        result = knowledge_pipeline.run(
+            "assisted", CountingStore(state),
+            {"curate": lambda *_: self.fail("missing binding reached curator")},
+            PipelineEndpoint(), Clock(), stage="curate",
+        )
+        self.assertEqual(result["curator_holds"], [{
+            "candidate_id": candidate["candidate_id"],
+            "reason": "candidate_context_unavailable",
+        }])
+
     def test_saved_extractor_candidate_rebuilds_context_when_extractor_disabled(self):
         candidate = make_candidate()
         candidate["state"] = "EXTRACTED"
@@ -2309,6 +2345,49 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted", store, {}, endpoint, Clock(), stage="curate",
             )
         self.assertIn(candidate["candidate_id"], recovered["ready_candidate_ids"], recovered)
+
+    def test_failed_maintenance_step_allows_new_observation_and_extraction(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_id = candidate["source_id"]
+        row = endpoint.snapshot["context"]["sources"][source_id]
+        endpoint.snapshot["sources"] = [row]
+        for page in endpoint.jobs.values():
+            for job in page["jobs"]:
+                for step in job["steps"]:
+                    step["conclusion"] = "failure"
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        fetched, extracted = [], []
+        content = "A new verified observation may proceed without accepting a failed receipt."
+
+        def fetch(source_row, _):
+            fetched.append(source_row["id"])
+            return {
+                "status": "VERIFIED_CHANGED", "complete": True,
+                "normalized_content": content, "final_url": source_row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": source_id}]), \
+                patch.object(knowledge_domains, "observe_source", return_value=[]):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": fetch,
+                 "extract": lambda source_row, *_: extracted.append(source_row["id"]) or {
+                     "status": "CONTINUE", "candidates": [],
+                 }},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(extracted, [source_id])
+        self.assertEqual(result["maintenance_recovery"], [{
+            "source_id": source_id, "statuses": ["FAILED_STEP"],
+        }])
+        self.assertEqual(result["ready_candidate_ids"], [])
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"],
+                         "RECOVERABLE")
 
     def test_maintenance_recovery_outage_never_triggers_new_observation(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

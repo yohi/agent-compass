@@ -1606,8 +1606,13 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(isinstance(steps, list), "receipt_job_steps")
     matching_steps = [step for step in steps
                       if isinstance(step, dict) and step.get("name") == expected_step]
-    _require(len(matching_steps) == 1
-             and matching_steps[0].get("conclusion") == "success", "receipt_step")
+    _require(len(matching_steps) == 1, "receipt_step")
+    if receipt["kind"] == "MAINTENANCE" and matching_steps[0].get("conclusion") in {
+        "failure", "cancelled", "timed_out",
+    }:
+        # Negative execution evidence permits a fresh observation, never adoption.
+        raise ValueError("receipt_step_failed")
+    _require(matching_steps[0].get("conclusion") == "success", "receipt_step")
     try:
         log = endpoint.get_step_log(
             receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
@@ -1794,6 +1799,8 @@ def recover_maintenance_receipt_for_candidate(
 
     authenticated = []
     stale_authenticated = []
+    failed_steps = 0
+    unresolved_matches = 0
     saw_matching = False
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -1806,6 +1813,7 @@ def recover_maintenance_receipt_for_candidate(
             saw_matching = True
             comment_id = comment.get("id") if isinstance(comment, dict) else None
             if type(comment_id) is not int or comment_id <= 0:
+                unresolved_matches += 1
                 continue
             pointer = {
                 "issue_number": issue_number,
@@ -1816,6 +1824,7 @@ def recover_maintenance_receipt_for_candidate(
             }
             evidence = context.get("verified_evidence", value["evidence"])
             if not isinstance(evidence, list):
+                unresolved_matches += 1
                 continue
             bound_context = deepcopy(context)
             bound_context.update({
@@ -1839,6 +1848,9 @@ def recover_maintenance_receipt_for_candidate(
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
+                if str(exc) == "receipt_step_failed":
+                    failed_steps += 1
+                    continue
                 old_master = receipt.get("master_sha")
                 if isinstance(old_master, str) and old_master != authority["master_sha"]:
                     # The attested receipt alone is not independent evidence
@@ -1864,8 +1876,14 @@ def recover_maintenance_receipt_for_candidate(
                     except (ValueError, TypeError, KeyError) as stale_exc:
                         if str(stale_exc).endswith("_unavailable"):
                             return {"status": "UNAVAILABLE"}
+                        if str(stale_exc) == "receipt_step_failed":
+                            failed_steps += 1
+                        else:
+                            unresolved_matches += 1
                     else:
                         stale_authenticated.append(stale)
+                else:
+                    unresolved_matches += 1
                 continue
             observation = {
                 "observation_id": trusted["observation_id"],
@@ -1896,4 +1914,6 @@ def recover_maintenance_receipt_for_candidate(
         }
     if stale_authenticated:
         return {"status": "STALE_MASTER"}
+    if failed_steps and not unresolved_matches:
+        return {"status": "FAILED_STEP"}
     return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}

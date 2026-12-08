@@ -573,6 +573,22 @@ class KnowledgeCuratorTests(unittest.TestCase):
         _, state = self.store.load()
         self.assertEqual(state["candidates"][other["candidate_id"]]["attempts"]["curation"], 1)
 
+    def test_curator_failure_diagnostic_redacts_response_and_credentials(self):
+        from urllib.error import HTTPError
+        self.provider.responses = [
+            HTTPError("https://private.invalid/secret", 429, "secret", None, None),
+            ValueError("private credential"),
+        ]
+        with patch("builtins.print") as output:
+            result = self.run_curate()
+        self.assertEqual(result["reason"], "technical_recovery_exhausted")
+        self.assertEqual(self.provider.calls, 2)
+        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn("code=http_429", messages)
+        self.assertIn("code=validation_error", messages)
+        self.assertNotIn("private", messages)
+        self.assertNotIn("secret", messages)
+
     def test_invalid_response_gets_one_durable_technical_retry(self):
         self.provider.responses = ["not-json", raw_envelope(decision_for(self.candidate))]
         result = self.run_curate()

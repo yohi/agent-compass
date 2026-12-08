@@ -673,15 +673,37 @@ class _FencedProvider:
             return value
 
         def guarded(*args, **kwargs):
+            from knowledge_curator import CuratorProvider
+
+            # The real transport is inaccessible through its public unguarded
+            # method. Preserve injected offline provider behavior.
+            send = self._provider._answer_items_transport \
+                if isinstance(self._provider, CuratorProvider) else value
+            errors = []
+
+            def effect():
+                try:
+                    return send(*args, **kwargs)
+                except Exception as exc:
+                    # Retain the exception only in memory; the fence still
+                    # performs its mandatory post-effect control read.
+                    errors.append(exc)
+                    return None
+
             result = execute_fenced_effect(
                 self._endpoint,
                 expected_epoch=self._expected_epoch,
                 operation="inference",
                 runtime=self._runtime,
-                effect=lambda: value(*args, **kwargs),
+                effect=effect,
             )
-            if result["status"] not in {"COMPLETED", "RECONCILED"}:
-                raise ValueError("live_control_changed_before_inference")
+            if result["status"] != "COMPLETED":
+                raise ValueError(
+                    "live_control_changed_before_inference"
+                    if result["status"] == "DENIED" else "inference_reconcile_required"
+                )
+            if errors:
+                raise errors[0]
             return result.get("value")
 
         return guarded
@@ -999,7 +1021,7 @@ _CURATOR_HOLD_REASONS = frozenset({
     "WAIT_QUOTA", "no_free_curator_route", "prompt_unavailable",
     "candidate_attempt_limit", "technical_recovery_exhausted",
     "receipt_attestation_pending", "attestation_pending", "curator_inputs",
-    "context_invalid", "context_authority_mismatch",
+    "context_invalid", "context_authority_mismatch", "candidate_context_unavailable",
     "candidate_not_validated", "candidate_state_mismatch",
     "pending_operation_reservation_missing",
     "noncuration_candidate_has_reserved_attempt", "receipt_conflict",
@@ -1138,7 +1160,10 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
             evidence_content = snapshot.get("normalized_content")
             locator = evidence["locator"]
             start, end = locator["start"], locator["end"]
-            if not isinstance(evidence_content, str) or end > len(evidence_content):
+            if not isinstance(evidence_content, str) or start < 0 or end <= start \
+                    or end > len(evidence_content) \
+                    or hashlib.sha256(evidence_content.encode("utf-8")).hexdigest() \
+                    != evidence["source_sha256"]:
                 return None
             excerpt = evidence_content[start:end]
             if hashlib.sha256(excerpt.encode("utf-8")).hexdigest() \
@@ -1664,8 +1689,21 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 candidate.get("source_id") for candidate in state["candidates"].values()
                 if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
                 and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
-                and candidate.get("provenance", {}).get("origin") == "gemini-extractor"
+                and candidate.get("type") not in {
+                    "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+                }
             }
+            candidate_context_pending.update(
+                item["source_id"]
+                for candidate in state["candidates"].values()
+                if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
+                and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and candidate.get("type") not in {
+                    "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+                }
+                for item in candidate.get("evidence", [])
+                if isinstance(item, dict) and isinstance(item.get("source_id"), str)
+            )
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
@@ -1757,7 +1795,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         providers, endpoint, control, runtime,
     )
     stale_maintenance_ids = set()
-    for source_id in list(ready_resume_source_ids):
+    for source_id in sorted(ready_resume_source_ids):
         saved = [
             candidate for candidate in work
             if isinstance(candidate, dict)
@@ -1784,7 +1822,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 statuses.append(recovery.get("status") if isinstance(recovery, dict) else None)
             except Exception:
                 statuses.append(None)
-        if saved and all(status == "STALE_MASTER" for status in statuses):
+        result.setdefault("maintenance_recovery", []).append({
+            "source_id": source_id,
+            "statuses": [
+                status if status in (
+                    "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
+                    "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
+                ) else "UNAVAILABLE"
+                for status in statuses
+            ],
+        })
+        if saved and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
     if stage != "curate" and state is not None:
@@ -1992,6 +2040,26 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if observed_context is not None:
                     candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
+
+    if stage != "curate":
+        # Rebuild multi-source bindings after all bounded source observations,
+        # so the outcome does not depend on which required source was fetched first.
+        observed_snapshots = context.get("source_snapshots", {})
+        for saved in work:
+            if saved.get("operation_kind") != "SEMANTIC" or saved.get("state") not in {
+                "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+            }:
+                continue
+            ident = saved["candidate_id"]
+            if _staged_evidence_matches(saved, candidate_contexts.get(ident), context):
+                continue
+            row = source_index.get(saved["source_id"])
+            fetched = observed_snapshots.get(saved["source_id"])
+            if not isinstance(row, dict) or not isinstance(fetched, dict):
+                continue
+            binding = _observed_candidate_context(saved, context, row, fetched, today)
+            if binding is not None:
+                candidate_contexts[ident] = binding
 
     if stage != "curate":
         disabled_reason = providers.get("extractor_disabled_reason")
@@ -2243,6 +2311,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 else None
             )
             if not isinstance(candidate_context, dict):
+                if stage == "curate":
+                    _curator_hold(result, ident, {"reason": "candidate_context_unavailable"})
+                    continue
                 candidate_context = context
             if validated["state"] in {"DISCOVERED", "EXTRACTED"} \
                     and _staged_evidence_matches(validated, candidate_context, context):

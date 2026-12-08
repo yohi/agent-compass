@@ -232,15 +232,22 @@ class CuratorProvider:
         return cls(routes, credentials, endpoint, catalog_check=catalog_check)
 
     def answer_items(self, row, prompt):
+        # Unlike the legacy advisory, this adapter may only send through the
+        # pipeline's live inference fence after its durable reservation.
+        raise ValueError("pipeline_control_required")
+
+    def _answer_items_transport(self, row, prompt):
+        if row not in self.routes:
+            raise ValueError("pipeline_route_unavailable")
         provider = row["provider"]
         key = self.credentials.get(provider)
         if not isinstance(key, str) or not key:
             raise advisory.InvalidAnswer("provider_credential_unavailable")
-        data = advisory.http_json(
+        data = advisory._prepare_http_json(
             advisory.ENDPOINTS[provider] + "/chat/completions",
             key,
             curator_payload_for(row, prompt),
-        )
+        )()
         try:
             if not isinstance(data, dict) or len(data["choices"]) != 1:
                 raise advisory.InvalidAnswer("response_shape")
@@ -551,17 +558,30 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
     store.commit(head, state)
     candidate = deepcopy(state_candidate)
 
+    failure_stage = "transport"
     try:
         sent_at = clock()
         remaining_spacing = 15 - (sent_at.timestamp() - request_window_started)
         if remaining_spacing > 0:
             time.sleep(remaining_spacing)
+        failure_stage = "transport"
         raw = _answer_with_spacing(provider, route, prompt)
+        failure_stage = "decision"
         if isinstance(raw, dict):
             raw = canonical(raw).decode("utf-8")
         decisions = parse_decisions(raw, [candidate])
         decision = decisions[0]
-    except Exception:
+    except Exception as exc:
+        code = advisory.diagnostic(exc)
+        if isinstance(exc, ValueError) and exc.args in (
+            ("pipeline_control_required",), ("pipeline_route_unavailable",),
+            ("live_control_changed_before_inference",), ("inference_reconcile_required",),
+        ):
+            code = exc.args[0]
+        # No request/response content, exception messages, URLs or credentials.
+        print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "
+              f"{candidate['candidate_id']} {reservation['reservation_id']} "
+              f"stage={failure_stage} code={code}", flush=True)
         if not technical_retry and candidate["attempts"]["recovery"] == 0 \
                 and candidate["attempts"]["curation"] < 4:
             return _infer_one(
