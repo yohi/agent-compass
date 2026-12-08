@@ -386,6 +386,49 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             ],
         )
 
+    def test_extraction_work_tree_round_trip_uses_real_github_adapter(self):
+        parent, tree_sha, commit_sha = "a" * 40, "b" * 40, "c" * 40
+        state = knowledge_state.empty_state()
+        ident = knowledge_state.register_extraction_work(
+            state, "fixture", "d" * 64, 0, 20, "classify",
+        )
+        work_path = f"state/extraction_work/{ident}.json"
+        files = knowledge_state.GitStateBackend.files_for(state)
+        responses = {
+            f"repos/yohi/agent-compass/git/commits/{parent}": {"tree": {"sha": "e" * 40}},
+            "repos/yohi/agent-compass/git/trees": {"sha": tree_sha},
+            "repos/yohi/agent-compass/git/commits": {
+                "sha": commit_sha, "tree": {"sha": tree_sha}, "parents": [{"sha": parent}],
+            },
+            f"repos/yohi/agent-compass/git/commits/{commit_sha}": {"tree": {"sha": tree_sha}},
+        }
+        entries = [
+            {"path": path, "mode": "040000", "type": "tree", "sha": "1" * 40}
+            for path in ("state", "state/extraction_work")
+        ]
+        for index, (path, content) in enumerate(sorted(files.items())):
+            sha = f"{index + 2:040x}"
+            entries.append({"path": path, "mode": "100644", "type": "blob", "sha": sha})
+            responses[f"repos/yohi/agent-compass/git/blobs/{sha}"] = {
+                "sha": sha, "encoding": "base64", "size": len(content),
+                "content": base64.b64encode(content).decode("ascii"),
+            }
+        responses[f"repos/yohi/agent-compass/git/trees/{tree_sha}?recursive=1"] = {
+            "truncated": False, "tree": entries,
+        }
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertIn(work_path, files)
+        self.assertEqual(endpoint.create_commit(parent, files), commit_sha)
+        self.assertEqual(endpoint.get_tree(commit_sha), files)
+        self.assertEqual(knowledge_state.GitStateBackend._state_from_tree(files), state)
+        with self.assertRaisesRegex(ValueError, "github_state_files"):
+            endpoint.create_commit(parent, {"state/extraction_work/unsafe.json": b"{}"})
+        entries.append({"path": "state/untrusted", "mode": "040000",
+                        "type": "tree", "sha": "2" * 40})
+        with self.assertRaisesRegex(ValueError, "github_state_tree_path"):
+            endpoint.get_tree(commit_sha)
+
     def test_missing_trusted_receipt_ids_disable_receipt_authority_without_api_calls(self):
         endpoint_type = self.require_endpoint()
         api = RecordingAPI({})
@@ -1151,6 +1194,16 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "following_context": "",
             "excerpt_truncated": False,
         }]
+        invalid_candidate = json.loads(json.dumps(candidate))
+        invalid_candidate["candidate_id"] = "f" * 64
+        invalid_binding = json.loads(json.dumps(binding))
+        invalid_binding["candidate_revision_digest"] = revision_digest(invalid_candidate)
+        invalid_binding["source_context"][0]["excerpt"] = "incorrect"
+        expanded_binding = json.loads(json.dumps(binding))
+        for index in range(40):
+            expanded_binding["source_snapshots"][f"unrelated-{index}"] = next(
+                iter(binding["source_snapshots"].values())
+            )
         runtime = {"run_id": 101, "run_attempt": 2}
         endpoint = mock.Mock()
         endpoint.root = None
@@ -1159,7 +1212,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         store = mock.Mock()
         store.load.return_value = (
             "a" * 40,
-            {"candidates": {candidate["candidate_id"]: candidate}},
+            {"candidates": {
+                candidate["candidate_id"]: candidate,
+                invalid_candidate["candidate_id"]: invalid_candidate,
+            }},
         )
         pipeline_result = {"status": "MAINTENANCE_STAGED"}
         environment = {
@@ -1181,7 +1237,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 endpoint._pipeline_context = {
                     **base_context,
                     "candidate_contexts": {
-                        candidate["candidate_id"]: binding,
+                        candidate["candidate_id"]: expanded_binding,
+                        invalid_candidate["candidate_id"]: invalid_binding,
                     },
                 }
                 self.assertEqual(kwargs.get("stage"), "maintenance")
@@ -1210,6 +1267,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
             self.assertEqual(result, 0, output.getvalue())
             self.assertEqual(json.loads(output.getvalue()), pipeline_result)
+            self.assertEqual(pipeline_result["handoff_holds"], [{
+                "candidate_id": invalid_candidate["candidate_id"],
+                "reason": "handoff_candidate_excerpt",
+            }])
             handoff_path = (
                 runner_temp / "agent-compass-knowledge-101-2.json"
             )
@@ -1220,6 +1281,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 restored.get(candidate["candidate_id"]),
                 binding,
             )
+            self.assertNotIn(invalid_candidate["candidate_id"], restored)
 
     def test_candidate_handoff_is_temp_scoped_and_bound_to_exact_run(self):
         path_for = getattr(
@@ -1298,6 +1360,31 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 restored[candidate["candidate_id"]]["source_context"],
                 binding["source_context"],
             )
+            expanded = json.loads(json.dumps(binding))
+            for index in range(40):
+                expanded["source_snapshots"][f"unrelated-{index}"] = next(
+                    iter(binding["source_snapshots"].values())
+                )
+            with self.assertRaisesRegex(ValueError, "handoff_candidate_snapshots"):
+                knowledge_github._validate_handoff_binding(
+                    candidate["candidate_id"], expanded, context,
+                )
+            scoped = knowledge_github._scope_handoff_binding(candidate, expanded)
+            self.assertEqual(set(scoped["source_snapshots"]), {
+                item["source_id"] for item in candidate["evidence"]
+            })
+            self.assertEqual(scoped["verified_evidence"], binding["verified_evidence"])
+            self.assertEqual(scoped["source_snapshots"], binding["source_snapshots"])
+            knowledge_github._validate_handoff_binding(
+                candidate["candidate_id"], scoped, context,
+            )
+            self.assertEqual(knowledge_github._adapter_error_code(
+                ValueError("handoff_candidate_snapshots")
+            ), "HANDOFF_CANDIDATE_SNAPSHOTS")
+            self.assertEqual(knowledge_github._adapter_error_code(
+                ValueError("arbitrary provider secret")
+            ), "VALUE_ERROR")
+
             oversized = json.loads(json.dumps(payload))
             oversized["candidate_contexts"] = {
                 "0" * 64: {**binding, "padding": "x" * 16000},

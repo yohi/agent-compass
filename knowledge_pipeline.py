@@ -1993,6 +1993,20 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
 
+    if stage != "curate":
+        disabled_reason = providers.get("extractor_disabled_reason")
+        if not isinstance(disabled_reason, str) or disabled_reason not in {
+            "configuration_unavailable", "pr_event", "free_tier_unconfirmed",
+            "credential_unavailable",
+        }:
+            disabled_reason = "adapter_unavailable"
+        result["extractor"] = (
+            {"status": "HELD", "reason": "quota_reconciliation_required"}
+            if quota_unknown else
+            {"status": "DISABLED", "reason": disabled_reason}
+            if not callable(extractor) else
+            {"status": "NOT_SELECTED", "reason": "no_eligible_verified_source"}
+        )
     if stage != "curate" and not quota_unknown and callable(extractor):
         progress_rows = state.get("extraction_progress", {}) \
             if isinstance(state, dict) else {}
@@ -2027,6 +2041,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     store, endpoint, runtime, control["epoch"], _now_utc(clock),
                     lambda: _now_utc(clock),
                 )
+                status = extraction.get("status") if isinstance(extraction, dict) else None
+                result["extractor"] = {
+                    "source_id": selected["source_id"],
+                    "status": status if isinstance(status, str) and status in {
+                        "DISABLED", "HELD", "COMPLETE", "FAILED", "WAIT_QUOTA", "CONTINUE",
+                    } else "UNKNOWN",
+                }
                 extracted = extraction.get("candidates", []) if isinstance(extraction, dict) else []
                 if not isinstance(extracted, list):
                     raise ValueError("extractor_result")
@@ -2049,6 +2070,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                         work.append(checked)
                         persisted_work_ids.add(checked["candidate_id"])
             except Exception:
+                result["extractor"] = {
+                    "source_id": selected["source_id"], "status": "FAILED",
+                    "reason": "extraction_failed",
+                }
                 result["exceptions"].append({"source_id": selected["source_id"],
                                              "reason": "extraction_failed"})
                 try:
