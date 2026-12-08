@@ -61,6 +61,8 @@ def _adapter_error_code(exc):
         "handoff_identity", "handoff_candidates", "handoff_write_failed",
     }:
         return str(exc).upper()
+    if isinstance(exc, GitHubAPIError):
+        return "GITHUB_API_ERROR"
     for kind, code in _ADAPTER_ERROR_CODES:
         if isinstance(exc, kind):
             return code
@@ -68,9 +70,49 @@ def _adapter_error_code(exc):
 
 
 class GitHubAPIError(RuntimeError):
-    def __init__(self, status=None):
+    def __init__(self, status=None, *, rate_limit_remaining=None, rate_limit_reset=None,
+                 retry_after=None, rate_limited=False):
         super().__init__("github_api_unavailable")
         self.status = status
+        self.rate_limit_remaining = rate_limit_remaining
+        self.rate_limit_reset = rate_limit_reset
+        self.retry_after = retry_after
+        self.rate_limited = rate_limited
+
+    def diagnostic(self):
+        # Never include response bodies, request paths, headers or exception text.
+        result = {}
+        if type(self.status) is int and 100 <= self.status <= 599:
+            result["http_status"] = self.status
+        for field in ("rate_limit_remaining", "rate_limit_reset", "retry_after"):
+            value = getattr(self, field)
+            if type(value) is int and 0 <= value <= 2**63 - 1:
+                result[field] = value
+        if self.rate_limited is True:
+            result["rate_limited"] = True
+        return result
+
+
+def _split_github_api_headers(output):
+    """Split gh api --include output; trust only bounded numeric diagnostics."""
+    match = re.match(r"HTTP/[^\s]+ ([0-9]{3})[^\r\n]*\r?\n", output or "")
+    if not match:
+        return None, {}, output
+    parts = re.split(r"\r?\n\r?\n", output, maxsplit=1)
+    if len(parts) != 2:
+        return int(match.group(1)), {}, ""
+    values = {}
+    names = {
+        "x-ratelimit-remaining": "rate_limit_remaining",
+        "x-ratelimit-reset": "rate_limit_reset",
+        "retry-after": "retry_after",
+    }
+    for line in parts[0].splitlines()[1:]:
+        key, sep, value = line.partition(":")
+        value = value.strip()
+        if sep and key.lower() in names and re.fullmatch(r"[0-9]{1,18}", value):
+            values[names[key.lower()]] = int(value)
+    return int(match.group(1)), values, parts[1]
 
 
 class _SingleHttpsRedirect(HTTPRedirectHandler):
@@ -983,6 +1025,9 @@ class GitHubPipelineEndpoint:
         self._validation_authorities = {}
         self._pending_effect = None
         self._publication_manifests = {}
+        # Immutable verified bytes from the last fully read state tree only.
+        # Never cache the ref, commit/tree responses, control, or receipt evidence.
+        self._state_blob_cache = {}
         self._control = knowledge_pipeline.GitHubControlEndpoint(
             gh=self._control_get,
         )
@@ -990,6 +1035,10 @@ class GitHubPipelineEndpoint:
     @staticmethod
     def _default_api(method, path, payload=None):
         command = ["gh", "api", "--method", method, path]
+        # Capture quota headers for Git data reads without an extra API request.
+        include_headers = method == "GET" and path.startswith(f"repos/{REPOSITORY}/git/")
+        if include_headers:
+            command.append("--include")
         input_data = None
         if payload is not None:
             command.extend(["--input", "-"])
@@ -1006,13 +1055,27 @@ class GitHubPipelineEndpoint:
             )
         except subprocess.CalledProcessError as exc:
             match = re.search(r"\bHTTP\s+([0-9]{3})\b", exc.stderr or "")
-            raise GitHubAPIError(int(match.group(1)) if match else None) from None
+            header_status, limits, _ = _split_github_api_headers(exc.stdout or "")
+            status = int(match.group(1)) if match else header_status
+            rate_limited = (
+                status == 429
+                or (status == 403 and (
+                    limits.get("rate_limit_remaining") == 0
+                    or "rate limit" in (exc.stderr or "").lower()
+                ))
+            )
+            raise GitHubAPIError(status, rate_limited=rate_limited, **limits) from None
         except (OSError, subprocess.SubprocessError):
             raise GitHubAPIError() from None
-        if not result.stdout.strip():
+        output = result.stdout
+        if include_headers:
+            status, limits, output = _split_github_api_headers(output)
+            if status is None or not 200 <= status < 300:
+                raise GitHubAPIError(status, **limits)
+        if not output.strip():
             return None
         try:
-            return json.loads(result.stdout, object_pairs_hook=_strict_object)
+            return json.loads(output, object_pairs_hook=_strict_object)
         except (json.JSONDecodeError, TypeError, ValueError):
             raise GitHubAPIError() from None
 
@@ -3283,6 +3346,7 @@ class GitHubPipelineEndpoint:
         if len(entries) > knowledge_state.MAX_STATE_ITEMS * 4 + 6:
             raise ValueError("github_state_tree_items")
         files = {}
+        next_cache = {}
         total = 0
         for entry in entries:
             if not isinstance(entry, dict):
@@ -3299,21 +3363,32 @@ class GitHubPipelineEndpoint:
                     or entry.get("mode") != "100644":
                 raise ValueError("github_state_tree_path")
             blob_sha = self._checked_sha(entry.get("sha"), "github_state_blob_sha")
-            blob = self._request(
-                "GET", f"repos/{REPOSITORY}/git/blobs/{blob_sha}",
-            )
-            if not isinstance(blob, dict) or blob.get("sha") != blob_sha \
-                    or blob.get("encoding") != "base64" \
-                    or not isinstance(blob.get("content"), str):
-                raise ValueError("github_state_blob")
-            try:
-                content = base64.b64decode(
-                    blob["content"].replace("\n", "").replace("\r", ""),
-                    validate=True,
+            content = next_cache.get(blob_sha)
+            if content is None:
+                content = self._state_blob_cache.get(blob_sha)
+            if content is None:
+                blob = self._request(
+                    "GET", f"repos/{REPOSITORY}/git/blobs/{blob_sha}",
                 )
-            except (ValueError, base64.binascii.Error):
-                raise ValueError("github_state_blob_encoding") from None
-            if type(blob.get("size")) is not int or blob["size"] != len(content):
+                if not isinstance(blob, dict) or blob.get("sha") != blob_sha \
+                        or blob.get("encoding") != "base64" \
+                        or not isinstance(blob.get("content"), str):
+                    raise ValueError("github_state_blob")
+                try:
+                    content = base64.b64decode(
+                        blob["content"].replace("\n", "").replace("\r", ""),
+                        validate=True,
+                    )
+                except (ValueError, base64.binascii.Error):
+                    raise ValueError("github_state_blob_encoding") from None
+                if type(blob.get("size")) is not int or blob["size"] != len(content):
+                    raise ValueError("github_state_blob_size")
+                header = f"blob {len(content)}\0".encode("ascii")
+                if hashlib.sha1(header + content, usedforsecurity=False).hexdigest() != blob_sha:
+                    raise ValueError("github_state_blob_digest")
+            if "size" in entry and (
+                type(entry["size"]) is not int or entry["size"] != len(content)
+            ):
                 raise ValueError("github_state_blob_size")
             total += len(content)
             if total > knowledge_state.MAX_STATE_BYTES:
@@ -3321,6 +3396,10 @@ class GitHubPipelineEndpoint:
             if path in files:
                 raise ValueError("github_state_tree_duplicate")
             files[path] = content
+            next_cache[blob_sha] = content
+        # Replace rather than accumulate historical blobs. Failed reads never
+        # populate the cache, and each tree still enforces all size/path limits.
+        self._state_blob_cache = next_cache
         return files
 
     def create_commit(self, parent, files):
@@ -3692,6 +3771,8 @@ def main(argv=None):
             "error_code": _adapter_error_code(exc),
             "exception_type": type(exc).__name__,
         }
+        if isinstance(exc, GitHubAPIError):
+            diagnostic.update(exc.diagnostic())
         run_id = _positive_env_int(environment, "GITHUB_RUN_ID")
         run_attempt = _positive_env_int(environment, "GITHUB_RUN_ATTEMPT")
         if run_id is not None and run_attempt is not None:
