@@ -776,6 +776,47 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
         self.assertEqual(calls, ["pending"])
 
+    def test_pending_extraction_resume_is_selected_for_extraction(self):
+        resume = source("a-resume")
+        resume.update(verification_state="ACTIVE", content_sha256="a" * 64,
+                      inspected="2026-12-04", expires="2027-03-01",
+                      last_attempt_at="2026-12-04T01:00:00Z")
+        due = source("z-due")
+        endpoint = PipelineEndpoint(sources=[resume, due])
+        endpoint.snapshot["context"]["sources"] = {
+            row["id"]: row for row in (resume, due)
+        }
+        store = CountingStore()
+        head, state = store.load()
+        knowledge_state.begin_extraction(state, "a-resume", "a" * 64)
+        store.commit(head, state)
+        selected = []
+        content = "Agents can verify changes."
+
+        def fetch(row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(knowledge_domains, "observe_source", return_value=[]):
+            knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: selected.append(row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertEqual(selected, ["a-resume"])
+
     def test_extraction_source_selection_rotates_without_changing_fetch_count(self):
         rows = [source("fixture-a"), source("fixture-b")]
         endpoint = PipelineEndpoint(sources=rows)

@@ -1814,9 +1814,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if selected["source_id"] in source_index
         and selected["source_id"] not in ready_resume_source_ids
     })
-    extraction_pick = extraction_ids[
-        date.fromisoformat(today).toordinal() % len(extraction_ids)
-    ] if extraction_ids else None
+    extraction_resume_pick = next((
+        selected["source_id"] for selected in due
+        if selected.get("reason") == "extraction_resume"
+        and selected["source_id"] in extraction_ids
+    ), None)
+    extraction_pick = extraction_resume_pick or (
+        extraction_ids[
+            date.fromisoformat(today).toordinal() % len(extraction_ids)
+        ] if extraction_ids else None
+    )
     for selected in due:
         if selected["source_id"] in ready_resume_source_ids:
             # A durable READY maintenance candidate is replayed from its
