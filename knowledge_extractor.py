@@ -2,7 +2,7 @@
 
 import hashlib
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
 
@@ -304,7 +304,8 @@ def extract_observation(store, endpoint, runtime, epoch, source, content, target
                 failure = failed_state["extraction_progress"][source["id"]]["failure"]
                 if failure["reservation_id"] == reservation_id and failure["count"] == 1:
                     (wait if callable(wait) else time.sleep)(30)
-                    retry_at = _completion_time(clock, completed_at)
+                    retry_at = _completion_time(clock, completed_at) if callable(clock) \
+                        else completed_at + timedelta(seconds=30)
                     if retry_at.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat() == day:
                         return extract_observation(
                             store, endpoint, runtime, epoch, source, content, targets,

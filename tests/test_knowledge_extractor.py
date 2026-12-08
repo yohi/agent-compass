@@ -1,5 +1,5 @@
 import copy
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from datetime import timedelta
 import hashlib
 import unittest
@@ -404,6 +404,41 @@ class ExtractorReservationTests(unittest.TestCase):
                  for item in reservations}),
             1,
         )
+
+    def test_503_retry_without_clock_uses_elapsed_wait_time(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        now = datetime(2026, 12, 4, 12, tzinfo=UTC)
+        outcomes = iter([{"decision": "analyze", "reason": "fixture"}, 503, {"proposals": []}])
+        sends = []
+        waits = []
+
+        def prepared(*_):
+            def send():
+                sends.append(True)
+                value = next(outcomes)
+                if value == 503:
+                    raise HTTPError("https://example.invalid", 503, "fixture", {}, None)
+                return value
+            return send
+
+        with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
+            knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
+            )
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
+                targets, {}, "b" * 64, "synthetic-key", True, self.config,
+                now + timedelta(seconds=15),
+                wait=waits.append,
+            )
+
+        self.assertEqual(waits, [30])
+        self.assertEqual(len(sends), 3)
+        self.assertEqual(result["status"], "COMPLETE")
 
     def test_live_pacific_day_rollover_before_send_does_not_refund_reservation(self):
         source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
