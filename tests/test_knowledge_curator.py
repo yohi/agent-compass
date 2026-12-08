@@ -592,6 +592,39 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertNotIn("private", messages)
         self.assertNotIn("secret", messages)
 
+    def test_deterministic_pipeline_refusals_are_held_without_retry(self):
+        reasons = (
+            "pipeline_control_required",
+            "pipeline_route_unavailable",
+            "live_control_changed_before_inference",
+            "inference_reconcile_required",
+        )
+        for index, reason in enumerate(reasons):
+            with self.subTest(reason=reason):
+                state = empty_state()
+                state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+                    self.candidate,
+                )
+                self.store = InMemoryStore(state)
+                self.provider.calls = 0
+                self.provider.responses = [ValueError(reason)]
+
+                result = self.run_curate(run_id=960 + index * 2)
+
+                self.assertEqual(result["state"], "RECOVERABLE")
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(self.provider.calls, 1)
+                _, state = self.store.load()
+                self.assertEqual(len(state["attempts"]), 1)
+                self.assertEqual(
+                    state["candidates"][self.candidate["candidate_id"]]["state"],
+                    "RECOVERABLE",
+                )
+                self.assertEqual(
+                    state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"],
+                    0,
+                )
+
     def test_invalid_response_gets_one_durable_technical_retry(self):
         self.provider.responses = ["not-json", raw_envelope(decision_for(self.candidate))]
         result = self.run_curate()

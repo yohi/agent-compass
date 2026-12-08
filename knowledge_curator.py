@@ -593,12 +593,20 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
               f"code={reason}", flush=True)
         return _result(candidate, "RECOVERABLE", reason)
     except Exception as exc:
-        code = advisory.diagnostic(exc)
-        if isinstance(exc, ValueError) and exc.args in (
-            ("pipeline_control_required",), ("pipeline_route_unavailable",),
-            ("live_control_changed_before_inference",), ("inference_reconcile_required",),
-        ):
+        refusal_codes = {
+            "pipeline_control_required",
+            "pipeline_route_unavailable",
+            "live_control_changed_before_inference",
+            "inference_reconcile_required",
+        }
+        if isinstance(exc, ValueError) and len(exc.args) == 1 \
+                and exc.args[0] in refusal_codes:
             code = exc.args[0]
+            print("KNOWLEDGE_CURATOR_INFERENCE_HELD "
+                  f"{candidate['candidate_id']} {reservation['reservation_id']} "
+                  f"code={code}", flush=True)
+            return _result(candidate, "RECOVERABLE", code)
+        code = advisory.diagnostic(exc)
         # No request/response content, exception messages, URLs or credentials.
         print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "
               f"{candidate['candidate_id']} {reservation['reservation_id']} "
