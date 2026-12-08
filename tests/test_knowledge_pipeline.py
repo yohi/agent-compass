@@ -730,6 +730,52 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(received[0][0]["state"], "VALIDATED")
         self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
 
+    def test_extracted_candidate_contexts_are_not_partially_committed(self):
+        row = source("fixture")
+        endpoint = PipelineEndpoint(sources=[row])
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        endpoint.snapshot["context"]["sources"] = {"fixture": row}
+        content = "Agents can verify changes."
+        fingerprint = hashlib.sha256(content.encode()).hexdigest()
+        candidates = []
+        for label in ("first", "unpersisted", "last"):
+            candidate = make_candidate(
+                source_id="fixture", source_text=content, en=f"Use {label} guidance.",
+            )
+            candidate["state"] = "EXTRACTED"
+            candidate["provenance"]["origin"] = "gemini-extractor"
+            candidates.append(candidate)
+
+        store = CountingStore()
+
+        def extract(*_):
+            head, state = store.load()
+            for candidate in (candidates[0], candidates[2]):
+                state["candidates"][candidate["candidate_id"]] = candidate
+            store.commit(head, state)
+            return {"candidates": candidates}
+
+        fetch = lambda *_: {
+            "complete": True, "normalized_content": content,
+            "final_url": row["url"], "sha256": fingerprint,
+        }
+        with patch.object(knowledge_domains, "observe_source", return_value=[]):
+            result = knowledge_pipeline.run(
+                "assisted", store, {"fetch_source": fetch, "extract": extract},
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        bound_ids = set(
+            endpoint.snapshot["context"].get("candidate_contexts", {}),
+        )
+        valid_ids = {
+            candidates[0]["candidate_id"], candidates[2]["candidate_id"],
+        }
+        self.assertIn("extraction_failed", {
+            item["reason"] for item in result["exceptions"]
+        })
+        self.assertIn(bound_ids, (set(), valid_ids))
+
     def test_extractor_receives_verified_maintenance_fetch_without_second_fetch(self):
         row = source("fixture")
         endpoint = PipelineEndpoint(sources=[row])

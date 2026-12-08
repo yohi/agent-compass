@@ -2029,6 +2029,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if not isinstance(extracted, list):
                     raise ValueError("extractor_result")
                 _, saved_state = store.load()
+                staged_extracted = []
                 for candidate in extracted:
                     checked = validate_candidate(candidate)
                     stored = saved_state["candidates"].get(checked["candidate_id"])
@@ -2039,6 +2040,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     )
                     if binding is None:
                         raise ValueError("extractor_evidence_invalid")
+                    staged_extracted.append((checked, binding))
+                for checked, binding in staged_extracted:
                     candidate_contexts[checked["candidate_id"]] = binding
                     if checked["candidate_id"] not in persisted_work_ids:
                         work.append(checked)
