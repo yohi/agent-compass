@@ -208,6 +208,7 @@ the separate stop/drain/reconcile sequence and the
 
 | Workflow | Scheduled time / trigger |
 | --- | --- |
+| [Publish knowledge portal](.github/workflows/pages.yml) | 12:17 daily; master pushes/manual dispatch |
 | [Monitor official guidance](.github/workflows/monitor.yml) | 12:17 daily |
 | [Maintain knowledge candidates](.github/workflows/maintenance.yml) | 12:47 daily |
 | [Verify public portal](.github/workflows/portal-health.yml) | 13:23 daily; deployment-triggered/manual checks |
