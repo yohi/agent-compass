@@ -1821,22 +1821,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     extractor = providers.get("extract")
     source_index = {row["id"]: row for row in sources if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
-    extraction_ids = sorted({
-        selected["source_id"] for selected in due
-        if selected["source_id"] in source_index
-        and selected["source_id"] not in ready_resume_source_ids
-        and selected.get("reason") != "candidate_context_resume"
-    })
-    extraction_resume_pick = next((
-        selected["source_id"] for selected in due
-        if selected.get("reason") == "extraction_resume"
-        and selected["source_id"] in extraction_ids
-    ), None)
-    extraction_pick = extraction_resume_pick or (
-        extraction_ids[
-            date.fromisoformat(today).toordinal() % len(extraction_ids)
-        ] if extraction_ids else None
-    )
+    extraction_fetches = []
     for selected in due:
         if selected["source_id"] in ready_resume_source_ids:
             # A durable READY maintenance candidate is replayed from its
@@ -1877,35 +1862,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     binding = _observed_candidate_context(saved, context, source_row, fetched, today)
                     if binding is not None:
                         candidate_contexts[saved["candidate_id"]] = binding
-            if stage != "curate" and not quota_unknown and callable(extractor) \
-                    and source_row["id"] == extraction_pick:
-                try:
-                    extraction = extractor(
-                        deepcopy(source_row), fetched["normalized_content"], context,
-                        store, endpoint, runtime, control["epoch"], _now_utc(clock),
-                        lambda: _now_utc(clock),
-                    )
-                    extracted = extraction.get("candidates", []) if isinstance(extraction, dict) else []
-                    if not isinstance(extracted, list):
-                        raise ValueError("extractor_result")
-                    _, saved_state = store.load()
-                    for candidate in extracted:
-                        checked = validate_candidate(candidate)
-                        stored = saved_state["candidates"].get(checked["candidate_id"])
-                        if not isinstance(stored, dict) or revision_digest(stored) != revision_digest(checked):
-                            raise ValueError("extractor_candidate_not_persisted")
-                        binding = _observed_candidate_context(
-                            checked, context, source_row, fetched, today,
-                        )
-                        if binding is None:
-                            raise ValueError("extractor_evidence_invalid")
-                        candidate_contexts[checked["candidate_id"]] = binding
-                        if checked["candidate_id"] not in persisted_work_ids:
-                            work.append(checked)
-                            persisted_work_ids.add(checked["candidate_id"])
-                except Exception:
-                    result["exceptions"].append({"source_id": source_row["id"],
-                                                 "reason": "extraction_failed"})
+            if selected.get("reason") != "candidate_context_resume":
+                extraction_fetches.append((
+                    selected, deepcopy(source_row), deepcopy(fetched),
+                ))
         for item in items:
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids \
@@ -2031,6 +1991,61 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if observed_context is not None:
                     candidate_contexts[candidate["candidate_id"]] = observed_context
                 work.append(candidate)
+
+    if stage != "curate" and not quota_unknown and callable(extractor):
+        progress_rows = state.get("extraction_progress", {}) \
+            if isinstance(state, dict) else {}
+        extraction_eligible = [
+            item for item in extraction_fetches
+            if item[0]["source_id"] not in ready_resume_source_ids
+            and not (
+                isinstance(progress_rows.get(item[0]["source_id"]), dict)
+                and progress_rows[item[0]["source_id"]].get("status") == "COMPLETE"
+                and progress_rows[item[0]["source_id"]].get("source_sha256")
+                == item[2].get("sha256")
+            )
+        ]
+        extraction_eligible.sort(key=lambda item: item[0]["source_id"])
+        extraction_resume_pick = next((
+            item for item in extraction_eligible
+            if item[0].get("reason") == "extraction_resume"
+            and isinstance(progress_rows.get(item[0]["source_id"]), dict)
+            and progress_rows[item[0]["source_id"]].get("status") == "PENDING"
+        ), None)
+        extraction_pick = extraction_resume_pick or (
+            extraction_eligible[
+                date.fromisoformat(today).toordinal() % len(extraction_eligible)
+            ] if extraction_eligible else None
+        )
+        if extraction_pick is not None:
+            selected, source_row, fetched = extraction_pick
+            try:
+                extraction = extractor(
+                    deepcopy(source_row), fetched["normalized_content"], context,
+                    store, endpoint, runtime, control["epoch"], _now_utc(clock),
+                    lambda: _now_utc(clock),
+                )
+                extracted = extraction.get("candidates", []) if isinstance(extraction, dict) else []
+                if not isinstance(extracted, list):
+                    raise ValueError("extractor_result")
+                _, saved_state = store.load()
+                for candidate in extracted:
+                    checked = validate_candidate(candidate)
+                    stored = saved_state["candidates"].get(checked["candidate_id"])
+                    if not isinstance(stored, dict) or revision_digest(stored) != revision_digest(checked):
+                        raise ValueError("extractor_candidate_not_persisted")
+                    binding = _observed_candidate_context(
+                        checked, context, source_row, fetched, today,
+                    )
+                    if binding is None:
+                        raise ValueError("extractor_evidence_invalid")
+                    candidate_contexts[checked["candidate_id"]] = binding
+                    if checked["candidate_id"] not in persisted_work_ids:
+                        work.append(checked)
+                        persisted_work_ids.add(checked["candidate_id"])
+            except Exception:
+                result["exceptions"].append({"source_id": selected["source_id"],
+                                             "reason": "extraction_failed"})
 
     for candidate in work:
         if not isinstance(candidate, dict) \
