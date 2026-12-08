@@ -846,11 +846,12 @@ class KnowledgePipelineTests(unittest.TestCase):
             observed.append(args)
             return {"status": "COMPLETE", "candidates": []}
         with patch.object(knowledge_domains, "observe_source", return_value=[]):
-            knowledge_pipeline.run(
+            result = knowledge_pipeline.run(
                 "assisted", CountingStore(),
                 {"fetch_source": fetch, "extract": extract}, endpoint, Clock(),
                 stage="maintenance",
             )
+        self.assertEqual(result["extractor"], {"source_id": "fixture", "status": "COMPLETE"})
         self.assertEqual(calls, ["fetch"])
         self.assertEqual(len(observed), 1)
         self.assertEqual(observed[0][0]["id"], "fixture")

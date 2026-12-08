@@ -32,10 +32,11 @@ REPOSITORY = knowledge_pipeline.REPOSITORY
 _GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 _BRANCH = re.compile(r"[A-Za-z0-9._/-]{1,200}\Z")
 _STATE_PATH = re.compile(
-    r"state/(?:meta\.json|(?:candidates|attempts|batches)/[0-9a-f]{64}\.json)\Z",
+    r"state/(?:meta\.json|(?:candidates|attempts|batches|extraction_work)/[0-9a-f]{64}\.json)\Z",
 )
 _STATE_DIRECTORIES = frozenset({
     "state", "state/candidates", "state/attempts", "state/batches",
+    "state/extraction_work",
 })
 _RECEIPT_MARKER = "<!-- agent-compass-knowledge-receipt-v1\n"
 _BOT_LOGIN = "github-actions[bot]"
@@ -55,6 +56,11 @@ _ADAPTER_ERROR_CODES = (
 
 def _adapter_error_code(exc):
     """Map an exception to a fixed code without exposing its message or data."""
+    if type(exc) is ValueError and str(exc) in _HANDOFF_BINDING_ERRORS | {
+        "handoff_file", "handoff_size", "handoff_unavailable", "handoff_shape",
+        "handoff_identity", "handoff_candidates", "handoff_write_failed",
+    }:
+        return str(exc).upper()
     for kind, code in _ADAPTER_ERROR_CODES:
         if isinstance(exc, kind):
             return code
@@ -129,8 +135,8 @@ def _candidate_handoff_path(env, root):
     return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
 
 
-def _fit_handoff_payload(payload):
-    """Keep independently fitting candidates; never truncate source documents."""
+def _fit_handoff_payload(payload, expansion_snapshots=None):
+    """Fit every mandatory binding before spending capacity on optional evidence."""
     contexts = payload["candidate_contexts"]
     fitted = {**payload, "candidate_contexts": {}}
     if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
@@ -145,6 +151,37 @@ def _fit_handoff_payload(payload):
             size = _HANDOFF_MAX_BYTES + 1
         if size > _HANDOFF_MAX_BYTES:
             del fitted["candidate_contexts"][candidate_id]
+    # Keep the optional pool out of the serialized envelope. Only selected
+    # complete snapshots enter the existing map, without changing the schema.
+    remaining = _HANDOFF_MAX_BYTES - (
+        len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1
+    )
+    for candidate_id, binding in sorted(fitted["candidate_contexts"].items()):
+        optional = (expansion_snapshots or {}).get(candidate_id, {})
+        if not optional:
+            continue
+        snapshots = dict(binding["source_snapshots"])
+        fitted["candidate_contexts"][candidate_id] = {
+            **binding, "source_snapshots": snapshots,
+        }
+        for source_id in sorted(optional):
+            if len(snapshots) >= 32:
+                break
+            if source_id in snapshots:
+                continue
+            snapshot = optional[source_id]
+            # Compact canonical JSON: a new map entry adds its encoded key,
+            # value and, for a nonempty map, one comma. No document is trimmed.
+            try:
+                cost = len(canonical(
+                    {source_id: snapshot}, max_text_chars=compass.MAX_BYTES,
+                )) - 2 + bool(snapshots)
+            except (TypeError, ValueError, UnicodeError):
+                continue
+            if cost > remaining:
+                continue
+            snapshots[source_id] = snapshot
+            remaining -= cost
     return fitted
 
 
@@ -174,6 +211,202 @@ def _write_candidate_handoff(path, payload):
             except OSError:
                 pass
         raise ValueError("handoff_write_failed") from None
+
+
+_HANDOFF_BINDING_ERRORS = frozenset({
+    "handoff_candidate_identity", "handoff_candidate_evidence",
+    "handoff_candidate_snapshots", "handoff_candidate_snapshot",
+    "handoff_candidate_source_context", "handoff_candidate_locator",
+    "handoff_candidate_excerpt",
+})
+
+
+def _handoff_binding_error(exc):
+    message = str(exc)
+    if type(exc) is ValueError and message in _HANDOFF_BINDING_ERRORS:
+        return message
+    return "handoff_candidate_invalid"
+
+
+def _validate_handoff_binding(candidate_id, binding, context):
+    if not isinstance(candidate_id, str) \
+            or knowledge_state.SHA256_RE.fullmatch(candidate_id) is None \
+            or not isinstance(binding, dict):
+        raise ValueError("handoff_candidate_identity")
+    if any(binding.get(key) != value for key, value in {
+        "context_digest": context["context_digest"],
+        "policy_identity": context["policy_identity"],
+        "master_sha": context["master_sha"],
+        "workflow_blob_sha": context["workflow_blob_sha"],
+        "control_epoch": context["control_epoch"],
+    }.items()):
+        raise ValueError("handoff_candidate_identity")
+    evidence = binding.get("verified_evidence")
+    if not isinstance(evidence, list) or not evidence or len(evidence) > 32 \
+            or binding.get("evidence_digest") != hashlib.sha256(
+                canonical(evidence),
+            ).hexdigest():
+        raise ValueError("handoff_candidate_evidence")
+    snapshots = binding.get("source_snapshots", {})
+    registrations = binding.get("registration_snapshots", {})
+    for name, values in (
+        ("source_snapshots", snapshots),
+        ("registration_snapshots", registrations),
+    ):
+        if not isinstance(values, dict) or len(values) > 32:
+            raise ValueError("handoff_candidate_snapshots")
+        for snapshot in values.values():
+            if not isinstance(snapshot, dict) \
+                    or snapshot.get("complete") is not True \
+                    or not isinstance(snapshot.get("final_url"), str) \
+                    or not isinstance(snapshot.get("normalized_content"), str) \
+                    or compass.digest(snapshot["normalized_content"]) \
+                    != snapshot.get("sha256"):
+                raise ValueError("handoff_candidate_snapshot")
+    source_context = binding.get("source_context")
+    if not isinstance(source_context, list) or len(source_context) > 32 \
+            or len(canonical(source_context)) > 10_000 \
+            or len(source_context) != len(evidence):
+        raise ValueError("handoff_candidate_source_context")
+    for item, source_row in zip(evidence, source_context):
+        if not isinstance(item, dict) \
+                or set(item) != {"source_id", "source_sha256", "locator"} \
+                or not isinstance(item.get("source_id"), str) \
+                or not isinstance(source_row, dict) \
+                or source_row.get("source_id") != item.get("source_id") \
+                or source_row.get("source_sha256") != item.get("source_sha256") \
+                or source_row.get("complete") is not True:
+            raise ValueError("handoff_candidate_source_context")
+        snapshot = snapshots.get(item["source_id"])
+        locator = item.get("locator")
+        if not isinstance(snapshot, dict) or not isinstance(locator, dict) \
+                or snapshot.get("sha256") != item["source_sha256"]:
+            raise ValueError("handoff_candidate_evidence")
+        content = snapshot.get("normalized_content")
+        start, end = locator.get("start"), locator.get("end")
+        if locator.get("unit") != "unicode-codepoint" \
+                or type(start) is not int or type(end) is not int \
+                or start < 0 or end <= start or end > len(content):
+            raise ValueError("handoff_candidate_locator")
+        excerpt = content[start:end]
+        if compass.digest(excerpt) != locator.get("excerpt_sha256") \
+                or source_row.get("url") != snapshot.get("final_url") \
+                or source_row.get("excerpt") != excerpt[:2000]:
+            raise ValueError("handoff_candidate_excerpt")
+
+
+def _allowed_evidence_sources(checked, sources, indexes, snapshots):
+    allowed = {}
+    for source_id, source in sources.items():
+        if not isinstance(source, dict) or source.get("id") != source_id \
+                or source.get("target") not in {checked["target"], "common"}:
+            continue
+        allowed[source_id] = {
+            "url": source.get("url"),
+            "publisher": source.get("publisher"),
+        }
+    for index_id, index in indexes.items():
+        if not isinstance(index, dict) or index.get("id") != index_id \
+                or index.get("target") != checked["target"]:
+            continue
+        allowed[index_id] = {
+            "url": index.get("url"),
+            "publisher": index.get("publisher"),
+        }
+    proposed = checked.get("proposed", {})
+    proposed_source_id = proposed.get("source_id")
+    proposed_url = proposed.get("source_url")
+    proposed_index = indexes.get(proposed.get("index")) \
+        if isinstance(indexes, dict) else None
+    if isinstance(proposed_source_id, str) and isinstance(proposed_url, str) \
+            and isinstance(proposed_index, dict):
+        try:
+            import discovery
+            parsed_url = urlsplit(proposed_url)
+            index_url = urlsplit(proposed_index["url"])
+            in_scope = (
+                discovery.candidate_url(
+                    proposed_url, proposed_index["url"], proposed_index,
+                ) == proposed_url
+                and parsed_url.hostname == index_url.hostname
+            )
+        except (KeyError, TypeError, ValueError):
+            in_scope = False
+        snapshot = snapshots.get(proposed_source_id)
+        if in_scope and isinstance(snapshot, dict) \
+                and snapshot.get("final_url") == proposed_url:
+            allowed[proposed_source_id] = {
+                "url": proposed_url,
+                "publisher": proposed_index.get("publisher"),
+            }
+
+    return allowed
+
+
+def _expansion_snapshots(candidate, binding, maintenance_snapshots):
+    """Select only already observed, in-scope, intact optional documents."""
+    sources = binding.get("sources")
+    indexes = binding.get("discovery_indexes", {})
+    snapshots = binding.get("source_snapshots")
+    if not all(isinstance(value, dict) for value in (
+        sources, indexes, snapshots, maintenance_snapshots,
+    )):
+        return {}
+    # Prefer the candidate's own observation when both maps contain a source.
+    # Required evidence is retained separately, without replacing its snapshot.
+    observed = {**maintenance_snapshots, **snapshots}
+    allowed = _allowed_evidence_sources(candidate, sources, indexes, observed)
+    existing = {item["source_id"] for item in candidate["evidence"]}
+    optional = {}
+    for source_id in sorted(allowed):
+        if source_id in existing:
+            continue
+        source = allowed[source_id]
+        snapshot = observed.get(source_id)
+        if (
+            not isinstance(source.get("publisher"), str)
+            or not source["publisher"].strip()
+            or not isinstance(source.get("url"), str)
+            or not isinstance(snapshot, dict)
+            or snapshot.get("complete") is not True
+            or snapshot.get("final_url") != source["url"]
+        ):
+            continue
+        content = snapshot.get("normalized_content")
+        if not isinstance(content, str) or not content:
+            continue
+        try:
+            if compass.digest(content) != snapshot.get("sha256"):
+                continue
+            canonical(snapshot, max_text_chars=compass.MAX_BYTES)
+        except (TypeError, ValueError, UnicodeError):
+            continue
+        optional[source_id] = snapshot
+    return optional
+
+
+def _scope_handoff_binding(candidate, binding):
+    """Retain exact evidence snapshots and the registration materialization URL."""
+    evidence_ids = {item["source_id"] for item in candidate["evidence"]}
+    snapshots = binding.get("source_snapshots", {})
+    registrations = binding.get("registration_snapshots", {})
+    if not isinstance(snapshots, dict) or not isinstance(registrations, dict):
+        raise ValueError("handoff_candidate_snapshots")
+    scoped = {**binding, "source_snapshots": {
+        key: value for key, value in snapshots.items() if key in evidence_ids
+    }}
+    if "registration_snapshots" in binding:
+        urls = set()
+        if candidate["type"] in {
+            "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+        }:
+            url = candidate["proposed"].get("source_url")
+            if isinstance(url, str):
+                urls.add(url)
+        scoped["registration_snapshots"] = {
+            key: value for key, value in registrations.items() if key in urls
+        }
+    return deepcopy(scoped)
 
 
 def _read_candidate_handoff(path, context, runtime):
@@ -219,70 +452,7 @@ def _read_candidate_handoff(path, context, runtime):
             or len(contexts) > _HANDOFF_MAX_CANDIDATES:
         raise ValueError("handoff_candidates")
     for candidate_id, binding in contexts.items():
-        if not isinstance(candidate_id, str) \
-                or knowledge_state.SHA256_RE.fullmatch(candidate_id) is None \
-                or not isinstance(binding, dict):
-            raise ValueError("handoff_candidate_identity")
-        if any(binding.get(key) != value for key, value in {
-            "context_digest": context["context_digest"],
-            "policy_identity": context["policy_identity"],
-            "master_sha": context["master_sha"],
-            "workflow_blob_sha": context["workflow_blob_sha"],
-            "control_epoch": context["control_epoch"],
-        }.items()):
-            raise ValueError("handoff_candidate_identity")
-        evidence = binding.get("verified_evidence")
-        if not isinstance(evidence, list) or not evidence or len(evidence) > 32 \
-                or binding.get("evidence_digest") != hashlib.sha256(
-                    canonical(evidence),
-                ).hexdigest():
-            raise ValueError("handoff_candidate_evidence")
-        snapshots = binding.get("source_snapshots", {})
-        registrations = binding.get("registration_snapshots", {})
-        for name, values in (
-            ("source_snapshots", snapshots),
-            ("registration_snapshots", registrations),
-        ):
-            if not isinstance(values, dict) or len(values) > 32:
-                raise ValueError("handoff_candidate_snapshots")
-            for snapshot in values.values():
-                if not isinstance(snapshot, dict) \
-                        or snapshot.get("complete") is not True \
-                        or not isinstance(snapshot.get("final_url"), str) \
-                        or not isinstance(snapshot.get("normalized_content"), str) \
-                        or compass.digest(snapshot["normalized_content"]) \
-                        != snapshot.get("sha256"):
-                    raise ValueError("handoff_candidate_snapshot")
-        source_context = binding.get("source_context")
-        if not isinstance(source_context, list) or len(source_context) > 32 \
-                or len(canonical(source_context)) > 10_000 \
-                or len(source_context) != len(evidence):
-            raise ValueError("handoff_candidate_source_context")
-        for item, source_row in zip(evidence, source_context):
-            if not isinstance(item, dict) \
-                    or set(item) != {"source_id", "source_sha256", "locator"} \
-                    or not isinstance(item.get("source_id"), str) \
-                    or not isinstance(source_row, dict) \
-                    or source_row.get("source_id") != item.get("source_id") \
-                    or source_row.get("source_sha256") != item.get("source_sha256") \
-                    or source_row.get("complete") is not True:
-                raise ValueError("handoff_candidate_source_context")
-            snapshot = snapshots.get(item["source_id"])
-            locator = item.get("locator")
-            if not isinstance(snapshot, dict) or not isinstance(locator, dict) \
-                    or snapshot.get("sha256") != item["source_sha256"]:
-                raise ValueError("handoff_candidate_evidence")
-            content = snapshot.get("normalized_content")
-            start, end = locator.get("start"), locator.get("end")
-            if locator.get("unit") != "unicode-codepoint" \
-                    or type(start) is not int or type(end) is not int \
-                    or start < 0 or end <= start or end > len(content):
-                raise ValueError("handoff_candidate_locator")
-            excerpt = content[start:end]
-            if compass.digest(excerpt) != locator.get("excerpt_sha256") \
-                    or source_row.get("url") != snapshot.get("final_url") \
-                    or source_row.get("excerpt") != excerpt[:2000]:
-                raise ValueError("handoff_candidate_excerpt")
+        _validate_handoff_binding(candidate_id, binding, context)
     return contexts
 
 
@@ -299,7 +469,15 @@ def build_providers(endpoint, *, env=None):
         endpoint,
     )
     extractor = None
+    extractor_disabled_reason = "configuration_unavailable"
     gemini_key = environment.get("GEMINI_API_KEY", "")
+    if environment.get("GITHUB_EVENT_NAME") in {"pull_request", "pull_request_target"}:
+        extractor_disabled_reason = "pr_event"
+    elif environment.get("GEMINI_FREE_TIER_CONFIRMED") != "true":
+        extractor_disabled_reason = "free_tier_unconfirmed"
+    elif (not isinstance(gemini_key, str) or not 0 < len(gemini_key) <= 512
+          or "\n" in gemini_key or "\r" in gemini_key):
+        extractor_disabled_reason = "credential_unavailable"
     if environment.get("GEMINI_FREE_TIER_CONFIRMED") == "true" \
             and environment.get("GITHUB_EVENT_NAME") not in {"pull_request", "pull_request_target"} \
             and isinstance(gemini_key, str) and 0 < len(gemini_key) <= 512 \
@@ -641,49 +819,7 @@ def build_providers(endpoint, *, env=None):
         if not isinstance(sources, dict) or not isinstance(indexes, dict) \
                 or not isinstance(snapshots, dict):
             raise ValueError("evidence_sources_unavailable")
-        allowed = {}
-        for source_id, source in sources.items():
-            if not isinstance(source, dict) or source.get("id") != source_id \
-                    or source.get("target") not in {checked["target"], "common"}:
-                continue
-            allowed[source_id] = {
-                "url": source.get("url"),
-                "publisher": source.get("publisher"),
-            }
-        for index_id, index in indexes.items():
-            if not isinstance(index, dict) or index.get("id") != index_id \
-                    or index.get("target") != checked["target"]:
-                continue
-            allowed[index_id] = {
-                "url": index.get("url"),
-                "publisher": index.get("publisher"),
-            }
-        proposed = checked.get("proposed", {})
-        proposed_source_id = proposed.get("source_id")
-        proposed_url = proposed.get("source_url")
-        proposed_index = indexes.get(proposed.get("index")) \
-            if isinstance(indexes, dict) else None
-        if isinstance(proposed_source_id, str) and isinstance(proposed_url, str) \
-                and isinstance(proposed_index, dict):
-            try:
-                import discovery
-                parsed_url = urlsplit(proposed_url)
-                index_url = urlsplit(proposed_index["url"])
-                in_scope = (
-                    discovery.candidate_url(
-                        proposed_url, proposed_index["url"], proposed_index,
-                    ) == proposed_url
-                    and parsed_url.hostname == index_url.hostname
-                )
-            except (KeyError, TypeError, ValueError):
-                in_scope = False
-            snapshot = snapshots.get(proposed_source_id)
-            if in_scope and isinstance(snapshot, dict) \
-                    and snapshot.get("final_url") == proposed_url:
-                allowed[proposed_source_id] = {
-                    "url": proposed_url,
-                    "publisher": proposed_index.get("publisher"),
-                }
+        allowed = _allowed_evidence_sources(checked, sources, indexes, snapshots)
 
         existing_ids = {item["source_id"] for item in checked["evidence"]}
         expanded_evidence = deepcopy(checked["evidence"])
@@ -819,6 +955,7 @@ def build_providers(endpoint, *, env=None):
         "curate": knowledge_curator.curate,
         "curator_provider": curator_provider,
         "extract": extractor,
+        "extractor_disabled_reason": extractor_disabled_reason if extractor is None else None,
     }
 
 
@@ -3143,7 +3280,7 @@ class GitHubPipelineEndpoint:
         entries = result.get("tree") if isinstance(result, dict) else None
         if not isinstance(entries, list) or result.get("truncated") is not False:
             raise ValueError("github_state_tree_incomplete")
-        if len(entries) > knowledge_state.MAX_STATE_ITEMS * 3 + 1:
+        if len(entries) > knowledge_state.MAX_STATE_ITEMS * 4 + 6:
             raise ValueError("github_state_tree_items")
         files = {}
         total = 0
@@ -3468,6 +3605,8 @@ def main(argv=None):
                 raise ValueError("pipeline_handoff_context")
             operation = "maintenance_candidate_context"
             selected_contexts = {}
+            expansion_contexts = {}
+            invalid_contexts = []
             for candidate_id, candidate in candidates.items():
                 binding = candidate_contexts.get(candidate_id)
                 if not isinstance(candidate, dict) \
@@ -3483,7 +3622,23 @@ def main(argv=None):
                         ).hexdigest() \
                         or not isinstance(binding.get("source_context"), list):
                     continue
-                selected_contexts[candidate_id] = deepcopy(binding)
+                try:
+                    scoped = _scope_handoff_binding(candidate, binding)
+                    _validate_handoff_binding(candidate_id, scoped, context)
+                except (KeyError, TypeError, ValueError, UnicodeError) as exc:
+                    invalid_contexts.append({
+                        "candidate_id": candidate_id,
+                        "reason": _handoff_binding_error(exc),
+                    })
+                    continue
+                selected_contexts[candidate_id] = scoped
+                try:
+                    expansion_contexts[candidate_id] = _expansion_snapshots(
+                        candidate, binding, context.get("source_snapshots", {}),
+                    )
+                except (KeyError, TypeError, ValueError, UnicodeError):
+                    # A malformed optional observation cannot evict mandatory evidence.
+                    expansion_contexts[candidate_id] = {}
             payload = {
                 "schema_version": 1,
                 "repository": REPOSITORY,
@@ -3497,10 +3652,22 @@ def main(argv=None):
                 "candidate_contexts": selected_contexts,
             }
             operation = "maintenance_handoff_fit"
-            payload = _fit_handoff_payload(payload)
+            payload = _fit_handoff_payload(payload, expansion_contexts)
+            # Reuse strict binding validation on the final fitted map before write.
+            for candidate_id, binding in payload["candidate_contexts"].items():
+                _validate_handoff_binding(candidate_id, binding, context)
             omitted = sorted(set(selected_contexts) - set(payload["candidate_contexts"]))
-            if omitted:
-                result["handoff_held_candidate_ids"] = omitted
+            if invalid_contexts or omitted:
+                result["handoff_held_candidate_ids"] = sorted(
+                    set(omitted) | {row["candidate_id"] for row in invalid_contexts}
+                )
+                result["handoff_holds"] = sorted(
+                    invalid_contexts + [
+                        {"candidate_id": ident, "reason": "handoff_capacity"}
+                        for ident in omitted
+                    ],
+                    key=lambda row: row["candidate_id"],
+                )
             operation = "maintenance_handoff_write"
             _write_candidate_handoff(
                 endpoint.candidate_handoff_path, payload,
