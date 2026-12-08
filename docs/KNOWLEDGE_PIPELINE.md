@@ -68,6 +68,20 @@ no automatic refund, consumption, or replay is permitted. Ordinary provider
 failures after a successful post-fence check retain the bounded same-invocation
 technical retry.
 
+Curator prompts supply the canonical candidate ID and revision digest explicitly.
+Decision fields and enum values must still pass the strict parser; malformed
+answers are charged attempts, with only fixed validation reason codes logged.
+No model response text is logged or accepted as authority.
+
+A maintenance receipt emitted in an active workflow is pending attestation even
+after its maintenance step succeeds. Authentication still requires the exact
+completed producing run, successful step, matching bot comment, and log marker.
+The same-run curate stage reports `PENDING_ATTESTATION` and does not refetch or
+reissue that receipt. A subsequent run on the same trusted master and policy
+can recover the receipt and prepare a batch without repeating the observation.
+A new master or policy identity still requires the existing stale-evidence
+recovery rules. Curator receipts likewise require a completed producing run.
+
 ## Evidence-bound practice extraction
 
 The maintenance stage can use the existing Gemini free-tier configuration to
@@ -75,7 +89,10 @@ classify a bounded, normalized chunk of a registered source and extract
 unadopted practice candidates. It reuses the stage's source observation;
 the curate stage does not fetch that source a second time in the same run.
 At most one selected source advances one extraction stage per maintenance
-run; selection rotates by UTC day among the selected sources. Pending
+run; selection rotates by UTC day among the selected sources that can actually
+start or resume extraction. Completed unchanged snapshots and held migrated
+cursors do not consume the extraction selection; the same start/resume rules
+are reused without writing a cursor or reserving quota during selection. Pending
 extraction may use one extra non-protective revalidation slot. Saved semantic
 candidates allocate their complete primary/evidence source sets together within
 the existing fetch budget, reusing due selections and preserving protective,

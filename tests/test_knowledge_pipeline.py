@@ -1477,6 +1477,40 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(selected, ["a-new"])
 
+    def test_migrated_held_sources_do_not_consume_the_extraction_slot(self):
+        rows = [source("fixture-a"), source("fixture-b"), source("fixture-c")]
+        endpoint = PipelineEndpoint(sources=rows)
+        endpoint.snapshot["context"]["sources"] = {row["id"]: row for row in rows}
+        content = "Agents can verify changes."
+        digest = hashlib.sha256(content.encode()).hexdigest()
+        state = empty_state()
+        state["migration"]["source_cursors"] = {
+            "fixture-a": {"stage": "done", "fingerprint": digest, "cursor": len(content)},
+            "fixture-b": {"stage": "ready", "fingerprint": "a" * 64, "cursor": 1},
+        }
+        store = CountingStore(state)
+        selected, fetched = [], []
+
+        def fetch(row, _):
+            fetched.append(row["id"])
+            return {"complete": True, "normalized_content": content,
+                    "final_url": row["url"], "sha256": digest}
+
+        with patch.object(knowledge_domains, "observe_source", return_value=[]), \
+                patch.object(knowledge_domains, "select_revalidation",
+                             return_value=[{"source_id": row["id"]} for row in rows]):
+            result = knowledge_pipeline.run(
+                "assisted", store, {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: selected.append(row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                }, endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(fetched, ["fixture-a", "fixture-b", "fixture-c"])
+        self.assertEqual(selected, ["fixture-c"])
+        self.assertEqual(result["extractor"]["source_id"], "fixture-c")
+        self.assertEqual(store.load()[1]["migration"], state["migration"])
+
     def test_changed_snapshot_is_eligible_after_prior_extraction_completed(self):
         row = source("changed")
         endpoint = PipelineEndpoint(sources=[row])
@@ -2357,6 +2391,41 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(
             context["receipts"][candidate_id]["decision"]["kind"], "MAINTENANCE",
         )
+
+    def test_successful_maintenance_step_waits_for_run_then_recovers_without_reissue(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        candidate_id = candidate["candidate_id"]
+        run_id = next(iter(endpoint.runs))
+        endpoint.runs[run_id]["status"] = "in_progress"
+        providers = {
+            "fetch_source": lambda *_: self.fail("pending receipt must not refetch"),
+            "maintain": lambda *_: self.fail("pending receipt must not reissue"),
+            "curate": lambda *_: self.fail("maintenance must not invoke curator"),
+        }
+        with patch.object(knowledge_pipeline, "_prepare_and_publish") as prepare:
+            pending = knowledge_pipeline.run(
+                "assisted", store, providers, endpoint, Clock(), stage="curate",
+            )
+            self.assertEqual(pending["maintenance_recovery"], [{
+                "source_id": candidate["source_id"],
+                "statuses": ["PENDING_ATTESTATION"],
+            }])
+            self.assertNotIn(candidate_id, pending["ready_candidate_ids"])
+            self.assertIn(candidate_id, pending["held_candidate_ids"])
+            self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"],
+                             "RECOVERABLE")
+            self.assertFalse(prepare.called)
+        endpoint.runs[run_id]["status"] = "completed"
+        endpoint.runtime.update({"run_id": run_id + 1, "job_id": 999})
+        with patch.object(knowledge_pipeline, "_prepare_and_publish") as prepare:
+            recovered = knowledge_pipeline.run(
+                "assisted", store, providers, endpoint, Clock(), stage="curate",
+            )
+            self.assertIn(candidate_id, recovered["ready_candidate_ids"])
+            self.assertEqual(recovered["maintenance_recovery"][0]["statuses"],
+                             ["AUTHENTICATED"])
+            self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"], "READY")
+            self.assertTrue(prepare.called)
 
     def test_maintenance_stage_reports_recovered_ready_candidate(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

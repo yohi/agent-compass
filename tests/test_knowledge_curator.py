@@ -367,6 +367,17 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertIn("risk_reason", combined_prompt)
         self.assertIn("in the same decision", combined_prompt)
         self.assertIn(self.candidate["candidate_id"], combined_prompt)
+        request = json.loads(prompt.split("\n", 1)[1])
+        self.assertEqual(request["decision_bindings"], [{
+            "candidate_id": self.candidate["candidate_id"],
+            "revision_digest": revision_digest(self.candidate),
+        }])
+        for value in ("ADOPT", "REJECT", "OWNER_REQUIRED", "REVISE",
+                      "NEED_EVIDENCE", "LOW", "MODERATE", "HIGH", "INVALID"):
+            self.assertIn(value, payload["messages"][0]["content"])
+        response = {**decision_for(self.candidate), **request["decision_bindings"][0]}
+        self.assertEqual(parse_decisions(raw_envelope(response), [self.candidate])[0],
+                         response)
         self.assertEqual(len(payload["messages"]), 2)
 
     def test_prompt_budget_is_separate_from_response_budget(self):
@@ -591,6 +602,20 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertIn("code=validation_error", messages)
         self.assertNotIn("private", messages)
         self.assertNotIn("secret", messages)
+
+    def test_decision_failure_reports_exact_safe_contract_code(self):
+        wrong = {**decision_for(self.candidate), "revision_digest": "e" * 64}
+        self.provider.responses = [raw_envelope(wrong), "secret-not-json"]
+        with patch("builtins.print") as output:
+            result = self.run_curate()
+        self.assertEqual(result["reason"], "technical_recovery_exhausted")
+        self.assertEqual(self.provider.calls, 2)
+        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn("stage=decision code=answer_revision_digest", messages)
+        self.assertIn("stage=decision code=decision_response_json", messages)
+        self.assertNotIn("secret-not-json", messages)
+        self.assertEqual(knowledge_curator._decision_diagnostic(ValueError("secret")),
+                         "validation_error")
 
     def test_deterministic_pipeline_refusals_are_held_without_retry(self):
         reasons = (

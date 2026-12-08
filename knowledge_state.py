@@ -870,9 +870,8 @@ def register_extraction_work(state, source_id, source_sha256, chunk_start, chunk
     return ident
 
 
-def begin_extraction(state, source_id, source_sha256):
-    """Resume a known snapshot without discarding migrated pending proposals."""
-    validate_state(state)
+def _extraction_start_row(state, source_id, source_sha256):
+    """Plan the existing extraction transition without mutating validated state."""
     _require(isinstance(source_id, str) and SAFE_ID_RE.fullmatch(source_id),
              "extraction_source")
     _sha256(source_sha256, "extraction_source_hash")
@@ -910,6 +909,25 @@ def begin_extraction(state, source_id, source_sha256):
         "status": "PENDING", "work_id": None, "reservation_id": None,
         "next_cursor": None, "failure": None, "completed": None, "history": history,
     }
+    return row
+
+
+def extraction_snapshot_eligible(state, source_id, source_sha256):
+    """Use the exact start/resume rules for selecting a verified snapshot.
+
+    The caller supplies already validated state. This does not persist a cursor
+    or reserve quota; begin_extraction rechecks the rules on the latest state.
+    """
+    row = _extraction_start_row(state, source_id, source_sha256)
+    return row is not None and row["status"] == "PENDING"
+
+
+def begin_extraction(state, source_id, source_sha256):
+    """Resume a known snapshot without discarding migrated pending proposals."""
+    validate_state(state)
+    row = _extraction_start_row(state, source_id, source_sha256)
+    if row is None or row is state.get("extraction_progress", {}).get(source_id):
+        return row
     state.setdefault("extraction_progress", {})[source_id] = row
     validate_state(state)
     return row
@@ -1589,8 +1607,7 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
              and isinstance(run.get("triggering_actor"), dict)
              and run["triggering_actor"].get("login") == owner, "receipt_run_actor")
     _require(run.get("run_attempt") == receipt["run_attempt"]
-             and type(run.get("run_attempt")) is int
-             and run.get("status") == "completed", "receipt_run_attempt")
+             and type(run.get("run_attempt")) is int, "receipt_run_attempt")
     _require(isinstance(jobs_page, dict) and isinstance(jobs, list)
              and type(jobs_page.get("total_count")) is int
              and jobs_page["total_count"] == len(jobs),
@@ -1607,6 +1624,12 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     matching_steps = [step for step in steps
                       if isinstance(step, dict) and step.get("name") == expected_step]
     _require(len(matching_steps) == 1, "receipt_step")
+    # A successful earlier step in an active run is not a completed-run
+    # attestation. Distinguish this expected deferral from invalid evidence.
+    # No receipt can be authenticated until the original run has completed.
+    if receipt["kind"] == "MAINTENANCE" and run.get("status") == "in_progress":
+        raise ValueError("receipt_run_pending")
+    _require(run.get("status") == "completed", "receipt_run_attempt")
     if receipt["kind"] == "MAINTENANCE" and matching_steps[0].get("conclusion") in {
         "failure", "cancelled", "timed_out",
     }:
@@ -1800,6 +1823,7 @@ def recover_maintenance_receipt_for_candidate(
     authenticated = []
     stale_authenticated = []
     failed_steps = 0
+    pending_matches = 0
     unresolved_matches = 0
     saw_matching = False
     try:
@@ -1851,6 +1875,9 @@ def recover_maintenance_receipt_for_candidate(
                 if str(exc) == "receipt_step_failed":
                     failed_steps += 1
                     continue
+                if str(exc) == "receipt_run_pending":
+                    pending_matches += 1
+                    continue
                 old_master = receipt.get("master_sha")
                 if isinstance(old_master, str) and old_master != authority["master_sha"]:
                     # The attested receipt alone is not independent evidence
@@ -1878,6 +1905,8 @@ def recover_maintenance_receipt_for_candidate(
                             return {"status": "UNAVAILABLE"}
                         if str(stale_exc) == "receipt_step_failed":
                             failed_steps += 1
+                        elif str(stale_exc) == "receipt_run_pending":
+                            pending_matches += 1
                         else:
                             unresolved_matches += 1
                     else:
@@ -1912,6 +1941,10 @@ def recover_maintenance_receipt_for_candidate(
             "pointer": deepcopy(pointer),
             "observation": deepcopy(observation),
         }
+    if pending_matches:
+        # Pending execution is neither authenticated nor certified stale/failed.
+        # Do not reobserve or reissue while the producing run is still active.
+        return {"status": "PENDING_ATTESTATION"}
     if stale_authenticated:
         return {"status": "STALE_MASTER"}
     if failed_steps and not unresolved_matches:
