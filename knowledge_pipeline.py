@@ -981,6 +981,7 @@ def _summary(status, **fields):
         "suppressed": 0,
         "refreshed": 0,
         "quota_holds": 0,
+        "curator_holds": [],
         "quota_reconciliation_required": False,
         "ready_candidate_ids": [],
         "held_candidate_ids": [],
@@ -989,6 +990,57 @@ def _summary(status, **fields):
         "exceptions": [],
         **fields,
     }
+
+
+# Curator outcomes are diagnostics, never evidence or authorization. Only
+# fixed codes may leave the provider boundary; arbitrary exception text may
+# contain source material, credentials or other untrusted data.
+_CURATOR_HOLD_REASONS = frozenset({
+    "WAIT_QUOTA", "no_free_curator_route", "prompt_unavailable",
+    "candidate_attempt_limit", "technical_recovery_exhausted",
+    "receipt_attestation_pending", "attestation_pending", "curator_inputs",
+    "context_invalid", "context_authority_mismatch",
+    "candidate_not_validated", "candidate_state_mismatch",
+    "pending_operation_reservation_missing",
+    "noncuration_candidate_has_reserved_attempt", "receipt_conflict",
+    "receipt_lookup_unavailable", "multiple_authenticated_receipts",
+    "pending_operation_receipt_unavailable", "pending_operation_receipt_mismatch",
+    "noncuration_candidate_receipt_contradiction", "pending_operation_type_mismatch",
+    "revision_limit", "revision_evidence_unavailable", "confirmation_requires_evidence",
+    "evidence_expansion_limit", "evidence_expansion_unavailable",
+    "terminal_candidate", "authenticated_receipt_unavailable",
+    "attestation_recovery_exhausted",
+})
+_CURATOR_WAIT_REASONS = frozenset({
+    "reconciliation_required", "curator_provider_blocked",
+    "curator_daily_limit", "curator_monthly_limit", "curator_minimum_interval",
+    "quota_unavailable",
+})
+
+
+def _curator_hold(result, candidate_id, curated):
+    outcome = curated if isinstance(curated, dict) else {}
+    state = outcome.get("state")
+    reason = outcome.get("reason")
+    # The current curator persists RECOVERABLE and returns WAIT_QUOTA as a
+    # reason, not a candidate state. Retain the historical adapter shape
+    # for diagnostics only; neither shape can authorize publication.
+    quota_wait = state == "WAIT_QUOTA" or (
+        state == "RECOVERABLE" and reason == "WAIT_QUOTA"
+    )
+    if quota_wait:
+        result["quota_holds"] += 1
+        wait_reason = outcome.get("wait_reason")
+        reason = "WAIT_QUOTA"
+        detail = (wait_reason if isinstance(wait_reason, str)
+                  and wait_reason in _CURATOR_WAIT_REASONS else "quota_unavailable")
+        row = {"candidate_id": candidate_id, "reason": reason, "wait_reason": detail}
+    else:
+        safe_reason = (reason if isinstance(reason, str) and reason in _CURATOR_HOLD_REASONS
+                       and reason != "WAIT_QUOTA" else "curation_not_eligible")
+        row = {"candidate_id": candidate_id, "reason": safe_reason}
+    result["curator_holds"].append(row)
+    result["held_candidate_ids"].append(candidate_id)
 
 
 def _receipt_summary(candidate_id, result):
@@ -2144,11 +2196,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 "candidate_id": ident,
                 "reason": "curation_unavailable",
             })
+            result["curator_holds"].append({
+                "candidate_id": ident, "reason": "curation_unavailable",
+            })
             result["held_candidate_ids"].append(ident)
             continue
-        if isinstance(curated, dict) and curated.get("state") == "WAIT_QUOTA":
-            result["quota_holds"] += 1
-            result["held_candidate_ids"].append(ident)
+        if isinstance(curated, dict) and (
+            curated.get("state") == "WAIT_QUOTA"
+            or (curated.get("state") == "RECOVERABLE"
+                and curated.get("reason") == "WAIT_QUOTA")
+        ):
+            _curator_hold(result, ident, curated)
             continue
         if isinstance(candidate, dict) and candidate.get("state") == "BATCHED" \
                 and isinstance(curated, dict) and curated.get("authenticated") is True \
@@ -2163,7 +2221,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             candidate, curated, candidate_context, runtime,
             endpoint, receipt_authority,
         ):
-            result["held_candidate_ids"].append(ident)
+            _curator_hold(result, ident, curated)
             continue
         ready_candidate = validate_candidate(curated["candidate"])
         curated_results[ident] = deepcopy(curated)

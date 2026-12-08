@@ -2128,9 +2128,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                     },
                     "maintain": maintain,
                     "curate": lambda candidate, *_: {
-                        "state": "WAIT_QUOTA",
+                        "state": "RECOVERABLE",
                         "candidate": candidate,
-                        "reason": "quota_unknown",
+                        "reason": "WAIT_QUOTA",
+                        "wait_reason": "curator_daily_limit",
                     },
                 },
                 endpoint,
@@ -2140,6 +2141,68 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(maintenance_calls, ["SUPPRESS"])
         self.assertEqual(result["suppressed"], 1)
         self.assertEqual(result["quota_holds"], 1)
+        self.assertEqual(result["curator_holds"], [{
+            "candidate_id": semantic["candidate_id"],
+            "reason": "WAIT_QUOTA",
+            "wait_reason": "curator_daily_limit",
+        }])
+
+    def test_recoverable_quota_reason_is_reported_without_publication(self):
+        candidate = make_candidate()
+        candidate["state"] = "RECOVERABLE"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        result = knowledge_pipeline.run(
+            "assisted", CountingStore(state),
+            {"curate": lambda value, *_: {
+                "state": "RECOVERABLE", "candidate": value,
+                "reason": "WAIT_QUOTA", "wait_reason": "curator_daily_limit",
+            }},
+            PipelineEndpoint(), Clock(),
+        )
+        self.assertEqual(result["status"], "WAIT_QUOTA")
+        self.assertEqual(result["quota_holds"], 1)
+        self.assertEqual(result["publication"], "NOT_ATTEMPTED")
+        self.assertEqual(result["curator_holds"], [{
+            "candidate_id": candidate["candidate_id"],
+            "reason": "WAIT_QUOTA", "wait_reason": "curator_daily_limit",
+        }])
+
+    def test_curator_hold_reasons_are_distinguished_without_leaking_arbitrary_text(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        for reason, expected in (
+            ("context_invalid", "context_invalid"),
+            ("prompt_unavailable", "prompt_unavailable"),
+            ("receipt_lookup_unavailable", "receipt_lookup_unavailable"),
+            ("technical_recovery_exhausted", "technical_recovery_exhausted"),
+            ("untrusted provider response with credentials", "curation_not_eligible"),
+            ({"untrusted": "object"}, "curation_not_eligible"),
+        ):
+            with self.subTest(reason=reason):
+                state = empty_state()
+                state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+                result = knowledge_pipeline.run(
+                    "assisted", CountingStore(state),
+                    {"curate": lambda value, *_: {
+                        "state": "RECOVERABLE", "candidate": value, "reason": reason,
+                    }},
+                    PipelineEndpoint(), Clock(),
+                )
+                self.assertEqual(result["quota_holds"], 0)
+                self.assertEqual(result["curator_holds"], [{
+                    "candidate_id": candidate["candidate_id"], "reason": expected,
+                }])
+                self.assertEqual(result["publication"], "NOT_ATTEMPTED")
+
+    def test_unknown_quota_wait_detail_is_redacted(self):
+        result = {"quota_holds": 0, "curator_holds": [], "held_candidate_ids": []}
+        knowledge_pipeline._curator_hold(result, "a" * 64, {
+            "state": "RECOVERABLE", "reason": "WAIT_QUOTA",
+            "wait_reason": "untrusted provider error",
+        })
+        self.assertEqual(result["quota_holds"], 1)
+        self.assertEqual(result["curator_holds"][0]["wait_reason"], "quota_unavailable")
 
     def test_maintenance_authenticated_flag_without_receipt_is_not_suppression_proof(self):
         endpoint = PipelineEndpoint(sources=[source("fixture-source")])
