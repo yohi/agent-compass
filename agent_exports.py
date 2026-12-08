@@ -14,6 +14,16 @@ SKILL_PACKAGES = {
     "agent-compass-agents-md": (SKILL_ENTRY,),
     "agent-compass-model-selection": (SKILL_ENTRY,),
 }
+MODEL_VARIABLES = frozenset({
+    "GEMINI_CLASSIFY_MODEL",
+    "GEMINI_ANALYZE_MODEL",
+    "GEMINI_COMPLEX_MODEL",
+    "GEMINI_ALTERNATE_MODEL",
+    "NVIDIA_PRIMARY_MODEL",
+    "NVIDIA_FALLBACK_MODEL",
+    "OPENROUTER_MODEL",
+    "GROQ_MODEL",
+})
 ID = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}\Z", re.ASCII)
 
 
@@ -60,7 +70,7 @@ def render_target(target, practices, sources, placements, digest, language):
     return "\n".join(lines).rstrip() + "\n"
 
 
-def export(output, metadata, *, changelog=None):
+def export(output, metadata, *, changelog=None, model_variables=None):
     output = Path(output)
     files = {}
     def emit(path, content):
@@ -116,6 +126,15 @@ def export(output, metadata, *, changelog=None):
         emit("llms-full.txt" if lang == "en" else "llms-full.ja.txt",
              intro + f"Registry SHA-256: {digest}\n\n" + "\n---\n\n".join(full[lang]))
     emit_json("api/v1/model-selection.json", metadata["model_selection"])
+    variables = {
+        name: value
+        for name, value in (model_variables or {}).items()
+        if name in MODEL_VARIABLES and isinstance(value, str) and value
+    }
+    emit_json("api/v1/model-variables.json", {
+        "schema_version": 1,
+        "variables": variables,
+    })
     if changelog is not None:
         emit("changelog.html", (ROOT / "web/changelog.html").read_text(encoding="utf-8"))
         emit("changelog.js", (ROOT / "web/changelog.js").read_text(encoding="utf-8"))

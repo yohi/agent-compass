@@ -34,6 +34,11 @@ which labels the bounded history incomplete.
 The same build publishes llms.txt, scoped Markdown, static JSON API v1 and
 three portable Agent Skills (general guidance, instruction-file specialization and model selection). See [agent interface](AGENT_INTERFACE.md). No separate data store.
 
+The public [`api/v1/model-variables.json`](https://yohi.github.io/agent-compass/api/v1/model-variables.json)
+snapshot contains only configured LLM model override Variables from the
+repository's Actions settings. It is refreshed by the daily Pages build; unset
+overrides are omitted, and API-key Secrets are never included.
+
 ## Features and boundaries
 
 - Model selection: filter Python-validated exact-task evidence by explicitly confirmed available models and UTC freshness. Manifest digest verified before display; no ranking or automatic routing. See [policy](MODEL_SELECTION.md).

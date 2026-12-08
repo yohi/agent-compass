@@ -17,7 +17,7 @@ ENDPOINTS = ("llms.txt", "llms.ja.txt", "api/v1/targets.json",
               "skills/agent-compass/references/evidence-policy.md",
               "skills/agent-compass-agents-md/SKILL.md", "api/v1/model-selection.json",
               "skills/agent-compass-model-selection/SKILL.md", "changelog.html",
-              "api/v1/changelog.json")
+              "api/v1/changelog.json", "api/v1/model-variables.json")
 
 
 class NoRedirect(HTTPRedirectHandler):

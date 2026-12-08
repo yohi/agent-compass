@@ -73,6 +73,18 @@ class SiteTests(unittest.TestCase):
                         ],
                     )
 
+    def test_model_variable_endpoint_defaults_to_no_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            build_site.build(output, strict_history=False)
+            endpoint = json.loads(
+                (output / "api/v1/model-variables.json").read_text(
+                    encoding="utf-8",
+                ),
+            )
+
+        self.assertEqual(endpoint, {"schema_version": 1, "variables": {}})
+
     def test_site_build_pinned_date_changes_synthetic_expiry_manifest(self):
         selection = copy.deepcopy(build_site.model_selection.load())
         source = next(

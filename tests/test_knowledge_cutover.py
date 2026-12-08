@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import check_portal
 import compass
 import knowledge_pipeline
 
@@ -1369,6 +1370,42 @@ class KnowledgeCutoverTests(unittest.TestCase):
             body,
         )
         self.assertIn('test "$BUILD_DATE" = "$(date -u +%F)"', text)
+
+    def test_pages_workflow_schedules_public_model_variable_snapshot(self):
+        text = (ROOT / ".github/workflows/pages.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertRegex(
+            text,
+            r'(?m)^  schedule:\n    - cron: "17 3 \* \* \*"$',
+        )
+        self.assertIn("  push:\n", text)
+        self.assertIn("  workflow_dispatch:\n", text)
+        self.assertIn("if: github.ref == 'refs/heads/master'", text)
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertNotIn("secrets.", text)
+
+        build_step = re.search(
+            r"(?ms)^      - name: Build site\n"
+            r"(?P<body>.*?)(?=^      - |\Z)",
+            text,
+        )
+        self.assertIsNotNone(build_step)
+        mappings = re.findall(
+            r"(?m)^\s+(PAGES_MODEL_[A-Z_]+): \$\{\{ vars\.([A-Z_]+) \}\}$",
+            build_step.group("body"),
+        )
+        self.assertEqual(mappings, [
+            ("PAGES_MODEL_GEMINI_CLASSIFY_MODEL", "GEMINI_CLASSIFY_MODEL"),
+            ("PAGES_MODEL_GEMINI_ANALYZE_MODEL", "GEMINI_ANALYZE_MODEL"),
+            ("PAGES_MODEL_GEMINI_COMPLEX_MODEL", "GEMINI_COMPLEX_MODEL"),
+            ("PAGES_MODEL_GEMINI_ALTERNATE_MODEL", "GEMINI_ALTERNATE_MODEL"),
+            ("PAGES_MODEL_NVIDIA_PRIMARY_MODEL", "NVIDIA_PRIMARY_MODEL"),
+            ("PAGES_MODEL_NVIDIA_FALLBACK_MODEL", "NVIDIA_FALLBACK_MODEL"),
+            ("PAGES_MODEL_OPENROUTER_MODEL", "OPENROUTER_MODEL"),
+            ("PAGES_MODEL_GROQ_MODEL", "GROQ_MODEL"),
+        ])
+        self.assertIn("api/v1/model-variables.json", check_portal.ENDPOINTS)
 
     def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(

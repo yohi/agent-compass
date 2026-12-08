@@ -22,6 +22,20 @@ class AgentExportsTests(unittest.TestCase):
     def read(cls, path):
         return json.loads((cls.site / path).read_text(encoding="utf-8"))
 
+    def test_model_variable_environment_uses_only_explicit_nonempty_names(self):
+        variables = build_site.model_variables_from_environment({
+            "PAGES_MODEL_GEMINI_CLASSIFY_MODEL": "gemini-classify",
+            "PAGES_MODEL_GEMINI_ANALYZE_MODEL": "",
+            "PAGES_MODEL_NVIDIA_PRIMARY_MODEL": "moonshotai/kimi",
+            "PAGES_MODEL_OPENROUTER_API_KEY": "must-not-be-read",
+            "OTHER_SETTING": "must-not-be-read",
+        })
+
+        self.assertEqual(variables, {
+            "GEMINI_CLASSIFY_MODEL": "gemini-classify",
+            "NVIDIA_PRIMARY_MODEL": "moonshotai/kimi",
+        })
+
     def test_manifest_and_file_identities(self):
         m = self.manifest
         self.assertIn("api/v1/changelog.json", m["files"])
@@ -36,6 +50,37 @@ class AgentExportsTests(unittest.TestCase):
             content = (self.site / name).read_text()
             for path in re.findall(re.escape(agent_exports.BASE_URL) + r"([^)\s]*)\)", content):
                 self.assertTrue((self.site / path).exists(), path)
+
+    def test_model_variable_endpoint_allowlists_values_and_manifest_identity(self):
+        variables = {
+            "GEMINI_ANALYZE_MODEL": 'model "alpha"\nnext',
+            "GROQ_MODEL": "openai/gpt-oss-120b",
+            "GEMINI_COMPLEX_MODEL": "",
+            "OPENROUTER_API_KEY": "must-not-be-published",
+            "UNRELATED_SETTING": "also-hidden",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "site"
+            build_site.build(site, model_variables=variables, strict_history=False)
+            endpoint_path = "api/v1/model-variables.json"
+            raw = (site / endpoint_path).read_bytes()
+            endpoint = json.loads(raw)
+            manifest = json.loads(
+                (site / "api/v1/manifest.json").read_text(encoding="utf-8"),
+            )
+
+        self.assertEqual(endpoint, {
+            "schema_version": 1,
+            "variables": {
+                "GEMINI_ANALYZE_MODEL": 'model "alpha"\nnext',
+                "GROQ_MODEL": "openai/gpt-oss-120b",
+            },
+        })
+        self.assertEqual(manifest["files"][endpoint_path]["bytes"], len(raw))
+        self.assertEqual(
+            manifest["files"][endpoint_path]["sha256"],
+            hashlib.sha256(raw).hexdigest(),
+        )
 
     def test_exact_scopes_and_complete_evidence(self):
         m = self.manifest
