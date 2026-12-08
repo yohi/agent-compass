@@ -235,6 +235,7 @@ function render(){
 }
 $("language").addEventListener("click",()=>{lang=lang==="ja"?"en":"ja";render();});
 $("timezone-toggle").addEventListener("click",toggleTimezone);
+renderTimezoneControl();
 $("query").addEventListener("input",()=>{if(data)list();});
 for(const id of ["kind","target","category","practice-status"])$(id).addEventListener("change",()=>{if(data){if(id==="kind")filters();list();}});
 for(const id of ["compare-a","compare-b"])$(id).addEventListener("change",()=>{if(data)comparison();});

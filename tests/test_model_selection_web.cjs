@@ -61,7 +61,11 @@ function harness(selectionPayload=selection, storedTimezone=null, registryPayloa
   if(storedTimezone!==null)storage.set("agent-compass-timezone",storedTimezone);
   const get=id=>{
     if(!nodes.has(id)){
-      nodes.set(id,new Element());
+      const node=new Element();
+      if(id==="timezone-toggle")node.textContent="UTC";
+      if(id==="knowledge-updated-label")node.textContent="ナレッジ更新（UTC）";
+      if(id==="knowledge-updated")node.textContent="—";
+      nodes.set(id,node);
     }
     return nodes.get(id);
   };
@@ -101,6 +105,16 @@ function harness(selectionPayload=selection, storedTimezone=null, registryPayloa
     throw error;
   }
 }
+test("overview reflects saved timezone before registry fetch completes",()=>{
+  const h=harness(selection,"JST");
+  try{
+    assert.equal(h.get("timezone-toggle").textContent,"JST");
+    assert.equal(h.get("knowledge-updated-label").textContent,"ナレッジ更新 (JST)");
+    assert.equal(h.get("knowledge-updated").textContent,"—");
+  }finally{
+    h.cleanup();
+  }
+});
 test("overview timezone defaults to UTC and toggle saves JST",async()=>{
   const h=harness();
   try{
