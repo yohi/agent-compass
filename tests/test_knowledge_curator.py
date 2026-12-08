@@ -494,7 +494,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
             1,
         )
 
-    def test_unattested_adopt_not_curated(self):
+    def test_unattested_adopt_not_curated_or_automatically_retried(self):
         self.provider.responses = [
             raw_envelope(decision_for(self.candidate)),
             raw_envelope(decision_for(self.candidate)),
@@ -507,9 +507,12 @@ class KnowledgeCuratorTests(unittest.TestCase):
         second = self.run_curate(first["candidate"], run_id=910)
         self.assertEqual(second["state"], "RECOVERABLE")
         self.assertNotEqual(second["state"], "CURATED")
-        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(second["reason"], "inference_reservation_unresolved")
+        self.assertEqual(self.provider.calls, 1)
         _, state = self.store.load()
-        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 0)
+        self.assertEqual(len(state["attempts"]), 1)
+        self.assertEqual(next(iter(state["attempts"].values()))["status"], "RESERVED")
 
     def test_api_visibility_delay_defers_without_new_inference(self):
         self.provider.responses = [
@@ -573,6 +576,59 @@ class KnowledgeCuratorTests(unittest.TestCase):
         _, state = self.store.load()
         self.assertEqual(state["candidates"][other["candidate_id"]]["attempts"]["curation"], 1)
 
+    def test_curator_failure_diagnostic_redacts_response_and_credentials(self):
+        from urllib.error import HTTPError
+        self.provider.responses = [
+            HTTPError("https://private.invalid/secret", 429, "secret", None, None),
+            ValueError("private credential"),
+        ]
+        with patch("builtins.print") as output:
+            result = self.run_curate()
+        self.assertEqual(result["reason"], "technical_recovery_exhausted")
+        self.assertEqual(self.provider.calls, 2)
+        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn("code=http_429", messages)
+        self.assertIn("code=validation_error", messages)
+        self.assertNotIn("private", messages)
+        self.assertNotIn("secret", messages)
+
+    def test_deterministic_pipeline_refusals_are_held_without_retry(self):
+        reasons = (
+            "pipeline_control_required",
+            "pipeline_route_unavailable",
+            "live_control_changed_before_inference",
+            "inference_reconcile_required",
+        )
+        for index, reason in enumerate(reasons):
+            with self.subTest(reason=reason):
+                state = empty_state()
+                state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+                    self.candidate,
+                )
+                self.store = InMemoryStore(state)
+                self.provider.calls = 0
+                self.provider.responses = [ValueError(reason)]
+
+                result = self.run_curate(run_id=960 + index * 2)
+
+                self.assertEqual(result["state"], "RECOVERABLE")
+                self.assertEqual(result["reason"], reason)
+                self.assertEqual(self.provider.calls, 1)
+                _, state = self.store.load()
+                self.assertEqual(len(state["attempts"]), 1)
+                self.assertEqual(
+                    state["candidates"][self.candidate["candidate_id"]]["state"],
+                    "RECOVERABLE",
+                )
+                self.assertEqual(
+                    state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"],
+                    0,
+                )
+                self.assertEqual(
+                    next(iter(state["attempts"].values()))["status"],
+                    "RESERVED",
+                )
+
     def test_invalid_response_gets_one_durable_technical_retry(self):
         self.provider.responses = ["not-json", raw_envelope(decision_for(self.candidate))]
         result = self.run_curate()
@@ -581,7 +637,66 @@ class KnowledgeCuratorTests(unittest.TestCase):
         _, state = self.store.load()
         self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 2)
         self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+        attempts = sorted(state["attempts"].values(), key=lambda row: row["reserved_at"])
+        self.assertEqual([row["status"] for row in attempts], ["CONSUMED", "RESERVED"])
         self.assertNotIn("not-json", canonical(state).decode("utf-8"))
+        self.attest(result)
+        resumed = self.run_curate(result["candidate"], run_id=962)
+        self.assertEqual(resumed["state"], "CURATED")
+        _, state = self.store.load()
+        self.assertEqual(
+            [row["status"] for row in sorted(
+                state["attempts"].values(), key=lambda row: row["reserved_at"],
+            )],
+            ["CONSUMED", "CONSUMED"],
+        )
+
+    def test_invalid_response_does_not_block_next_day_confirmation_after_wait_quota(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            "not-json",
+            raw_envelope(decision_for(
+                self.candidate, verdict="REVISE", revision_or_null=revised,
+            )),
+            raw_envelope(decision_for(revised)),
+        ]
+
+        first = self.run_curate()
+        self.assertEqual(self.provider.calls, 2)
+        self.attest(first)
+        head, state = self.store.load()
+        state["budgets"]["curator"].update(daily=10, monthly=10)
+        self.store.commit(head, state)
+
+        waiting = self.run_curate(first["candidate"], run_id=963)
+        self.assertEqual(waiting["reason"], "WAIT_QUOTA")
+        self.assertEqual(
+            waiting["candidate"]["curation_progress"]["next_purpose"],
+            "confirmation",
+        )
+        _, state = self.store.load()
+        self.assertEqual(
+            sorted(row["status"] for row in state["attempts"].values()),
+            ["CONSUMED", "CONSUMED"],
+        )
+
+        self.clock.instant = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        resumed = self.run_curate(
+            waiting["candidate"], context_for(revised), run_id=964,
+        )
+        self.assertEqual(resumed["state"], "RECOVERABLE")
+        self.assertEqual(resumed["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertEqual(self.provider.calls, 3)
+        _, state = self.store.load()
+        self.assertEqual(
+            [row["purpose"] for row in sorted(
+                state["attempts"].values(), key=lambda row: row["reserved_at"],
+            )],
+            ["initial", "technical", "confirmation"],
+        )
 
     def test_concurrent_reservation_count_is_not_lost_after_response(self):
         self.provider.responses = [raw_envelope(decision_for(self.candidate))]
@@ -635,9 +750,9 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.store.commit(head, state)
         result = self.run_curate(revised, context_for(revised), run_id=960)
         self.assertEqual(result["state"], "RECOVERABLE")
-        self.assertEqual(result["receipt"]["revision_digest"], revision_digest(revised))
-        self.assertNotEqual(result["receipt"]["revision_digest"], first["receipt"]["revision_digest"])
-        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertNotIn("receipt", result)
+        self.assertEqual(self.provider.calls, 1)
 
     def test_revision_requires_exact_one_confirmation(self):
         revised = copy.deepcopy(self.candidate)
@@ -819,7 +934,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
         ]
         self.assertEqual(purposes[-1], "evidence")
 
-    def test_used_technical_retry_does_not_block_unreserved_confirmation(self):
+    def test_reconciled_technical_retry_does_not_block_unreserved_confirmation(self):
         revised = copy.deepcopy(self.candidate)
         revised["revision"] = 2
         revised["attempts"].update(curation=0, recovery=1, revision=1)
@@ -836,6 +951,9 @@ class KnowledgeCuratorTests(unittest.TestCase):
             },
             datetime(2026, 12, 4, 11, 59, tzinfo=timezone.utc),
         )
+        # An already reconciled historical attempt may precede a separate
+        # confirmation; an ambiguous outstanding reservation may not.
+        state["attempts"]["d" * 64]["status"] = "CONSUMED"
         self.store = InMemoryStore(state)
         self.provider.responses = [raw_envelope(decision_for(revised))]
 

@@ -38,6 +38,19 @@ _provider_request_lock = threading.Lock()
 _last_provider_request_at = None
 
 
+class InferenceEffectUnresolved(ValueError):
+    """Fence refusal or result not proven usable; never a technical retry."""
+
+    def __init__(self, status):
+        reasons = {
+            "DENIED": "live_control_changed_before_inference",
+            "RECONCILE_REQUIRED": "inference_reconcile_required",
+            "RECONCILED": "inference_reconciled_without_result",
+        }
+        self.status = status
+        super().__init__(reasons.get(status, "inference_reconcile_required"))
+
+
 def _answer_with_spacing(provider, route, prompt):
     """Serialize provider calls and space their actual start times."""
     global _last_provider_request_at
@@ -232,15 +245,22 @@ class CuratorProvider:
         return cls(routes, credentials, endpoint, catalog_check=catalog_check)
 
     def answer_items(self, row, prompt):
+        # Unlike the legacy advisory, this adapter may only send through the
+        # pipeline's live inference fence after its durable reservation.
+        raise ValueError("pipeline_control_required")
+
+    def _answer_items_transport(self, row, prompt):
+        if row not in self.routes:
+            raise ValueError("pipeline_route_unavailable")
         provider = row["provider"]
         key = self.credentials.get(provider)
         if not isinstance(key, str) or not key:
             raise advisory.InvalidAnswer("provider_credential_unavailable")
-        data = advisory.http_json(
+        data = advisory._prepare_http_json(
             advisory.ENDPOINTS[provider] + "/chat/completions",
             key,
             curator_payload_for(row, prompt),
-        )
+        )()
         try:
             if not isinstance(data, dict) or len(data["choices"]) != 1:
                 raise advisory.InvalidAnswer("response_shape")
@@ -551,17 +571,54 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
     store.commit(head, state)
     candidate = deepcopy(state_candidate)
 
+    failure_stage = "transport"
     try:
         sent_at = clock()
         remaining_spacing = 15 - (sent_at.timestamp() - request_window_started)
         if remaining_spacing > 0:
             time.sleep(remaining_spacing)
+        failure_stage = "transport"
         raw = _answer_with_spacing(provider, route, prompt)
+        failure_stage = "decision"
         if isinstance(raw, dict):
             raw = canonical(raw).decode("utf-8")
         decisions = parse_decisions(raw, [candidate])
         decision = decisions[0]
-    except Exception:
+    except InferenceEffectUnresolved as exc:
+        # Reservation and RECOVERABLE state precede the send. Do not write
+        # under expired control, retry, or mistake reconciliation for a decision.
+        reason = str(exc)
+        print("KNOWLEDGE_CURATOR_INFERENCE_HELD "
+              f"{candidate['candidate_id']} {reservation['reservation_id']} "
+              f"code={reason}", flush=True)
+        return _result(candidate, "RECOVERABLE", reason)
+    except Exception as exc:
+        refusal_codes = {
+            "pipeline_control_required",
+            "pipeline_route_unavailable",
+            "live_control_changed_before_inference",
+            "inference_reconcile_required",
+        }
+        if isinstance(exc, ValueError) and len(exc.args) == 1 \
+                and exc.args[0] in refusal_codes:
+            code = exc.args[0]
+            print("KNOWLEDGE_CURATOR_INFERENCE_HELD "
+                  f"{candidate['candidate_id']} {reservation['reservation_id']} "
+                  f"code={code}", flush=True)
+            return _result(candidate, "RECOVERABLE", code)
+        if failure_stage == "decision":
+            # A completed fenced send returned a response, so validation
+            # failure is a charged, resolved attempt rather than an ambiguous
+            # send that should block a later resume.
+            candidate = _persist(
+                store, candidate, expected_digest,
+                consume_reservation_id=reservation["reservation_id"],
+            )
+        code = advisory.diagnostic(exc)
+        # No request/response content, exception messages, URLs or credentials.
+        print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "
+              f"{candidate['candidate_id']} {reservation['reservation_id']} "
+              f"stage={failure_stage} code={code}", flush=True)
         if not technical_retry and candidate["attempts"]["recovery"] == 0 \
                 and candidate["attempts"]["curation"] < 4:
             return _infer_one(
@@ -867,6 +924,11 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
         return _save_result(
             store, working, "RECOVERABLE", "pending_operation_receipt_unavailable",
         )
+    # RESERVED alone cannot distinguish an unsent request, an ambiguous
+    # effect, or interrupted attestation. Without authenticated evidence,
+    # none authorizes another inference on resume. Keep the existing charge.
+    if reservations:
+        return _result(working, "RECOVERABLE", "inference_reservation_unresolved")
     attempts = _curator_attempt_records(state, working["candidate_id"])
     last_purpose = attempts[-1]["purpose"] if attempts else None
     if progress["next_purpose"] is not None:

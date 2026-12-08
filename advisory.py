@@ -295,7 +295,8 @@ def reserve(ledger, head, provider, c, day, now=time.time, sleep=time.sleep):
     return True
 
 
-def http_json(url, key, payload=None, limit=MAX_RESPONSE):
+def _prepare_http_json(url, key, payload=None, limit=MAX_RESPONSE):
+    """Prepare a bounded exchange; callers must execute it under their own fence."""
     headers = {"Accept": "application/json", "User-Agent": "AgentCompass/advisory"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -322,6 +323,11 @@ def http_json(url, key, payload=None, limit=MAX_RESPONSE):
         except (ValueError, UnicodeError):
             raise InvalidAnswer("response_json") from None
 
+    return exchange
+
+
+def http_json(url, key, payload=None, limit=MAX_RESPONSE):
+    exchange = _prepare_http_json(url, key, payload, limit)
     operation = os.environ.get("KNOWLEDGE_CONTROL_OPERATION")
     if payload is not None:
         if operation != "legacy_advisory":
