@@ -654,9 +654,9 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.store.commit(head, state)
         result = self.run_curate(revised, context_for(revised), run_id=960)
         self.assertEqual(result["state"], "RECOVERABLE")
-        self.assertEqual(result["receipt"]["revision_digest"], revision_digest(revised))
-        self.assertNotEqual(result["receipt"]["revision_digest"], first["receipt"]["revision_digest"])
-        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertNotIn("receipt", result)
+        self.assertEqual(self.provider.calls, 1)
 
     def test_revision_requires_exact_one_confirmation(self):
         revised = copy.deepcopy(self.candidate)
