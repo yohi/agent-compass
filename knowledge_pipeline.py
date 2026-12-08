@@ -2008,8 +2008,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         extraction_eligible.sort(key=lambda item: item[0]["source_id"])
         extraction_resume_pick = next((
             item for item in extraction_eligible
-            if item[0].get("reason") == "extraction_resume"
-            and isinstance(progress_rows.get(item[0]["source_id"]), dict)
+            if isinstance(progress_rows.get(item[0]["source_id"]), dict)
             and progress_rows[item[0]["source_id"]].get("status") == "PENDING"
         ), None)
         extraction_pick = extraction_resume_pick or (

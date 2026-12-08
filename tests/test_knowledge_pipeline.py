@@ -863,6 +863,50 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(selected, ["a-resume"])
 
+    def test_naturally_due_pending_extraction_is_selected_for_resume(self):
+        pending = source("a-pending")
+        pending.update(
+            verification_state="ACTIVE", content_sha256="a" * 64,
+            inspected="2026-12-04", expires="2026-12-06",
+        )
+        other_due = source("b-due")
+        other_due.update(
+            verification_state="ACTIVE", content_sha256="b" * 64,
+            inspected="2026-12-04", expires="2026-12-06",
+        )
+        endpoint = PipelineEndpoint(sources=[pending, other_due])
+        endpoint.snapshot["context"]["sources"] = {
+            row["id"]: row for row in (pending, other_due)
+        }
+        store = CountingStore()
+        head, state = store.load()
+        knowledge_state.begin_extraction(state, "a-pending", "a" * 64)
+        store.commit(head, state)
+        selected = []
+        content = "Agents can verify changes."
+
+        def fetch(row, _):
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(knowledge_domains, "observe_source", return_value=[]):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: selected.append(row["id"])
+                    or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(result["due_source_ids"], ["a-pending", "b-due"])
+        self.assertEqual(selected, ["a-pending"])
+
     def test_quota_unknown_does_not_inject_pending_extraction_due_source(self):
         pending = source("pending")
         pending["verification_state"] = "ACTIVE"
