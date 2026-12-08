@@ -494,7 +494,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
             1,
         )
 
-    def test_unattested_adopt_not_curated(self):
+    def test_unattested_adopt_not_curated_or_automatically_retried(self):
         self.provider.responses = [
             raw_envelope(decision_for(self.candidate)),
             raw_envelope(decision_for(self.candidate)),
@@ -507,9 +507,12 @@ class KnowledgeCuratorTests(unittest.TestCase):
         second = self.run_curate(first["candidate"], run_id=910)
         self.assertEqual(second["state"], "RECOVERABLE")
         self.assertNotEqual(second["state"], "CURATED")
-        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(second["reason"], "inference_reservation_unresolved")
+        self.assertEqual(self.provider.calls, 1)
         _, state = self.store.load()
-        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 0)
+        self.assertEqual(len(state["attempts"]), 1)
+        self.assertEqual(next(iter(state["attempts"].values()))["status"], "RESERVED")
 
     def test_api_visibility_delay_defers_without_new_inference(self):
         self.provider.responses = [
@@ -835,7 +838,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
         ]
         self.assertEqual(purposes[-1], "evidence")
 
-    def test_used_technical_retry_does_not_block_unreserved_confirmation(self):
+    def test_reconciled_technical_retry_does_not_block_unreserved_confirmation(self):
         revised = copy.deepcopy(self.candidate)
         revised["revision"] = 2
         revised["attempts"].update(curation=0, recovery=1, revision=1)
@@ -852,6 +855,9 @@ class KnowledgeCuratorTests(unittest.TestCase):
             },
             datetime(2026, 12, 4, 11, 59, tzinfo=timezone.utc),
         )
+        # An already reconciled historical attempt may precede a separate
+        # confirmation; an ambiguous outstanding reservation may not.
+        state["attempts"]["d" * 64]["status"] = "CONSUMED"
         self.store = InMemoryStore(state)
         self.provider.responses = [raw_envelope(decision_for(revised))]
 

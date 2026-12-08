@@ -57,6 +57,17 @@ each protected effect. A control change during an in-flight request is not an
 atomic cancellation: the post-check detects it and leaves the operation for
 reconciliation rather than repeating it.
 
+Curator inference distinguishes pre-effect denial from an unresolved
+post-effect result. Neither permits fallback or technical retry; a generic
+RECONCILED effect is not proof of a usable curator decision. The reservation
+is retained without attempting state writes under invalid control. Across runs,
+an outstanding reservation without an authenticated receipt is held, because
+the existing state format cannot distinguish an unsent request from an
+unreconciled send. This also conservatively holds earlier ambiguous reservations;
+no automatic refund, consumption, or replay is permitted. Ordinary provider
+failures after a successful post-fence check retain the bounded same-invocation
+technical retry.
+
 ## Evidence-bound practice extraction
 
 The maintenance stage can use the existing Gemini free-tier configuration to
@@ -65,8 +76,12 @@ unadopted practice candidates. It reuses the stage's source observation;
 the curate stage does not fetch that source a second time in the same run.
 At most one selected source advances one extraction stage per maintenance
 run; selection rotates by UTC day among the selected sources. Pending
-extraction and saved semantic candidates may use a non-protective
-revalidation slot to rebuild context, without increasing the fetch limit.
+extraction may use one extra non-protective revalidation slot. Saved semantic
+candidates allocate their complete primary/evidence source sets together within
+the existing fetch budget, reusing due selections and preserving protective,
+reserved routine, and pending extraction selections. If the complete group does
+not fit or its observed evidence fails verification, the binding remains held;
+Curate never fetches missing source documents.
 `GEMINI_API_KEY` and `GEMINI_FREE_TIER_CONFIRMED=true` are both required;
 otherwise only extraction is disabled. Offline and pull-request tests do not
 call Gemini. These flags do not grant writer authority.

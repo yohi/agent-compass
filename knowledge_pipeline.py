@@ -673,7 +673,7 @@ class _FencedProvider:
             return value
 
         def guarded(*args, **kwargs):
-            from knowledge_curator import CuratorProvider
+            from knowledge_curator import CuratorProvider, InferenceEffectUnresolved
 
             # The real transport is inaccessible through its public unguarded
             # method. Preserve injected offline provider behavior.
@@ -698,10 +698,7 @@ class _FencedProvider:
                 effect=effect,
             )
             if result["status"] != "COMPLETED":
-                raise ValueError(
-                    "live_control_changed_before_inference"
-                    if result["status"] == "DENIED" else "inference_reconcile_required"
-                )
+                raise InferenceEffectUnresolved(result["status"])
             if errors:
                 raise errors[0]
             return result.get("value")
@@ -1031,7 +1028,9 @@ _CURATOR_HOLD_REASONS = frozenset({
     "revision_limit", "revision_evidence_unavailable", "confirmation_requires_evidence",
     "evidence_expansion_limit", "evidence_expansion_unavailable",
     "terminal_candidate", "authenticated_receipt_unavailable",
-    "attestation_recovery_exhausted",
+    "attestation_recovery_exhausted", "live_control_changed_before_inference",
+    "inference_reconcile_required", "inference_reconciled_without_result",
+    "inference_reservation_unresolved",
 })
 _CURATOR_WAIT_REASONS = frozenset({
     "reconciliation_required", "curator_provider_blocked",
@@ -1160,7 +1159,8 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
             evidence_content = snapshot.get("normalized_content")
             locator = evidence["locator"]
             start, end = locator["start"], locator["end"]
-            if not isinstance(evidence_content, str) or start < 0 or end <= start \
+            if not isinstance(evidence_content, str) or locator.get("unit") != "unicode-codepoint" \
+                    or start < 0 or end <= start \
                     or end > len(evidence_content) \
                     or hashlib.sha256(evidence_content.encode("utf-8")).hexdigest() \
                     != evidence["source_sha256"]:
@@ -1609,6 +1609,62 @@ def _due_carry(sources, evidence, observations, today, selected):
     return sorted(remaining)
 
 
+def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
+                           blocked, today):
+    """Allocate complete candidate groups, not isolated secondary sources."""
+    selected = list(due)
+    limit = knowledge_domains._REVALIDATION_SLOTS
+    protected = set(extraction_pending)
+    # Preserve the routine reservation when protective work competes with
+    # routine work. Changed-only rows are not part of that reservation.
+    if any(row.get("priority") == "PROTECTIVE" for row in selected):
+        routine = [row["source_id"] for row in selected
+                   if row.get("priority") == "DUE" and row.get("reason") != "changed"]
+        protected.update(routine[:knowledge_domains._REVALIDATION_RESERVED_NONURGENT])
+
+    def order(ident):
+        return hashlib.sha256((today + "\0" + ident).encode()).hexdigest(), ident
+
+    def fit(required, reason):
+        present = {row["source_id"] for row in selected}
+        missing = required - present
+        if required & blocked or not missing <= eligible:
+            return False
+        victims = [
+            index for index in range(len(selected) - 1, -1, -1)
+            if selected[index].get("priority") != "PROTECTIVE"
+            and selected[index]["source_id"] not in protected | required
+        ]
+        needed = max(0, len(selected) + len(missing) - limit)
+        if needed > len(victims):
+            return False
+        removed = set(victims[:needed])
+        selected[:] = [row for index, row in enumerate(selected) if index not in removed]
+        selected.extend({
+            "source_id": ident, "priority": "DUE",
+            "reason": "extraction_resume" if ident in extraction_pending else reason,
+        } for ident in sorted(missing, key=order))
+        protected.update(required)
+        return True
+
+    # Keep the existing one-extra-source extraction-resume policy.
+    present = {row["source_id"] for row in selected}
+    pending = sorted((extraction_pending & eligible) - present - blocked, key=order)
+    if pending:
+        fit({pending[0]}, "extraction_resume")
+
+    # A group covered by due selection must not be made incomplete by eviction.
+    present = {row["source_id"] for row in selected}
+    for required in candidate_groups.values():
+        if required <= present and not required & blocked:
+            protected.update(required)
+    deferred = []
+    for ident in sorted(candidate_groups, key=order):
+        if not fit(candidate_groups[ident], "candidate_context_resume"):
+            deferred.append(ident)
+    return selected, deferred
+
+
 def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 
@@ -1661,7 +1717,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         quota_unknown = False
 
     extraction_pending = set()
-    candidate_context_pending = set()
+    candidate_context_pending = {}
     eligible = set()
     try:
         snapshot = endpoint.pipeline_snapshot()
@@ -1686,24 +1742,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
             } if callable(providers.get("extract")) and not quota_unknown else set()
             candidate_context_pending = {
-                candidate.get("source_id") for candidate in state["candidates"].values()
-                if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
-                and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
-                and candidate.get("type") not in {
+                candidate["candidate_id"]: {candidate["source_id"]} | {
+                    item["source_id"] for item in candidate["evidence"]
+                }
+                for candidate in state["candidates"].values()
+                if candidate["operation_kind"] == "SEMANTIC"
+                and candidate["state"] in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and candidate["type"] not in {
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
             }
-            candidate_context_pending.update(
-                item["source_id"]
-                for candidate in state["candidates"].values()
-                if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
-                and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
-                and candidate.get("type") not in {
-                    "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
-                }
-                for item in candidate.get("evidence", [])
-                if isinstance(item, dict) and isinstance(item.get("source_id"), str)
-            )
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
@@ -1836,26 +1884,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
     if stage != "curate" and state is not None:
-        pending = sorted(
-            ((extraction_pending | candidate_context_pending) & eligible)
-            - {row["source_id"] for row in due}
-            - ready_resume_source_ids,
-            key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
+        due, deferred = _select_resume_sources(
+            due, extraction_pending, candidate_context_pending, eligible,
+            ready_resume_source_ids, today,
         )
-        if pending:
-            source_id = pending[0]
-            reason = "extraction_resume" if source_id in extraction_pending \
-                else "candidate_context_resume"
-            resume_selection = {"source_id": source_id, "priority": "DUE",
-                                "reason": reason}
-            if len(due) < knowledge_domains._REVALIDATION_SLOTS:
-                due.append(resume_selection)
-            else:
-                for index in range(len(due) - 1, -1, -1):
-                    if due[index].get("priority") != "PROTECTIVE" \
-                            and due[index].get("source_id") not in extraction_pending:
-                        due[index] = resume_selection
-                        break
+        if deferred:
+            result["candidate_context_holds"] = [
+                {"candidate_id": ident, "reason": "candidate_context_unavailable"}
+                for ident in deferred
+            ]
+            result["held_candidate_ids"].extend(deferred)
         result["due_count"] = len(due)
         result["due_source_ids"] = [row["source_id"] for row in due]
         result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
@@ -1871,6 +1909,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     source_index = {row["id"]: row for row in sources if isinstance(row, dict)
                     and isinstance(row.get("id"), str)}
     extraction_fetches = []
+    observed_source_ids = set()
     for selected in due:
         if selected["source_id"] in ready_resume_source_ids:
             # A durable READY maintenance candidate is replayed from its
@@ -1880,6 +1919,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if source_row is None or not callable(fetcher):
             result["held_candidate_ids"].append(selected["source_id"])
             continue
+        # Do not reuse a stale snapshot after a failed current observation.
+        context.setdefault("source_snapshots", {}).pop(source_row["id"], None)
         try:
             fetched = fetcher(deepcopy(source_row), today)
             result["fetches"] += 1
@@ -1905,12 +1946,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 "complete": True,
                 "sha256": fetched["sha256"],
             }
-            for saved in work:
-                if isinstance(saved, dict) and saved.get("source_id") == source_row["id"] \
-                        and saved.get("operation_kind") == "SEMANTIC":
-                    binding = _observed_candidate_context(saved, context, source_row, fetched, today)
-                    if binding is not None:
-                        candidate_contexts[saved["candidate_id"]] = binding
+            observed_source_ids.add(source_row["id"])
             if selected.get("reason") != "candidate_context_resume":
                 extraction_fetches.append((
                     selected, deepcopy(source_row), deepcopy(fetched),
@@ -2051,15 +2087,31 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             }:
                 continue
             ident = saved["candidate_id"]
-            if _staged_evidence_matches(saved, candidate_contexts.get(ident), context):
+            required = candidate_context_pending.get(ident)
+            if required is not None and not required <= observed_source_ids:
+                if stage == "maintenance":
+                    candidate_contexts.pop(ident, None)
+                    if isinstance(context.get("candidate_contexts"), dict):
+                        context["candidate_contexts"].pop(ident, None)
+                    result["held_candidate_ids"].append(ident)
                 continue
+            if required is None and _staged_evidence_matches(
+                saved, candidate_contexts.get(ident), context,
+            ):
+                continue
+            if required is not None:
+                candidate_contexts.pop(ident, None)
+                if isinstance(context.get("candidate_contexts"), dict):
+                    context["candidate_contexts"].pop(ident, None)
             row = source_index.get(saved["source_id"])
             fetched = observed_snapshots.get(saved["source_id"])
             if not isinstance(row, dict) or not isinstance(fetched, dict):
                 continue
             binding = _observed_candidate_context(saved, context, row, fetched, today)
-            if binding is not None:
+            if binding is not None and _staged_evidence_matches(saved, binding, context):
                 candidate_contexts[ident] = binding
+            elif required is not None:
+                result["held_candidate_ids"].append(ident)
 
     if stage != "curate":
         disabled_reason = providers.get("extractor_disabled_reason")

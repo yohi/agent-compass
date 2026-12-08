@@ -38,6 +38,19 @@ _provider_request_lock = threading.Lock()
 _last_provider_request_at = None
 
 
+class InferenceEffectUnresolved(ValueError):
+    """Fence refusal or result not proven usable; never a technical retry."""
+
+    def __init__(self, status):
+        reasons = {
+            "DENIED": "live_control_changed_before_inference",
+            "RECONCILE_REQUIRED": "inference_reconcile_required",
+            "RECONCILED": "inference_reconciled_without_result",
+        }
+        self.status = status
+        super().__init__(reasons.get(status, "inference_reconcile_required"))
+
+
 def _answer_with_spacing(provider, route, prompt):
     """Serialize provider calls and space their actual start times."""
     global _last_provider_request_at
@@ -571,6 +584,14 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
             raw = canonical(raw).decode("utf-8")
         decisions = parse_decisions(raw, [candidate])
         decision = decisions[0]
+    except InferenceEffectUnresolved as exc:
+        # Reservation and RECOVERABLE state precede the send. Do not write
+        # under expired control, retry, or mistake reconciliation for a decision.
+        reason = str(exc)
+        print("KNOWLEDGE_CURATOR_INFERENCE_HELD "
+              f"{candidate['candidate_id']} {reservation['reservation_id']} "
+              f"code={reason}", flush=True)
+        return _result(candidate, "RECOVERABLE", reason)
     except Exception as exc:
         code = advisory.diagnostic(exc)
         if isinstance(exc, ValueError) and exc.args in (
@@ -887,6 +908,11 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
         return _save_result(
             store, working, "RECOVERABLE", "pending_operation_receipt_unavailable",
         )
+    # RESERVED alone cannot distinguish an unsent request, an ambiguous
+    # effect, or interrupted attestation. Without authenticated evidence,
+    # none authorizes another inference on resume. Keep the existing charge.
+    if reservations:
+        return _result(working, "RECOVERABLE", "inference_reservation_unresolved")
     attempts = _curator_attempt_records(state, working["candidate_id"])
     last_purpose = attempts[-1]["purpose"] if attempts else None
     if progress["next_purpose"] is not None:

@@ -1176,6 +1176,123 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["due_source_ids"], [pending["id"]])
         self.assertEqual(extracted, [pending["id"]])
 
+    def test_candidate_group_allocation_preserves_budget_and_is_deterministic(self):
+        select = knowledge_pipeline._select_resume_sources
+        groups = {"candidate-a": {"a", "b"}, "candidate-b": {"b", "c"}}
+        with patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 3):
+            chosen, held = select([], set(), groups, {"a", "b", "c"}, set(), "2026-12-05")
+            self.assertEqual({row["source_id"] for row in chosen}, {"a", "b", "c"})
+            self.assertEqual(len(chosen), 3)
+            self.assertEqual(held, [])
+            self.assertEqual((chosen, held), select(
+                [], set(), dict(reversed(list(groups.items()))), {"a", "b", "c"}, set(), "2026-12-05",
+            ))
+        due = [
+            {"source_id": "urgent", "priority": "PROTECTIVE", "reason": "expired"},
+            {"source_id": "routine", "priority": "DUE", "reason": "unverified_source"},
+            {"source_id": "pending", "priority": "DUE", "reason": "extraction_resume"},
+        ]
+        with patch.object(knowledge_domains, "_REVALIDATION_SLOTS", 3):
+            chosen, held = select(
+                due, {"pending"}, {"candidate-a": {"a", "b"}},
+                {"a", "b", "pending"}, set(), "2026-12-05",
+            )
+        self.assertEqual(chosen, due)
+        self.assertEqual(held, ["candidate-a"])
+
+    def test_multi_source_recovery_round_trips_handoff_without_curate_fetch(self):
+        import tempfile
+        from pathlib import Path
+        import knowledge_github
+
+        for scenario in ("non_due", "partial_due", "invalid_secondary", "insufficient"):
+            with self.subTest(scenario=scenario):
+                text_a = "First independent source supports scoped guidance."
+                text_b = "Second independent source confirms the same scope."
+                candidate = make_candidate(source_id="source-a", source_text=text_a)
+                candidate["state"] = "VALIDATED"
+                secondary = make_candidate(source_id="source-b", source_text=text_b)
+                candidate["evidence"].extend(secondary["evidence"])
+                rows = [source("source-a"), source("source-b")]
+                for row, content in zip(rows, (text_a, text_b)):
+                    row.update(verification_state="ACTIVE", content_sha256=hashlib.sha256(
+                        content.encode(),
+                    ).hexdigest(), expires="2027-03-01")
+                endpoint = PipelineEndpoint(sources=rows)
+                context = endpoint.snapshot["context"]
+                context["sources"] = {row["id"]: row for row in rows}
+                context["candidate_contexts"] = {}
+                endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+                state = empty_state()
+                state["candidates"][candidate["candidate_id"]] = candidate
+                store = CountingStore(state)
+                calls = []
+
+                def fetch(row, _):
+                    ident = row["id"]
+                    calls.append(ident)
+                    content = text_a if ident == "source-a" else text_b
+                    if scenario == "invalid_secondary" and ident == "source-b":
+                        content += " changed"
+                    return {"complete": True, "normalized_content": content,
+                            "final_url": row["url"], "sha256": hashlib.sha256(content.encode()).hexdigest()}
+
+                due = ([{"source_id": "source-a", "priority": "DUE", "reason": "unverified_source"}]
+                       if scenario == "partial_due" else [])
+                with patch.object(knowledge_domains, "select_revalidation", return_value=due), patch.object(
+                    knowledge_domains, "_REVALIDATION_SLOTS", 1 if scenario == "insufficient" else 10,
+                ), patch.object(knowledge_domains, "observe_source", return_value=[]):
+                    result = knowledge_pipeline.run(
+                        "assisted", store, {"fetch_source": fetch}, endpoint, Clock(), stage="maintenance",
+                    )
+                ident = candidate["candidate_id"]
+                bindings = context["candidate_contexts"]
+                if scenario == "insufficient":
+                    self.assertEqual(calls, [])
+                    self.assertIn(ident, result["held_candidate_ids"])
+                    self.assertNotIn(ident, bindings)
+                else:
+                    self.assertCountEqual(calls, ["source-a", "source-b"])
+                    self.assertEqual(len(calls), 2)
+                if scenario == "invalid_secondary":
+                    self.assertNotIn(ident, bindings)
+                if scenario in {"non_due", "partial_due"}:
+                    self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+                        candidate, bindings[ident], context,
+                    ))
+                payload = {
+                    "schema_version": 1, "repository": REPOSITORY,
+                    "run_id": endpoint.runtime["run_id"], "run_attempt": endpoint.runtime["run_attempt"],
+                    **{field: context[field] for field in (
+                        "master_sha", "workflow_blob_sha", "control_epoch",
+                        "context_digest", "policy_identity",
+                    )},
+                    "candidate_contexts": {
+                        key: knowledge_github._scope_handoff_binding(candidate, binding)
+                        for key, binding in bindings.items()
+                    },
+                }
+                with tempfile.TemporaryDirectory() as temporary:
+                    path = Path(temporary) / "handoff.json"
+                    knowledge_github._write_candidate_handoff(
+                        path, knowledge_github._fit_handoff_payload(payload),
+                    )
+                    context["candidate_contexts"] = knowledge_github._read_candidate_handoff(
+                        path, context, endpoint.runtime,
+                    )
+                received = []
+                knowledge_pipeline.run(
+                    "assisted", store, {
+                        "fetch_source": lambda *_: self.fail("curate must not fetch"),
+                        "curate": lambda value, binding, *_: received.append((value, binding)),
+                    }, endpoint, Clock(), stage="curate",
+                )
+                if scenario in {"non_due", "partial_due"}:
+                    self.assertEqual(len(received), 1)
+                    self.assertEqual(received[0][1]["verified_evidence"], candidate["evidence"])
+                else:
+                    self.assertEqual(received, [])
+
     def test_candidate_context_resume_fetches_source_without_assigning_extraction(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
         head, state = store.load()
@@ -1449,6 +1566,87 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(candidate["source_id"], "codex-harness")
         self.assertEqual(selected, ["aaa"])
+
+    def test_curator_fence_outcomes_never_trigger_retry_or_replay(self):
+        for scenario, expected_calls, reason in (
+            ("denied", 0, "live_control_changed_before_inference"),
+            ("post_read", 1, "inference_reconcile_required"),
+            ("transition", 1, "inference_reconcile_required"),
+            ("reconciled", 1, "inference_reconciled_without_result"),
+        ):
+            with self.subTest(scenario=scenario):
+                candidate = make_candidate()
+                candidate["state"] = "VALIDATED"
+                state = empty_state()
+                state["candidates"][candidate["candidate_id"]] = candidate
+                store = CountingStore(state)
+                endpoint = ReceiptPipelineEndpoint()
+                provider = StaticCuratorProvider(endpoint)
+                provider.responses = ["{}", "{}"]
+                context = make_context(candidate)
+                authority = pipeline_authority(endpoint)
+                original = endpoint.control
+                interrupted = False
+
+                def read_control():
+                    nonlocal interrupted
+                    if scenario == "denied":
+                        return control_snapshot(authority="stopped", mode="manual")
+                    if provider.calls and scenario == "post_read" and not interrupted:
+                        interrupted = True
+                        raise ValueError("fixture control read failed")
+                    if provider.calls and scenario in {"transition", "reconciled"}:
+                        return control_snapshot(epoch=8)
+                    return original
+
+                endpoint.read_master_control = read_control
+                if scenario == "reconciled":
+                    endpoint.reconcile_effect = lambda _: {"status": "RECONCILED"}
+                fenced = knowledge_pipeline._FencedProvider(provider, endpoint, 7, endpoint.runtime)
+                with patch("knowledge_curator.time.sleep"):
+                    outcome = knowledge_curator.curate(
+                        candidate, context, store, fenced, None, AdvancingFixtureClock(), authority,
+                    )
+                self.assertEqual(outcome["reason"], reason)
+                self.assertEqual(outcome["state"], "RECOVERABLE")
+                self.assertEqual(provider.calls, expected_calls)
+                self.assertEqual(store.commit_calls, 1)
+                durable = store.load()[1]
+                self.assertEqual(len(durable["attempts"]), 1)
+                self.assertEqual(next(iter(durable["attempts"].values()))["status"], "RESERVED")
+                self.assertEqual(durable["candidates"][candidate["candidate_id"]]["attempts"]["recovery"], 0)
+                self.assertFalse(outcome.get("authenticated"))
+                self.assertEqual(endpoint.comments, {})
+                endpoint.read_master_control = lambda: original
+                with patch("knowledge_curator.time.sleep"):
+                    resumed = knowledge_curator.curate(
+                        outcome["candidate"], context, store, fenced, None,
+                        AdvancingFixtureClock(), {**authority, "run_id": 103, "job_id": 104},
+                    )
+                self.assertEqual(resumed["reason"], "inference_reservation_unresolved")
+                self.assertEqual(provider.calls, expected_calls)
+                self.assertEqual(store.load()[1], durable)
+                self.assertEqual(store.commit_calls, 1)
+
+    def test_curator_fenced_ordinary_failure_keeps_bounded_retry(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store = CountingStore(state)
+        endpoint = ReceiptPipelineEndpoint()
+        provider = StaticCuratorProvider(endpoint)
+        provider.responses = ["not-json", "not-json"]
+        fenced = knowledge_pipeline._FencedProvider(provider, endpoint, 7, endpoint.runtime)
+        with patch("knowledge_curator.time.sleep"):
+            outcome = knowledge_curator.curate(
+                candidate, make_context(candidate), store, fenced, None,
+                AdvancingFixtureClock(), pipeline_authority(endpoint),
+            )
+        self.assertEqual(outcome["reason"], "technical_recovery_exhausted")
+        self.assertEqual(provider.calls, 2)
+        self.assertEqual(len(store.load()[1]["attempts"]), 2)
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["attempts"]["recovery"], 1)
 
     def test_real_curator_transport_uses_pipeline_fence_not_legacy_guard(self):
         endpoint = PipelineEndpoint()
