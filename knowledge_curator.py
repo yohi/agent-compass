@@ -606,6 +606,14 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
                   f"{candidate['candidate_id']} {reservation['reservation_id']} "
                   f"code={code}", flush=True)
             return _result(candidate, "RECOVERABLE", code)
+        if failure_stage == "decision":
+            # A completed fenced send returned a response, so validation
+            # failure is a charged, resolved attempt rather than an ambiguous
+            # send that should block a later resume.
+            candidate = _persist(
+                store, candidate, expected_digest,
+                consume_reservation_id=reservation["reservation_id"],
+            )
         code = advisory.diagnostic(exc)
         # No request/response content, exception messages, URLs or credentials.
         print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "

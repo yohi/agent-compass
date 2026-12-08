@@ -624,6 +624,10 @@ class KnowledgeCuratorTests(unittest.TestCase):
                     state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"],
                     0,
                 )
+                self.assertEqual(
+                    next(iter(state["attempts"].values()))["status"],
+                    "RESERVED",
+                )
 
     def test_invalid_response_gets_one_durable_technical_retry(self):
         self.provider.responses = ["not-json", raw_envelope(decision_for(self.candidate))]
@@ -633,7 +637,66 @@ class KnowledgeCuratorTests(unittest.TestCase):
         _, state = self.store.load()
         self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["curation"], 2)
         self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["attempts"]["recovery"], 1)
+        attempts = sorted(state["attempts"].values(), key=lambda row: row["reserved_at"])
+        self.assertEqual([row["status"] for row in attempts], ["CONSUMED", "RESERVED"])
         self.assertNotIn("not-json", canonical(state).decode("utf-8"))
+        self.attest(result)
+        resumed = self.run_curate(result["candidate"], run_id=962)
+        self.assertEqual(resumed["state"], "CURATED")
+        _, state = self.store.load()
+        self.assertEqual(
+            [row["status"] for row in sorted(
+                state["attempts"].values(), key=lambda row: row["reserved_at"],
+            )],
+            ["CONSUMED", "CONSUMED"],
+        )
+
+    def test_invalid_response_does_not_block_next_day_confirmation_after_wait_quota(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            "not-json",
+            raw_envelope(decision_for(
+                self.candidate, verdict="REVISE", revision_or_null=revised,
+            )),
+            raw_envelope(decision_for(revised)),
+        ]
+
+        first = self.run_curate()
+        self.assertEqual(self.provider.calls, 2)
+        self.attest(first)
+        head, state = self.store.load()
+        state["budgets"]["curator"].update(daily=10, monthly=10)
+        self.store.commit(head, state)
+
+        waiting = self.run_curate(first["candidate"], run_id=963)
+        self.assertEqual(waiting["reason"], "WAIT_QUOTA")
+        self.assertEqual(
+            waiting["candidate"]["curation_progress"]["next_purpose"],
+            "confirmation",
+        )
+        _, state = self.store.load()
+        self.assertEqual(
+            sorted(row["status"] for row in state["attempts"].values()),
+            ["CONSUMED", "CONSUMED"],
+        )
+
+        self.clock.instant = datetime(2026, 12, 5, 12, 0, tzinfo=timezone.utc)
+        resumed = self.run_curate(
+            waiting["candidate"], context_for(revised), run_id=964,
+        )
+        self.assertEqual(resumed["state"], "RECOVERABLE")
+        self.assertEqual(resumed["receipt"]["revision_digest"], revision_digest(revised))
+        self.assertEqual(self.provider.calls, 3)
+        _, state = self.store.load()
+        self.assertEqual(
+            [row["purpose"] for row in sorted(
+                state["attempts"].values(), key=lambda row: row["reserved_at"],
+            )],
+            ["initial", "technical", "confirmation"],
+        )
 
     def test_concurrent_reservation_count_is_not_lost_after_response(self):
         self.provider.responses = [raw_envelope(decision_for(self.candidate))]
