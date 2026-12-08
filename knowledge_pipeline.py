@@ -1653,28 +1653,41 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             sources, evidence, observations, today,
         )
         if stage != "curate" and state is not None:
-            pending = {
+            extraction_pending = {
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
-            } if callable(providers.get("extract")) else set()
-            pending.update(
+            } if callable(providers.get("extract")) and not quota_unknown else set()
+            candidate_context_pending = {
                 candidate.get("source_id") for candidate in state["candidates"].values()
                 if isinstance(candidate, dict) and candidate.get("operation_kind") == "SEMANTIC"
                 and candidate.get("state") in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
                 and candidate.get("provenance", {}).get("origin") == "gemini-extractor"
-            )
+            }
+            ready_maintenance_sources = {
+                candidate.get("source_id") for candidate in state["candidates"].values()
+                if isinstance(candidate, dict)
+                and candidate.get("state") in {"RECOVERABLE", "READY"}
+                and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
+                and isinstance(candidate.get("source_id"), str)
+            }
+            extraction_pending -= ready_maintenance_sources
+            candidate_context_pending -= ready_maintenance_sources
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
             }
             pending = sorted(
-                (pending & eligible) - {row["source_id"] for row in due},
+                ((extraction_pending | candidate_context_pending) & eligible)
+                - {row["source_id"] for row in due},
                 key=lambda ident: hashlib.sha256((today + "\0" + ident).encode()).hexdigest(),
             )
             if pending:
-                resume_selection = {"source_id": pending[0], "priority": "DUE",
-                                    "reason": "extraction_resume"}
+                source_id = pending[0]
+                reason = "extraction_resume" if source_id in extraction_pending \
+                    else "candidate_context_resume"
+                resume_selection = {"source_id": source_id, "priority": "DUE",
+                                    "reason": reason}
                 if len(due) < knowledge_domains._REVALIDATION_SLOTS:
                     due.append(resume_selection)
                 else:
@@ -1813,6 +1826,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         selected["source_id"] for selected in due
         if selected["source_id"] in source_index
         and selected["source_id"] not in ready_resume_source_ids
+        and selected.get("reason") != "candidate_context_resume"
     })
     extraction_resume_pick = next((
         selected["source_id"] for selected in due
@@ -1889,6 +1903,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                         candidate_contexts[checked["candidate_id"]] = binding
                         if checked["candidate_id"] not in persisted_work_ids:
                             work.append(checked)
+                            persisted_work_ids.add(checked["candidate_id"])
                 except Exception:
                     result["exceptions"].append({"source_id": source_row["id"],
                                                  "reason": "extraction_failed"})

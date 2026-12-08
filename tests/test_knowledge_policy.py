@@ -46,6 +46,31 @@ class KnowledgePolicyTests(unittest.TestCase):
         context["sources"][candidate["source_id"]].update(target="common", publisher="Anthropic")
         self.assertEqual(_verify_evidence(candidate, context), "source_target_mismatch")
 
+    def test_extractor_policy_checks_publisher_after_verified_codex_scope(self):
+        text = "Codex settings require verified workflow guidance."
+        candidate = make_candidate(
+            target="codex", source_text=text, scope="Codex workflow settings",
+            en="Configure Codex workflow settings.",
+        )
+        candidate["provenance"]["origin"] = "gemini-extractor"
+        context = make_context(candidate)
+        context["source_snapshots"][candidate["source_id"]].update(
+            sha256=candidate["source_sha256"], normalized_content=text,
+        )
+        source = context["sources"][candidate["source_id"]]
+        source.update(target="common", publisher="OpenAI")
+        openai_result = assess(
+            candidate, make_curator_result(candidate, context), context,
+        )
+
+        source["publisher"] = "Anthropic"
+        anthropic_result = assess(
+            candidate, make_curator_result(candidate, context), context,
+        )
+
+        self.assertEqual(openai_result["disposition"], "READY")
+        self.assertEqual(anthropic_result["disposition"], "REJECTED")
+
     def test_cross_target_retirement_uses_existing_practice_scope(self):
         text = "Claude Code settings enable permission isolation."
         candidate = make_candidate(

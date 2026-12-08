@@ -3,8 +3,9 @@ from datetime import datetime, timezone
 from datetime import timedelta
 import hashlib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
+from zoneinfo import ZoneInfo
 
 import knowledge_extractor
 import knowledge_state
@@ -43,6 +44,32 @@ class ExtractorReservationTests(unittest.TestCase):
             targets, {}, "b" * 64, "synthetic-key", True, self.config, now,
             **options,
         )
+
+    def _seed_extraction_range(self, source, content, config, now):
+        source_hash = hashlib.sha256(content.encode()).hexdigest()
+        row = {"identity": maintenance.identity(source, source_hash),
+               "fingerprint": source_hash, "cursor": 0, "origin": "initial"}
+        _, _, _, chunk_end = maintenance.make_prompt(
+            source, content, row, {}, config, True,
+        )
+        head, state = self.store.load()
+        progress = knowledge_state.begin_extraction(state, source["id"], source_hash)
+        work_id = knowledge_state.register_extraction_work(
+            state, source["id"], source_hash, 0, chunk_end, "classify",
+        )
+        reservation = knowledge_state.reserve(state, work_id, {
+            "kind": "extractor", "provider": "google-ai-studio-free-tier",
+            "role": "classify", "model": config["models"]["classify"]["id"],
+            "role_limit": config["models"]["classify"]["daily_limit"],
+            "min_interval_seconds": config["min_interval_seconds"],
+        }, now)
+        self.assertEqual(reservation["status"], "RESERVED")
+        progress.update(
+            work_id=work_id, reservation_id=reservation["reservation_id"],
+            next_cursor=chunk_end,
+        )
+        self.store.commit(head, state)
+        return work_id, reservation["reservation_id"], chunk_end
 
     def test_missing_reservation_and_disabled_extractor_never_infer(self):
         with patch.object(maintenance, "_prepare_model_transport") as prepare:
@@ -340,6 +367,8 @@ class ExtractorReservationTests(unittest.TestCase):
         targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
         outcomes = iter([{"decision": "analyze", "reason": "fixture"}, 503, 503])
+        live = [now]
+        waits = []
         def prepared(*_):
             def send():
                 value = next(outcomes)
@@ -348,20 +377,69 @@ class ExtractorReservationTests(unittest.TestCase):
                 return value
             return send
         def step(seconds):
+            live[0] = now + timedelta(seconds=seconds)
             return knowledge_extractor.extract_observation(
                 self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
                 targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                now + timedelta(seconds=seconds),
+                live[0], clock=lambda: live[0],
+                wait=lambda seconds: (waits.append(seconds),
+                                      live.__setitem__(0, live[0] + timedelta(seconds=seconds))),
             )
         with patch.object(maintenance, "_prepare_model_transport", side_effect=prepared):
             step(0)
-            step(15)
-            step(30)
-            self.assertEqual(sum(self.store.load()[1]["budgets"]["extractor"]["usage"].values()), 2)
-            step(45)
+            result = step(15)
         state = self.store.load()[1]
+        self.assertEqual(result["status"], "FAILED")
+        self.assertEqual(waits, [30])
         self.assertEqual(sum(state["budgets"]["extractor"]["usage"].values()), 3)
         self.assertEqual(state["extraction_progress"]["fixture"]["stage"], "alternate")
+        reservations = [
+            attempt for attempt in state["attempts"].values()
+            if attempt["kind"] == "extractor"
+        ]
+        self.assertEqual(len(reservations), 3)
+        self.assertEqual(
+            len({datetime.fromisoformat(item["reserved_at"].replace("Z", "+00:00"))
+                 .astimezone(ZoneInfo("America/Los_Angeles")).date()
+                 for item in reservations}),
+            1,
+        )
+
+    def test_live_pacific_day_rollover_before_send_does_not_refund_reservation(self):
+        source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        text = "Agents use event-driven scheduling to handle external events."
+        targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
+        before_midnight = datetime(2026, 12, 5, 7, 59, 50, tzinfo=timezone.utc)
+        after_midnight = datetime(2026, 12, 5, 8, 0, 1, tzinfo=timezone.utc)
+        send = Mock(return_value={"decision": "no_action", "reason": "fixture"})
+        with patch.object(maintenance, "_prepare_model_transport", return_value=send) as prepare:
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, text, targets, {}, "b" * 64, "synthetic-key", True,
+                self.config, before_midnight, clock=lambda: after_midnight,
+            )
+
+        state = self.store.load()[1]
+        self.assertEqual(result["status"], "WAIT_QUOTA")
+        prepare.assert_called_once()
+        send.assert_not_called()
+        attempts = list(state["attempts"].values())
+        self.assertEqual(len(attempts), 1)
+        self.assertEqual(attempts[0]["status"], "CONSUMED")
+        self.assertEqual(state["budgets"]["extractor"]["usage"]["gemini-3.5-flash-lite"], 1)
+
+        next_day = after_midnight + timedelta(seconds=17)
+        with patch.object(maintenance, "_prepare_model_transport", return_value=send) as prepare:
+            next_result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, text, targets, {}, "b" * 64, "synthetic-key", True,
+                self.config, next_day, clock=lambda: next_day,
+            )
+        self.assertEqual(next_result["status"], "COMPLETE")
+        prepare.assert_called_once()
+        send.assert_called_once()
+        self.assertEqual(len(self.store.load()[1]["attempts"]), 2)
 
     def test_retry_interval_starts_after_failure_and_keeps_subsecond_precision(self):
         source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
@@ -369,7 +447,10 @@ class ExtractorReservationTests(unittest.TestCase):
         text = "Agents use event-driven scheduling to handle external events."
         targets = {"common": {"id": "common", "kind": "common", "name": "Shared conventions"}}
         start = datetime(2026, 12, 4, 12, tzinfo=timezone.utc).replace(microsecond=900000)
-        responses = iter([{"decision": "analyze", "reason": "fixture"}, 503])
+        responses = iter([{"decision": "analyze", "reason": "fixture"}, 503,
+                          {"proposals": []}])
+        live = [start]
+        waits = []
         def prepared(*_):
             def send():
                 value = next(responses)
@@ -382,19 +463,25 @@ class ExtractorReservationTests(unittest.TestCase):
                 self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
                 targets, {}, "b" * 64, "synthetic-key", True, self.config, start,
             )
+            live[0] = start + timedelta(seconds=25)
             knowledge_extractor.extract_observation(
                 self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
                 targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                start + timedelta(seconds=15),
-                clock=lambda: start + timedelta(seconds=25),
+                start + timedelta(seconds=17),
+                clock=lambda: live[0],
+                wait=lambda seconds: (waits.append(seconds),
+                                      live.__setitem__(0, start + timedelta(seconds=25 + seconds))),
             )
-            result = knowledge_extractor.extract_observation(
-                self.store, self.endpoint, self.endpoint.runtime, 7, source, text,
-                targets, {}, "b" * 64, "synthetic-key", True, self.config,
-                start + timedelta(seconds=54.5),
-            )
-        self.assertEqual(result["status"], "FAILED")
-        self.assertEqual(len(self.store.load()[1]["attempts"]), 2)
+            result = self.store.load()[1]
+        self.assertEqual(waits, [30])
+        reservations = [row for row in result["attempts"].values()
+                        if row.get("kind") == "extractor"]
+        retry_time = datetime.fromisoformat(reservations[-1]["reserved_at"].replace("Z", "+00:00"))
+        self.assertGreaterEqual(
+            retry_time.timestamp(),
+            datetime.fromtimestamp((start + timedelta(seconds=25)).timestamp() + 30,
+                                   tz=timezone.utc).timestamp(),
+        )
 
     def test_auth_failure_blocks_all_models_without_alternate(self):
         source = {"id": "fixture", "target": "claude", "publisher": "Anthropic",
@@ -463,6 +550,12 @@ class ExtractorReservationTests(unittest.TestCase):
 
     def test_update_and_retirement_preserve_expected_record_digest(self):
         sources, targets, practices = compass.load_registry()
+        practices = copy.deepcopy(practices)
+        practices["BP-001"].update(
+            scope="General agent architectures",
+            en="Agents retain project-specific setup instructions.",
+            ja="エージェントはプロジェクト固有の設定手順を維持する。",
+        )
         source = sources["agents-md"]
         text = "Agents should retain project-specific setup instructions."
         row = maintenance.observe(maintenance.empty_state(), source, text, "2026-12-04")
@@ -488,3 +581,126 @@ class ExtractorReservationTests(unittest.TestCase):
                              hashlib.sha256(knowledge_extractor.canonical(practices["BP-001"])).hexdigest())
             if action == "deprecate":
                 self.assertEqual(set(candidate["proposed"]), {"practice_id", "status"})
+
+    def test_saved_chunk_range_that_fits_current_budget_is_resumed(self):
+        source = {"id": "fixture", "target": "common", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        content = "Agents have a documented workflow.\n" * 2000
+        small = copy.deepcopy(self.config)
+        small["max_input_bytes"] = 10000
+        large = copy.deepcopy(self.config)
+        large["max_input_bytes"] = 60000
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        work_id, reservation_id, saved_end = self._seed_extraction_range(
+            source, content, small, now,
+        )
+        _, _, _, current_end = maintenance.make_prompt(
+            source, content,
+            {"identity": maintenance.identity(
+                source, hashlib.sha256(content.encode()).hexdigest(),
+            ), "fingerprint": hashlib.sha256(content.encode()).hexdigest(),
+             "cursor": 0, "origin": "initial"},
+            {}, large, True,
+        )
+        self.assertLess(saved_end, current_end)
+
+        with patch.object(maintenance, "_prepare_model_transport",
+                          return_value=lambda: {"decision": "no_action", "reason": "fixture"}):
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, content, {"common": {"id": "common", "kind": "common",
+                                            "name": "Shared conventions"}},
+                {}, "b" * 64, "synthetic-key", True, large, now,
+            )
+
+        state = self.store.load()[1]
+        completed = state["extraction_progress"]["fixture"]["completed"]
+        self.assertEqual(result["status"], "CONTINUE")
+        self.assertEqual(completed["work_id"], work_id)
+        self.assertEqual(completed["reservation_id"], reservation_id)
+        self.assertEqual(completed["chunk_end"], saved_end)
+
+    def test_saved_chunk_range_that_exceeds_current_budget_gets_new_work(self):
+        source = {"id": "fixture", "target": "common", "publisher": "Anthropic",
+                  "url": "https://example.com/"}
+        content = "Agents have a documented workflow.\n" * 2000
+        large = copy.deepcopy(self.config)
+        large["max_input_bytes"] = 60000
+        small = copy.deepcopy(self.config)
+        small["max_input_bytes"] = 10000
+        now = datetime(2026, 12, 4, 12, tzinfo=timezone.utc)
+        old_work, old_reservation, old_end = self._seed_extraction_range(
+            source, content, large, now,
+        )
+        _, _, _, current_end = maintenance.make_prompt(
+            source, content,
+            {"identity": maintenance.identity(
+                source, hashlib.sha256(content.encode()).hexdigest(),
+            ), "fingerprint": hashlib.sha256(content.encode()).hexdigest(),
+             "cursor": 0, "origin": "initial"},
+            {}, small, True,
+        )
+        self.assertLess(current_end, old_end)
+
+        with patch.object(knowledge_extractor, "_call_reserved_outcome",
+                          return_value={"status": "FENCE"}):
+            result = knowledge_extractor.extract_observation(
+                self.store, self.endpoint, self.endpoint.runtime, 7,
+                source, content, {"common": {"id": "common", "kind": "common",
+                                            "name": "Shared conventions"}},
+                {}, "b" * 64, "synthetic-key", True, small, now + timedelta(seconds=15),
+            )
+
+        state = self.store.load()[1]
+        progress = state["extraction_progress"]["fixture"]
+        self.assertEqual(result["status"], "FAILED")
+        self.assertNotEqual(progress["work_id"], old_work)
+        self.assertNotEqual(progress["reservation_id"], old_reservation)
+        self.assertEqual(progress["next_cursor"], current_end)
+        self.assertEqual(state["attempts"][old_reservation]["status"], "RESERVED")
+        self.assertEqual(state["extraction_work"][old_work]["chunk_end"], old_end)
+
+    def test_retirement_applicability_uses_existing_record_text_and_scope(self):
+        text = "Codex settings retire this workflow."
+        source = {
+            "id": "fixture", "target": "common", "publisher": "OpenAI",
+            "url": "https://example.com/",
+        }
+        targets = {
+            "common": {"id": "common", "kind": "common", "name": "Shared conventions"},
+            "codex": {"id": "codex", "kind": "harness", "name": "Codex"},
+        }
+        old = {
+            "id": "BP-001", "target": "codex", "scope": "Codex workflow settings",
+            "en": "Configure Codex settings.", "ja": "Codex設定を行う。",
+            "evidence": ["fixture"],
+        }
+        excerpt_hash = hashlib.sha256(text.encode()).hexdigest()
+        archive = {
+            "source_id": "fixture", "source_url": source["url"],
+            "adoption_status": "UNADOPTED", "chunk_cursor": 0,
+            "source_sha256": hashlib.sha256(text.encode()).hexdigest(),
+            "model": "gemini-3.8-flash",
+            "proposals": [{
+                "action": "deprecate", "practice_id": "BP-001",
+                "proposed": {
+                    "target": "codex", "category": "workflow", "status": "deprecated",
+                    "scope": "Unrelated generated scope", "en": "Unrelated generated text.",
+                    "ja": "無関係な生成文。",
+                },
+                "evidence_locator": {
+                    "chunk_char_offset": 0, "quote_length": len(text),
+                    "quote_sha256": excerpt_hash,
+                },
+            }],
+        }
+
+        candidates = knowledge_extractor.convert_candidates(
+            archive, source, text, {"BP-001": old}, "b" * 64,
+            "2026-12-04T00:00:00Z", targets=targets, chunk_end=len(text),
+        )
+
+        self.assertEqual(candidates[0]["type"], "PRACTICE_RETIRE")
+        self.assertEqual(candidates[0]["proposed"], {
+            "status": "deprecated", "practice_id": "BP-001",
+        })

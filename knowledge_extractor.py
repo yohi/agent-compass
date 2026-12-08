@@ -1,6 +1,7 @@
 """Reservation-bound extraction transport; source and responses remain ephemeral."""
 
 import hashlib
+import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 from zoneinfo import ZoneInfo
@@ -23,7 +24,7 @@ def call_reserved(store, endpoint, runtime, epoch, work_id, reservation_id,
 
 
 def _call_reserved_outcome(store, endpoint, runtime, epoch, work_id, reservation_id,
-                           key, enabled, prompt, schema, config, *, now=None):
+                           key, enabled, prompt, schema, config, *, now=None, clock=None):
     if enabled is not True or not isinstance(key, str) or not key:
         return {"status": "FAILED", "code": "other"}
     try:
@@ -65,6 +66,9 @@ def _call_reserved_outcome(store, endpoint, runtime, epoch, work_id, reservation
         )
         def safe_send():
             try:
+                send_time = _completion_time(clock, current)
+                if send_time.astimezone(ZoneInfo("America/Los_Angeles")).date() != reserved_day:
+                    return {"status": "DAY_ROLLOVER"}
                 return {"status": "OK", "value": send()}
             except HTTPError as exc:
                 code = f"http_{exc.code}" if exc.code in {401, 403, 404, 429, 503} else "other"
@@ -115,10 +119,6 @@ def convert_candidates(archive, source, content, practices, registry_hash, check
             raise ValueError("extractor_locator")
         proposed = item["proposed"]
         target = proposed["target"]
-        if target not in targets or not knowledge_applicability.permits(
-                source, target, targets, excerpt, proposed["scope"], proposed["en"], proposed["ja"],
-        ):
-            raise ValueError("extractor_applicability")
         action = item["action"]
         kind = {"add": "PRACTICE_ADD", "amend": "PRACTICE_UPDATE",
                 "deprecate": "PRACTICE_RETIRE", "supersede": "PRACTICE_RETIRE"}[action]
@@ -128,6 +128,12 @@ def convert_candidates(archive, source, content, practices, registry_hash, check
                 or source["id"] not in old.get("evidence", [])
                 or old.get("target") != target):
             raise ValueError("extractor_prior_record")
+        applicability = old if kind == "PRACTICE_RETIRE" else proposed
+        if target not in targets or not knowledge_applicability.permits(
+                source, target, targets, excerpt, applicability["scope"],
+                applicability["en"], applicability.get("ja", ""),
+        ):
+            raise ValueError("extractor_applicability")
         changes = {key: proposed[key] for key in ("category", "status", "en", "ja", "scope")}
         if action == "add":
             # "candidate" is the legacy archive status, not an admissible
@@ -206,7 +212,8 @@ def _completion_time(clock, started):
 
 
 def extract_observation(store, endpoint, runtime, epoch, source, content, targets,
-                        practices, registry_hash, key, enabled, config, now, *, clock=None):
+                        practices, registry_hash, key, enabled, config, now, *, clock=None,
+                        wait=None):
     """Advance at most one reserved stage for one verified source snapshot."""
     if enabled is not True or not isinstance(key, str) or not key:
         return {"status": "DISABLED", "candidates": []}
@@ -233,7 +240,14 @@ def extract_observation(store, endpoint, runtime, epoch, source, content, target
             allowed_targets=sorted(targets) if stage != "classify" else None,
         )
         if progress["next_cursor"] not in (None, chunk_end):
-            return {"status": "HELD", "candidates": []}
+            saved_work = state["extraction_work"].get(progress["work_id"])
+            saved_end = saved_work.get("chunk_end") if isinstance(saved_work, dict) else None
+            if type(saved_end) is int and saved_end <= chunk_end:
+                prompt, excerpt, truncated, chunk_end = maintenance.make_prompt(
+                    source, content[:saved_end], row, practices, config,
+                    stage == "classify",
+                    allowed_targets=sorted(targets) if stage != "classify" else None,
+                )
         work_id = knowledge_state.register_extraction_work(
             state, source["id"], source_hash, cursor, chunk_end, stage,
         )
@@ -275,13 +289,28 @@ def extract_observation(store, endpoint, runtime, epoch, source, content, target
         outcome = _call_reserved_outcome(
             store, endpoint, runtime, epoch, work_id, reservation_id, key, enabled,
             prompt, maintenance.CLASS_SCHEMA if stage == "classify" else maintenance.ANALYSIS_SCHEMA,
-            config, now=now,
+            config, now=now, clock=clock,
         )
+        if outcome["status"] == "DAY_ROLLOVER":
+            return {"status": "WAIT_QUOTA", "candidates": []}
         if outcome["status"] == "FENCE":
             return {"status": "FAILED", "candidates": []}
         if outcome["status"] != "OK":
+            completed_at = _completion_time(clock, now)
             _record_failure(store, fenced, source["id"], work_id, reservation_id,
-                            stage, outcome["code"], day, _completion_time(clock, now), config)
+                            stage, outcome["code"], day, completed_at, config)
+            if outcome["code"] == "http_503":
+                _, failed_state = store.load()
+                failure = failed_state["extraction_progress"][source["id"]]["failure"]
+                if failure["reservation_id"] == reservation_id and failure["count"] == 1:
+                    (wait if callable(wait) else time.sleep)(30)
+                    retry_at = _completion_time(clock, completed_at)
+                    if retry_at.astimezone(ZoneInfo("America/Los_Angeles")).date().isoformat() == day:
+                        return extract_observation(
+                            store, endpoint, runtime, epoch, source, content, targets,
+                            practices, registry_hash, key, enabled, config, retry_at,
+                            clock=clock, wait=wait,
+                        )
             return {"status": "FAILED", "candidates": []}
         value = outcome["value"]
         candidates = []
