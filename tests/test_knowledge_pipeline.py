@@ -2431,6 +2431,38 @@ class KnowledgePipelineTests(unittest.TestCase):
             self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"], "READY")
             self.assertTrue(prepare.called)
 
+    def test_ordinary_maintenance_receipt_prepares_and_recovers_same_batch(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        ident = candidate["candidate_id"]
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        providers = {
+            "fetch_source": lambda *_: self.fail("curate must not fetch"),
+            "maintain": lambda *_: self.fail("receipt recovery must not reissue"),
+            "curate": lambda *_: self.fail("maintenance must not invoke curator"),
+        }
+        result = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        batch_id = result["batch_id"]
+        before = store.load()[1]
+        self.assertEqual(before["candidates"][ident]["state"], "BATCHED")
+        self.assertEqual(before["batches"][batch_id]["status"], "PREPARED")
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertIn("registry/sources.json", endpoint.created[batch_id]["files"])
+        endpoint.runtime.update({"run_id": 401, "job_id": 402})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        endpoint.snapshot["context"]["receipts"] = {}
+        with patch.object(endpoint, "create_batch", side_effect=AssertionError("duplicate batch")):
+            resumed = knowledge_pipeline.run(
+                "assisted", store, providers, endpoint, Clock(), stage="curate",
+            )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertEqual(resumed["batch_id"], batch_id)
+        self.assertEqual(store.load()[1], before)
+        self.assertEqual(len(endpoint.created), 1)
+
     def test_maintenance_stage_reports_recovered_ready_candidate(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         result = knowledge_pipeline.run(

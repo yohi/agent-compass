@@ -113,7 +113,7 @@ def _candidate_context(context: dict, candidate_id: str) -> dict:
 
 def _group_priority(group: list[dict]) -> tuple[int, str]:
     protective = any(
-        item["type"] == "SELECTION_EVIDENCE_UPDATE"
+        item["type"] in {"SELECTION_EVIDENCE_UPDATE", "SOURCE_UPDATE"}
         and item["operation_kind"] == "SUPPRESS"
         for item in group
     )
@@ -225,6 +225,37 @@ def _materialize_component(group: list[dict], context: dict) -> dict[str, bytes]
         return knowledge_domains.plan_registration(group[0], registration_context)
     if not types <= _SELECTION_TYPES:
         raise ValueError("batch_domain_component_mixed")
+
+    # SOURCE_UPDATE is shared by ordinary source monitoring and selection
+    # cohorts. Route from the trusted root registries, not a candidate claim
+    # or its scoped evidence map. Ambiguous IDs require owner disposition.
+    source_updates = [item for item in group if item["type"] == "SOURCE_UPDATE"]
+    if source_updates:
+        sources = context.get("sources")
+        selection = context.get("selection_registry")
+        if not isinstance(sources, dict) or not isinstance(selection, dict) \
+                or not isinstance(selection.get("sources"), list):
+            raise ValueError("source_update_context")
+        selection_rows = selection["sources"]
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+               for row in selection_rows):
+            raise ValueError("source_update_context")
+        selection_ids = {row["id"] for row in selection_rows}
+        if len(selection_ids) != len(selection_rows):
+            raise ValueError("source_update_context")
+        ordinary = []
+        for item in source_updates:
+            ident = item["source_id"]
+            if ident in sources and ident in selection_ids:
+                raise ValueError("source_update_domain_conflict")
+            if ident in sources:
+                ordinary.append(item)
+            elif ident not in selection_ids:
+                raise ValueError("source_update_record_changed")
+        if ordinary:
+            if len(ordinary) != len(group):
+                raise ValueError("source_update_domain_conflict")
+            return knowledge_domains.materialize_source_updates(group, context)
 
     working = copy.deepcopy(context)
     ordered = knowledge_domains._ordered_group(group)
@@ -1146,16 +1177,30 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
     working = copy.deepcopy(context)
     selected = []
     omitted = []
+    omission_reasons = []
     materialized = {}
     for group in groups:
+        group_ids = [item["candidate_id"] for item in group]
         if len(selected) + len(group) > limit:
-            omitted.append([item["candidate_id"] for item in group])
+            omitted.append(group_ids)
+            omission_reasons.append({"candidate_ids": group_ids, "reason": "batch_limit"})
             continue
         try:
             candidate_files = _materialize_component(group, working)
             _checked_files(candidate_files)
-        except (ValueError, TypeError, KeyError):
-            omitted.append([item["candidate_id"] for item in group])
+        except (ValueError, TypeError, KeyError) as exc:
+            omitted.append(group_ids)
+            # Never export raw exception text (it may contain untrusted content).
+            code = str(exc) if isinstance(exc, ValueError) else ""
+            if code not in {
+                "source_update_context", "source_update_domain_conflict",
+                "source_update_record_changed", "source_update_not_ready",
+                "source_update_maintenance_fields", "source_update_operation",
+                "selection_source_missing", "selection_cohort_evidence_incomplete",
+                "batch_domain_component_mixed", "dependency_missing",
+            }:
+                code = "component_materialization_rejected"
+            omission_reasons.append({"candidate_ids": group_ids, "reason": code})
             continue
         selected.extend(group)
         materialized.update(candidate_files)
@@ -1170,6 +1215,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
             "base": base,
             "items": [],
             "omitted_components": sorted(omitted),
+            "omission_reasons": omission_reasons,
             "files": {},
             "file_digests": {},
             "record_digests": {},
@@ -1234,6 +1280,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
         "base": base,
         "items": items,
         "omitted_components": sorted(omitted),
+        "omission_reasons": omission_reasons,
         "files": dict(sorted(proposed_files.items())),
         "file_digests": dict(sorted(file_digests.items())),
         "record_digests": changed_records,
