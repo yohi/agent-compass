@@ -756,6 +756,7 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
         )
     receipts = []
     stale_receipts = []
+    other_revision_ids = set()
     for attempt in reservations:
         attempt_context = {**normalized_context, "reservation_id": attempt["reservation_id"]}
         try:
@@ -771,25 +772,35 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             receipts.append(recovered)
         elif recovered.get("status") == "STALE_AUTHENTICATED":
             stale_receipts.append(recovered)
+        elif recovered.get("status") == "OTHER_REVISION" \
+                and attempt["status"] == "CONSUMED":
+            other_revision_ids.add(attempt["reservation_id"])
         elif recovered.get("status") == "UNAUTHENTICATED" \
-                and working["state"] in _NONCURATION_STATES \
-                and working["attempts"]["revision"] == 0 \
-                and working["attempts"]["evidence"] == 0:
-            # A matching but invalid proof for unchanged revision history is
-            # not equivalent to a consumed attempt that never emitted a receipt.
+                and working["state"] in _NONCURATION_STATES:
+            # An invalid current-revision receipt is not a prior revision or
+            # a consumed attempt that never emitted a receipt.
             return _save_result(store, working, "OWNER_REQUIRED", "receipt_conflict")
 
-    # Only the completed settlement + fresh decision pair can bypass the
-    # combined duplicate guard. Both receipts must have passed authentication,
-    # both effects must already be consumed, and no partial work may remain.
+    # Count the authenticated current-revision pair, not the entire candidate
+    # history. Only explicitly non-current consumed attempts may be excluded;
+    # missing/invalid proof cannot create a settlement exception.
+    current_reservations = [
+        row for row in reservations if row["reservation_id"] not in other_revision_ids
+    ]
+    # Both current receipts must have passed authentication, both effects
+    # must already be consumed, and no partial work may remain.
     settled_history_only = (
         working["state"] in _NONCURATION_STATES
         and all(progress[field] is None for field in (
             "pending_operation", "next_purpose", "receipt_reservation_id",
         ))
-        and len(reservations) == 2
+        and len(current_reservations) == 2
         and all(row["status"] == "CONSUMED" for row in reservations)
         and len(receipts) == 1 and len(stale_receipts) == 1
+        and {row["reservation_id"] for row in current_reservations} == {
+            receipts[0]["receipt"]["reservation_id"],
+            stale_receipts[0]["receipt"]["reservation_id"],
+        }
         and stale_receipts[0]["receipt"]["verdict"] in {"ADOPT", "NEED_EVIDENCE"}
         and stale_receipts[0]["receipt"]["semantic_risk"] in {"LOW", "MODERATE"}
     )

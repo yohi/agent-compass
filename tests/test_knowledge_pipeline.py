@@ -2734,6 +2734,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.current_master = new_master
         old_context["master_sha"] = new_master
         old_context["candidate_contexts"][ident]["master_sha"] = new_master
+        old_context["today_utc"] = Clock()().date().isoformat()
+        old_context["candidate_contexts"][ident]["today_utc"] = old_context["today_utc"]
         calls = provider.calls
 
         result = resume_saved_candidates(store, endpoint, provider)
@@ -2745,6 +2747,74 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(batch["items"][0]["receipt_master_sha"], old_master)
         self.assertEqual(batch["items"][0]["policy_identity"], policy_identity)
         self.assertEqual(store.load()[1]["candidates"][ident]["state"], "BATCHED")
+
+        # The next split run starts without the previous run's scoped context.
+        # Rebuild it through the real bounded maintenance and handoff path.
+        import tempfile
+        from pathlib import Path
+        import knowledge_github
+        context = endpoint.snapshot["context"]
+        source_id = candidates[0]["source_id"]
+        snapshot = copy.deepcopy(context["source_snapshots"][source_id])
+        row = context["sources"][source_id]
+        endpoint.snapshot["sources"] = [row]
+        context["candidate_contexts"] = {}
+        context["source_snapshots"] = {}
+        context["receipts"] = {}
+        endpoint.runtime.update({"run_id": 401, "job_id": 402})
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        fetches = []
+        def fetch(source_row, _today):
+            fetches.append(source_row["id"])
+            return copy.deepcopy(snapshot)
+        with patch.object(knowledge_domains, "select_revalidation", return_value=[]), \
+                patch.object(knowledge_domains, "observe_source", return_value=[]):
+            maintenance_result = knowledge_pipeline.run(
+                "assisted", store, {"fetch_source": fetch}, endpoint, Clock(),
+                stage="maintenance",
+            )
+        self.assertEqual(fetches, [source_id])
+        self.assertNotIn(ident, maintenance_result["held_candidate_ids"])
+        binding = context["candidate_contexts"][ident]
+        self.assertEqual(binding["master_sha"], new_master)
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+            candidates[0], binding, context,
+        ))
+        payload = {
+            "schema_version": 1, "repository": REPOSITORY,
+            "run_id": endpoint.runtime["run_id"], "run_attempt": endpoint.runtime["run_attempt"],
+            **{field: context[field] for field in (
+                "master_sha", "workflow_blob_sha", "control_epoch",
+                "context_digest", "policy_identity",
+            )},
+            "candidate_contexts": {
+                ident: knowledge_github._scope_handoff_binding(candidates[0], binding),
+            },
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "handoff.json"
+            knowledge_github._write_candidate_handoff(
+                path, knowledge_github._fit_handoff_payload(payload),
+            )
+            context["candidate_contexts"] = knowledge_github._read_candidate_handoff(
+                path, context, endpoint.runtime,
+            )
+        context["source_snapshots"] = {}
+        create_count = len(endpoint.created)
+        with patch.object(endpoint, "create_batch", side_effect=AssertionError("duplicate batch")):
+            resumed = knowledge_pipeline.run(
+                "assisted", store, {
+                    "curate": knowledge_curator.curate,
+                    "curator_provider": provider,
+                    "fetch_source": lambda *_: self.fail("curate must not fetch"),
+                }, endpoint, Clock(), stage="curate",
+            )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertEqual(resumed["batch_id"], result["batch_id"])
+        self.assertEqual(len(endpoint.created), create_count)
+        self.assertEqual(provider.calls, calls)
+        self.assertEqual(context["master_sha"], new_master)
+        self.assertEqual(context["candidate_contexts"][ident]["master_sha"], old_master)
 
     def test_f002_t06_missing_receipt_holds_only_candidate_without_inference(self):
         candidates, _contexts, _shared, store, endpoint, provider = \

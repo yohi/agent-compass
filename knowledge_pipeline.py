@@ -1743,13 +1743,28 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
             } if callable(providers.get("extract")) and not quota_unknown else set()
+            linked_batch_ids = {
+                item["candidate_id"]
+                for batch in state["batches"].values()
+                if batch["status"] in {"BATCHED", "PREPARED"}
+                for item in batch["items"]
+            }
             candidate_context_pending = {
                 candidate["candidate_id"]: {candidate["source_id"]} | {
                     item["source_id"] for item in candidate["evidence"]
                 }
                 for candidate in state["candidates"].values()
                 if candidate["operation_kind"] == "SEMANTIC"
-                and candidate["state"] in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and (
+                    candidate["state"] in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                    or (
+                        candidate["state"] in {"CURATED", "READY", "BATCHED"}
+                        and (candidate["state"] != "BATCHED"
+                             or candidate["candidate_id"] in linked_batch_ids)
+                        and (stage == "maintenance" or candidate["candidate_id"]
+                             not in context.get("candidate_contexts", {}))
+                    )
+                )
                 and candidate["type"] not in {
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
@@ -2086,10 +2101,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         for saved in work:
             if saved.get("operation_kind") != "SEMANTIC" or saved.get("state") not in {
                 "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                "CURATED", "READY", "BATCHED",
             }:
                 continue
             ident = saved["candidate_id"]
             required = candidate_context_pending.get(ident)
+            if saved["state"] in {"CURATED", "READY", "BATCHED"} and required is None:
+                # Existing scoped bindings in the combined path and unlinked
+                # batches are not new observation work. Split maintenance
+                # schedules linked semantic candidates explicitly above.
+                continue
             if required is not None and not required <= observed_source_ids:
                 if stage == "maintenance":
                     candidate_contexts.pop(ident, None)

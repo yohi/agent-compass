@@ -865,6 +865,83 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(self.store.load()[1], unresolved_state)
         self.assertEqual(self.provider.calls, 2)
 
+    def test_historical_settlement_after_revision_resumes_only_current_receipt(self):
+        revised = copy.deepcopy(self.candidate)
+        revised["revision"] = 2
+        revised["proposed"]["en"] = "Revised fixture guidance."
+        revised["provenance"]["parent_revision_digest"] = revision_digest(self.candidate)
+        self.provider.responses = [
+            raw_envelope(decision_for(self.candidate, verdict="REVISE", revision_or_null=revised)),
+            raw_envelope(decision_for(revised)),
+        ]
+        initial = self.run_curate()
+        self.attest(initial)
+        old = self.run_curate(initial["candidate"], run_id=940)
+        self.attest(old)
+        self.assertEqual(old["candidate"]["revision"], 2)
+        self.authority["master_sha"] = "a" * 40
+        context = {**context_for(revised), "master_sha": "a" * 40,
+                   "policy_identity": "b" * 64, "context_digest": "b" * 64}
+        self.endpoint.committed_receipt_policy_binding = lambda master: {
+            "workflow_blob_sha": "f" * 40, "policy_identity": "d" * 64,
+        }
+        old_id = old["receipt"]["reservation_id"]
+        prior_id = initial["receipt"]["reservation_id"]
+        state = self.store.load()[1]
+        # The unrelated prior revision must not require historical Git data.
+        with patch.object(self.endpoint, "committed_receipt_policy_binding",
+                          side_effect=OSError("history unavailable")) as lookup:
+            prior = recover_receipt_with_pointer(
+                old["candidate"], prior_id, {**context, "reservation_id": prior_id},
+                self.endpoint, self.authority, reservation=state["attempts"][prior_id],
+            )
+            self.assertEqual(prior["status"], "OTHER_REVISION")
+            lookup.assert_not_called()
+            matching = recover_receipt_with_pointer(
+                old["candidate"], old_id, {**context, "reservation_id": old_id},
+                self.endpoint, self.authority, reservation=state["attempts"][old_id],
+            )
+            self.assertEqual(matching["status"], "UNAVAILABLE")
+            lookup.assert_called_once_with("e" * 40)
+        # Candidate mismatch also cannot trigger a history lookup.
+        wrong = {**old["receipt"], "candidate_id": "0" * 64}
+        with patch("knowledge_state._receipt_from_comment", return_value=wrong), \
+                patch.object(self.endpoint, "committed_receipt_policy_binding") as lookup:
+            mismatch = recover_receipt_with_pointer(
+                old["candidate"], old_id, {**context, "reservation_id": old_id},
+                self.endpoint, self.authority, reservation=state["attempts"][old_id],
+            )
+            self.assertEqual(mismatch["status"], "UNAUTHENTICATED")
+            lookup.assert_not_called()
+
+        settled = self.run_curate(old["candidate"], context, run_id=950)
+        self.assertEqual(settled["reason"], "historical_receipt_settled")
+        self.clock.instant += timedelta(days=1)
+        self.provider.responses = [raw_envelope(decision_for(revised))]
+        fresh = self.run_curate(settled["candidate"], context, run_id=960)
+        self.assertEqual(fresh["reason"], "attestation_pending")
+        self.attest(fresh)
+        curated = self.run_curate(fresh["candidate"], context, run_id=970)
+        self.assertTrue(curated["authenticated"])
+        self.assertEqual(curated["state"], "CURATED")
+        before = self.store.load()[1]
+        self.assertEqual(len(before["attempts"]), 3)
+        self.assertTrue(all(row["status"] == "CONSUMED" for row in before["attempts"].values()))
+        resumed = self.run_curate(curated["candidate"], context, run_id=980)
+        self.assertTrue(resumed["authenticated"])
+        self.assertEqual(resumed["state"], "CURATED")
+        self.assertEqual(resumed["receipt"], fresh["receipt"])
+        self.assertEqual(resumed["pointer"], fresh["pointer"])
+        self.assertEqual(self.provider.calls, 3)
+        self.assertEqual(self.store.load()[1], before)
+        # Revision history must not suppress an invalid current-revision receipt.
+        self.endpoint.attest(old["receipt"], old["pointer"], marker=False)
+        held = self.run_curate(curated["candidate"], context, run_id=981)
+        self.assertFalse(held.get("authenticated", False))
+        self.assertEqual(held["reason"], "receipt_conflict")
+        self.assertEqual(self.store.load()[1], before)
+        self.assertEqual(self.provider.calls, 3)
+
     def test_historical_receipt_without_exact_log_remains_reserved(self):
         pending, context = self._historical_fixture(changed_policy=True)
         self.endpoint.attest(pending["receipt"], pending["pointer"], marker=False)

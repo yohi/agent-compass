@@ -1799,6 +1799,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
         return {"status": "UNAVAILABLE"}
 
     saw_matching = False
+    saw_other_revision = False
     authenticated = []
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -1811,6 +1812,29 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
             key = "reservation_id" if receipt.get("kind") == "CURATOR" else "observation_id"
             if receipt.get(key) != query_id:
                 continue
+            if curator_only and reservation is not None:
+                # Untrusted receipt identity is a negative filter only. Never
+                # fetch a historical tree for a different candidate/revision.
+                if receipt.get("candidate_id") != candidate["candidate_id"]:
+                    saw_matching = True
+                    continue
+                receipt_revision = receipt.get("revision_digest")
+                if receipt_revision != revision_digest(candidate):
+                    if (reservation.get("status") == "CONSUMED"
+                            and reservation.get("candidate_id") == candidate["candidate_id"]
+                            and reservation.get("kind") == "curator"
+                            and reservation.get("reservation_id") == query_id
+                            and reservation.get("provider") == receipt.get("provider")
+                            and reservation.get("model") == receipt.get("model")
+                            and candidate["revision"] > 1
+                            and (candidate["attempts"]["revision"] > 0
+                                 or candidate["attempts"]["evidence"] > 0)
+                            and isinstance(receipt_revision, str)
+                            and SHA256_RE.fullmatch(receipt_revision)):
+                        saw_other_revision = True
+                    else:
+                        saw_matching = True
+                    continue
             saw_matching = True
             comment_id = comment.get("id") if isinstance(comment, dict) else None
             if type(comment_id) is not int or comment_id <= 0:
@@ -1849,7 +1873,11 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
             "receipt": deepcopy(receipt),
             "pointer": pointer,
         }
-    return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}
+    # OTHER_REVISION is not authenticated evidence. It can only exclude a
+    # consumed non-current attempt from a current-revision pair count.
+    # Any matching but unusable proof takes precedence over this filter.
+    return {"status": "UNAUTHENTICATED" if saw_matching else
+            "OTHER_REVISION" if saw_other_revision else "MISSING"}
 
 
 def recover_receipt(

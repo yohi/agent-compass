@@ -905,10 +905,15 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
     def test_historical_policy_binding_uses_same_committed_paths_and_fails_closed(self):
         endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
-        master = "a" * 40
+        master = endpoint._local_head()
         blobs = {
             path: hashlib.sha256(path.encode()).hexdigest()[:40]
             for path in knowledge_github._POLICY_PATHS
+        }
+        endpoint._runtime_context = {
+            "master_sha": master,
+            "workflow_blob_sha": blobs[".github/workflows/knowledge-pipeline.yml"],
+            "control_epoch": 7, "run_id": 101, "run_attempt": 1,
         }
         entries = {path: ("100644", "blob", sha) for path, sha in blobs.items()}
         with mock.patch.object(endpoint, "_git_tree_entries", return_value=entries) as tree:
@@ -919,6 +924,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             })
             self.assertEqual(endpoint.committed_receipt_policy_binding(master), binding)
             tree.assert_called_once_with(master)
+        def committed_blob(commit, path):
+            self.assertEqual(commit, master)
+            return blobs.get(path, hashlib.sha256(path.encode()).hexdigest()[:40])
+        with mock.patch.object(endpoint, "_git_blob", side_effect=committed_blob):
+            current = endpoint.pipeline_snapshot()["context"]
+        self.assertEqual(current["policy_identity"], binding["policy_identity"])
+        self.assertEqual(current["workflow_blob_sha"], binding["workflow_blob_sha"])
         bad_entries = dict(entries)
         del bad_entries["knowledge_curator.py"]
         with mock.patch.object(endpoint, "_git_tree_entries", return_value=bad_entries):
