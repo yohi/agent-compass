@@ -778,6 +778,10 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         endpoint.current_master = plan["base"]
         endpoint.current_batch_head = "b" * 40
         endpoint.snapshot = valid_validation_snapshot(plan, context)
+        endpoint.committed_receipt_policy_binding = lambda master: {
+            "workflow_blob_sha": context["workflow_blob_sha"],
+            "policy_identity": context["policy_identity"],
+        } if master == original_base else self.fail("unexpected historical commit")
         seen_authorities = []
 
         def authenticate(pointer, candidate, candidate_context, _endpoint, authority):
@@ -798,6 +802,18 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual(len(seen_authorities), 1)
         self.assertEqual(seen_authorities[0]["master_sha"], original_base)
+        # A plan or scoped binding cannot authorize reuse if the independent
+        # committed policy no longer matches the current shared context.
+        endpoint.committed_receipt_policy_binding = lambda master: {
+            "workflow_blob_sha": context["workflow_blob_sha"],
+            "policy_identity": "0" * 64,
+        }
+        with patch("knowledge_batch.authenticate_receipt") as authenticate:
+            with self.assertRaisesRegex(ValueError, "batch_receipt_authority"):
+                knowledge_batch.validate_batch(
+                    plan, plan["base"], "b" * 40, endpoint, batch_authority(plan),
+                )
+            authenticate.assert_not_called()
 
     def test_validation_rechecks_live_refs_after_receipt_authentication(self):
         candidates, context = batch_fixture(1)

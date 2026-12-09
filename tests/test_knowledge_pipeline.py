@@ -2718,6 +2718,34 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
         self.assertEqual(provider.calls, inference_calls)
 
+    def test_compatible_historical_curator_receipt_prepares_batch_on_new_master(self):
+        candidates, _contexts, _shared, store, endpoint, provider = saved_semantic_fixture()
+        ident = candidates[0]["candidate_id"]
+        old_master = endpoint.runtime["master_sha"]
+        old_context = endpoint.snapshot["context"]
+        new_master = "c" * 40
+        policy_identity = old_context["policy_identity"]
+        workflow_blob = old_context["workflow_blob_sha"]
+        endpoint.committed_receipt_policy_binding = lambda master: {
+            "workflow_blob_sha": workflow_blob, "policy_identity": policy_identity,
+        } if master == old_master else self.fail("unexpected historical commit")
+        endpoint.control["commit_sha"] = new_master
+        endpoint.runtime.update({"master_sha": new_master, "run_id": 301, "job_id": 302})
+        endpoint.current_master = new_master
+        old_context["master_sha"] = new_master
+        old_context["candidate_contexts"][ident]["master_sha"] = new_master
+        calls = provider.calls
+
+        result = resume_saved_candidates(store, endpoint, provider)
+
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        self.assertEqual(provider.calls, calls)
+        batch = store.load()[1]["batches"][result["batch_id"]]
+        self.assertEqual(batch["base"], new_master)
+        self.assertEqual(batch["items"][0]["receipt_master_sha"], old_master)
+        self.assertEqual(batch["items"][0]["policy_identity"], policy_identity)
+        self.assertEqual(store.load()[1]["candidates"][ident]["state"], "BATCHED")
+
     def test_f002_t06_missing_receipt_holds_only_candidate_without_inference(self):
         candidates, _contexts, _shared, store, endpoint, provider = \
             saved_semantic_fixture(("c" * 64, "d" * 64))

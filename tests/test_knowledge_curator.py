@@ -809,6 +809,18 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(state["attempts"][pending["receipt"]["reservation_id"]]["status"],
                          "RESERVED")
 
+    def test_historical_receipt_route_mismatch_does_not_settle(self):
+        pending, context = self._historical_fixture(changed_policy=True)
+        head, state = self.store.load()
+        reservation = state["attempts"][pending["receipt"]["reservation_id"]]
+        reservation.update(provider="openrouter", model="fixture/model:free")
+        self.store.commit(head, state)
+        result = self.run_curate(pending["candidate"], context, run_id=950)
+        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertEqual(self.provider.calls, 1)
+        self.assertEqual(self.store.load()[1]["attempts"][
+            pending["receipt"]["reservation_id"]]["status"], "RESERVED")
+
     def test_historical_policy_mismatch_does_not_settle(self):
         pending, context = self._historical_fixture(changed_policy=True)
         self.endpoint.committed_receipt_policy_binding = lambda master: {
