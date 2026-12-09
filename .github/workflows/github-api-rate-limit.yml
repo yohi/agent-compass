@@ -1,0 +1,53 @@
+name: GitHub API rate limit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rate-limit:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Inspect repository GITHUB_TOKEN primary rate limits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_HOST: github.com
+        run: |
+          set -euo pipefail
+          # One read-only request; no PAT, checkout, or retry loop.
+          gh api --method GET /rate_limit |
+            jq -er '
+              if (.resources.core | type) != "object" then
+                error("missing core rate limit")
+              else
+                "## GitHub API primary rate limits",
+                "Observed (UTC): " + (now | todateiso8601),
+                "",
+                "| Resource | Limit | Used | Remaining | Reset (UTC) | Reset (JST) |",
+                "| --- | ---: | ---: | ---: | --- | --- |",
+                (.resources | to_entries | sort_by([(.key != "core"), .key])[] |
+                  if (.key | test("^[a-zA-Z0-9_]+$")) and
+                     ([.value.limit, .value.used, .value.remaining, .value.reset] |
+                       all(type == "number" and . >= 0 and floor == .)) then
+                    "| " + .key + " | " +
+                    ([.value.limit, .value.used, .value.remaining,
+                      (.value.reset | todateiso8601),
+                      (.value.reset + 32400 | strftime("%Y-%m-%d %H:%M:%S +09:00"))] |
+                      map(tostring) | join(" | ")) + " |"
+                  else
+                    error("invalid rate limit resource")
+                  end),
+                "",
+                "Snapshot only. Secondary rate limit remaining is not exposed by GitHub."
+              end
+            ' | tee -a "$GITHUB_STEP_SUMMARY"
