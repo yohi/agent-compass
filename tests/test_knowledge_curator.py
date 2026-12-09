@@ -798,6 +798,72 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.attest(fresh)
         adopted = self.run_curate(fresh["candidate"], context, run_id=970)
         self.assertEqual(adopted["state"], "CURATED")
+        self.assertTrue(adopted["authenticated"])
+        before = self.store.load()[1]
+        old_id = pending["receipt"]["reservation_id"]
+        fresh_id = fresh["receipt"]["reservation_id"]
+        self.assertNotEqual(old_id, fresh_id)
+        self.assertEqual(len(before["attempts"]), 2)
+        for ident in (old_id, fresh_id):
+            self.assertEqual(before["attempts"][ident]["status"], "CONSUMED")
+
+        resumed = self.run_curate(adopted["candidate"], context, run_id=980)
+        self.assertTrue(resumed["authenticated"])
+        self.assertEqual(resumed["state"], "CURATED")
+        self.assertEqual(resumed["receipt"], fresh["receipt"])
+        self.assertEqual(resumed["decision"], fresh["receipt"])
+        self.assertEqual(resumed["pointer"], fresh["pointer"])
+        self.assertNotEqual(resumed["pointer"], pending["pointer"])
+        self.assertNotEqual(resumed.get("reason"), "multiple_authenticated_receipts")
+        self.assertEqual(self.provider.calls, 2)
+        # Full state equality covers the durable attempt counters, reservation
+        # status and all quota fields (including refunds/usage).
+        self.assertEqual(self.store.load()[1], before)
+
+        # The new exception must not hide two currently valid decisions.
+        real_recover = recover_receipt_with_pointer
+        def two_current_receipts(*args, **kwargs):
+            recovered = real_recover(*args, **kwargs)
+            if recovered["status"] == "STALE_AUTHENTICATED":
+                return {**recovered, "status": "AUTHENTICATED"}
+            return recovered
+        with patch("knowledge_curator.recover_receipt_with_pointer",
+                   side_effect=two_current_receipts):
+            duplicate = self.run_curate(adopted["candidate"], context, run_id=981)
+        self.assertFalse(duplicate.get("authenticated", False))
+        self.assertEqual(duplicate["reason"], "multiple_authenticated_receipts")
+        self.assertEqual(self.store.load()[1], before)
+
+        # A matching old receipt without its original attestation must not
+        # be treated as settled accounting evidence.
+        self.endpoint.attest(pending["receipt"], pending["pointer"], marker=False)
+        invalid = self.run_curate(adopted["candidate"], context, run_id=982)
+        self.assertFalse(invalid.get("authenticated", False))
+        self.assertNotIn("decision", invalid)
+        self.assertEqual(invalid["reason"], "receipt_conflict")
+        self.assertEqual(self.store.load()[1], before)
+        self.attest(pending)
+
+        # A stale receipt on its own must never authorize adoption.
+        key = (fresh["pointer"]["issue_number"], fresh["pointer"]["comment_id"])
+        comment = self.endpoint.comments.pop(key)
+        try:
+            stale_only = self.run_curate(adopted["candidate"], context, run_id=983)
+            self.assertFalse(stale_only.get("authenticated", False))
+            self.assertNotIn("decision", stale_only)
+            self.assertEqual(self.store.load()[1], before)
+        finally:
+            self.endpoint.comments[key] = comment
+
+        # No authentication exception may bypass the existing RESERVED guard.
+        unresolved_state = copy.deepcopy(before)
+        unresolved_state["attempts"][old_id]["status"] = "RESERVED"
+        self.store = InMemoryStore(unresolved_state)
+        unresolved = self.run_curate(adopted["candidate"], context, run_id=984)
+        self.assertFalse(unresolved.get("authenticated", False))
+        self.assertEqual(unresolved["reason"], "noncuration_candidate_has_reserved_attempt")
+        self.assertEqual(self.store.load()[1], unresolved_state)
+        self.assertEqual(self.provider.calls, 2)
 
     def test_historical_receipt_without_exact_log_remains_reserved(self):
         pending, context = self._historical_fixture(changed_policy=True)

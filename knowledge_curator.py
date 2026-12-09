@@ -771,9 +771,31 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             receipts.append(recovered)
         elif recovered.get("status") == "STALE_AUTHENTICATED":
             stale_receipts.append(recovered)
-    if len(receipts) + len(stale_receipts) > 1:
+        elif recovered.get("status") == "UNAUTHENTICATED" \
+                and working["state"] in _NONCURATION_STATES \
+                and working["attempts"]["revision"] == 0 \
+                and working["attempts"]["evidence"] == 0:
+            # A matching but invalid proof for unchanged revision history is
+            # not equivalent to a consumed attempt that never emitted a receipt.
+            return _save_result(store, working, "OWNER_REQUIRED", "receipt_conflict")
+
+    # Only the completed settlement + fresh decision pair can bypass the
+    # combined duplicate guard. Both receipts must have passed authentication,
+    # both effects must already be consumed, and no partial work may remain.
+    settled_history_only = (
+        working["state"] in _NONCURATION_STATES
+        and all(progress[field] is None for field in (
+            "pending_operation", "next_purpose", "receipt_reservation_id",
+        ))
+        and len(reservations) == 2
+        and all(row["status"] == "CONSUMED" for row in reservations)
+        and len(receipts) == 1 and len(stale_receipts) == 1
+        and stale_receipts[0]["receipt"]["verdict"] in {"ADOPT", "NEED_EVIDENCE"}
+        and stale_receipts[0]["receipt"]["semantic_risk"] in {"LOW", "MODERATE"}
+    )
+    if len(receipts) + len(stale_receipts) > 1 and not settled_history_only:
         return _save_result(store, working, "OWNER_REQUIRED", "multiple_authenticated_receipts")
-    if stale_receipts:
+    if stale_receipts and not settled_history_only:
         # A historical decision under changed context/policy is accounting
         # evidence only. Do not apply its verdict, revision or evidence request.
         # Do not settle partial operations or multiple unresolved reservations.
