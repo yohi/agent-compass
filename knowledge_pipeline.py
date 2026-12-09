@@ -1720,6 +1720,24 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         state_head, state = "", None
         quota_unknown = False
 
+    # Retirement requires an explicit owner dispatch and independently
+    # verified closure/deletion of the old PR/ref; never retire on schedule.
+    retired_batches = []
+    if (mode == "assisted" and stage == "maintenance" and state is not None
+            and runtime.get("event") == "workflow_dispatch" and _owner_runtime(runtime)):
+        for batch_id, row in sorted(state["batches"].items()):
+            if row.get("status") != "PREPARED" or row.get("base") == control["master_sha"]:
+                continue
+            try:
+                retired_batches.append(knowledge_batch.retire_stale_maintenance_batch(
+                    batch_id, control["master_sha"], control["epoch"], endpoint,
+                    _FencedStore(store, endpoint, control["epoch"], runtime),
+                ))
+                state_head, state = store.load()
+                knowledge_state.validate_state(state)
+            except Exception:
+                return _summary("STATE_UNAVAILABLE", batch_retirements=retired_batches)
+
     extraction_pending = set()
     candidate_context_pending = {}
     eligible = set()
@@ -1792,6 +1810,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         source_commit=control["master_sha"],
         quota_reconciliation_required=quota_unknown,
     )
+    if retired_batches:
+        result["batch_retirements"] = retired_batches
     if mode == "offline":
         return result
 

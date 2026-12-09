@@ -2275,6 +2275,43 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.validation_snapshot.assert_not_called()
         self.assertEqual(endpoint._api.calls, [])
 
+    def test_closed_unmerged_batch_proof_requires_exact_pr_deleted_ref_and_ancestry(self):
+        base, head, current = "a" * 40, "b" * 40, "c" * 40
+        batch_id = "d" * 64
+        branch = f"knowledge-batches/{batch_id}"
+        row = {"batch_id": batch_id, "base": base, "head": head, "pr_number": 71}
+        pull = {
+            "number": 71, "state": "closed", "merged": False, "merged_at": None,
+            "head": {"ref": branch, "sha": head, "repo": {"full_name": "yohi/agent-compass"}},
+            "base": {"ref": "master", "repo": {"full_name": "yohi/agent-compass"}},
+        }
+        responses = {
+            f"repos/yohi/agent-compass/compare/{head}...{current}": {
+                "status": "diverged", "merge_base_commit": {"sha": base},
+            },
+            "repos/yohi/agent-compass/pulls/71": pull,
+        }
+        endpoint = self.require_endpoint()(api=RecordingAPI(responses), env={})
+        endpoint.canonical_merge = mock.Mock(return_value={"status": "NOT_MERGED"})
+        endpoint._git_tree_entries = mock.Mock(return_value={})
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else None)
+        self.assertEqual(endpoint.closed_unmerged_batch(row, current), {
+            "master_sha": current, "pr_number": 71, "head": head,
+            "reason": "owner_closed_unmerged_branch_deleted",
+        })
+        for change in ({"state": "open"}, {"merged": True}, {"merged_at": "2026-12-09T00:00:00Z"}):
+            responses["repos/yohi/agent-compass/pulls/71"] = {**pull, **change}
+            self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        responses["repos/yohi/agent-compass/pulls/71"] = pull
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else head)
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else None)
+        endpoint.canonical_merge.return_value = {"status": "RACE"}
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        endpoint.canonical_merge.return_value = {"status": "NOT_MERGED"}
+        endpoint._git_tree_entries.return_value = {f"adoptions/{batch_id}.json": ("100644", "blob", head)}
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+
     def test_canonical_merge_proves_exact_first_parent_batch_tree(self):
         endpoint_type = self.require_endpoint()
         base, head, merge_sha = "a" * 40, "b" * 40, "c" * 40
