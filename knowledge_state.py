@@ -1712,7 +1712,86 @@ def _iter_receipt_comments(endpoint, issue_number):
     raise ValueError("receipt_comments_incomplete")
 
 
-def _recover_matching_receipt(candidate, query_id, context, endpoint, authority, *, curator_only):
+def _historical_policy_binding(master_sha, endpoint):
+    _git_sha(master_sha, "historical_receipt_master")
+    try:
+        binding = endpoint.committed_receipt_policy_binding(master_sha)
+    except Exception:
+        raise ValueError("historical_policy_unavailable") from None
+    _require(isinstance(binding, dict) and set(binding) == {
+        "workflow_blob_sha", "policy_identity",
+    }, "historical_policy_unavailable")
+    _git_sha(binding["workflow_blob_sha"], "historical_policy_unavailable")
+    _sha256(binding["policy_identity"], "historical_policy_unavailable")
+    return binding
+
+
+def compatible_curator_receipt_context(master_sha, workflow_blob_sha, context, endpoint, authority):
+    """Bind historical issuer identity only if the current semantic contract is unchanged.
+
+    The current context, evidence and control epoch remain authoritative. This
+    does not authenticate a receipt by itself; callers must still do so.
+    """
+    _require(context.get("master_sha") == authority["master_sha"]
+             and context.get("workflow_blob_sha") == authority["workflow_blob_sha"]
+             and context.get("control_epoch") == authority["control_epoch"],
+             "receipt_current_authority")
+    if master_sha != authority["master_sha"]:
+        binding = _historical_policy_binding(master_sha, endpoint)
+        _require(binding["policy_identity"] == context.get("policy_identity")
+                 and binding["workflow_blob_sha"] == workflow_blob_sha
+                 == authority["workflow_blob_sha"], "historical_policy_changed")
+    else:
+        _require(workflow_blob_sha == authority["workflow_blob_sha"], "receipt_workflow_context")
+    old_context = {**context, "master_sha": master_sha,
+                   "workflow_blob_sha": workflow_blob_sha}
+    old_authority = {**authority, "master_sha": master_sha,
+                     "workflow_blob_sha": workflow_blob_sha}
+    return old_context, old_authority
+
+
+def _authenticate_historical_curator(receipt, pointer, candidate, context, endpoint,
+                                    authority, reservation):
+    """Authenticate a completed historical effect; not necessarily an adoptable decision."""
+    _require(receipt.get("kind") == "CURATOR" and isinstance(reservation, dict)
+             and reservation.get("kind") == "curator"
+             and reservation.get("status") in {"RESERVED", "CONSUMED"}
+             and reservation.get("candidate_id") == candidate["candidate_id"]
+             and reservation.get("reservation_id") == receipt.get("reservation_id")
+             and reservation.get("provider") == receipt.get("provider")
+             and reservation.get("model") == receipt.get("model"),
+             "historical_reservation_binding")
+    _require(context.get("master_sha") == authority["master_sha"]
+             and context.get("workflow_blob_sha") == authority["workflow_blob_sha"]
+             and context.get("control_epoch") == authority["control_epoch"],
+             "receipt_current_authority")
+    old_master = receipt.get("master_sha")
+    _require(old_master != authority["master_sha"], "historical_receipt_master")
+    _require(context.get("verified_evidence") == candidate["evidence"],
+             "historical_evidence_binding")
+    binding = _historical_policy_binding(old_master, endpoint)
+    _require(receipt.get("policy_identity") == binding["policy_identity"]
+             and receipt.get("workflow_blob_sha") == binding["workflow_blob_sha"],
+             "historical_policy_binding")
+    # The old context digest is attested by the completed original run. It is
+    # not treated as independently reconstructed current context. Exact
+    # candidate revision, evidence, reservation, epoch and run proof still
+    # have to pass the ordinary authenticator.
+    old_context = {**context, "master_sha": old_master, **binding,
+                   "context_digest": receipt.get("context_digest")}
+    old_authority = {**authority, "master_sha": old_master,
+                     "workflow_blob_sha": binding["workflow_blob_sha"]}
+    trusted = authenticate_receipt(pointer, candidate, old_context, endpoint, old_authority)
+    compatible = (
+        trusted["context_digest"] == context.get("context_digest")
+        and trusted["policy_identity"] == context.get("policy_identity")
+        and trusted["workflow_blob_sha"] == authority["workflow_blob_sha"]
+    )
+    return trusted, "AUTHENTICATED" if compatible else "STALE_AUTHENTICATED"
+
+
+def _recover_matching_receipt(candidate, query_id, context, endpoint, authority, *,
+                              curator_only, reservation=None):
     try:
         _sha256(query_id, "receipt_recovery_id")
         issue_number = authority["issue_number"]
@@ -1720,6 +1799,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
         return {"status": "UNAVAILABLE"}
 
     saw_matching = False
+    saw_other_revision = False
     authenticated = []
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -1732,6 +1812,29 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
             key = "reservation_id" if receipt.get("kind") == "CURATOR" else "observation_id"
             if receipt.get(key) != query_id:
                 continue
+            if curator_only and reservation is not None:
+                # Untrusted receipt identity is a negative filter only. Never
+                # fetch a historical tree for a different candidate/revision.
+                if receipt.get("candidate_id") != candidate["candidate_id"]:
+                    saw_matching = True
+                    continue
+                receipt_revision = receipt.get("revision_digest")
+                if receipt_revision != revision_digest(candidate):
+                    if (reservation.get("status") == "CONSUMED"
+                            and reservation.get("candidate_id") == candidate["candidate_id"]
+                            and reservation.get("kind") == "curator"
+                            and reservation.get("reservation_id") == query_id
+                            and reservation.get("provider") == receipt.get("provider")
+                            and reservation.get("model") == receipt.get("model")
+                            and candidate["revision"] > 1
+                            and (candidate["attempts"]["revision"] > 0
+                                 or candidate["attempts"]["evidence"] > 0)
+                            and isinstance(receipt_revision, str)
+                            and SHA256_RE.fullmatch(receipt_revision)):
+                        saw_other_revision = True
+                    else:
+                        saw_matching = True
+                    continue
             saw_matching = True
             comment_id = comment.get("id") if isinstance(comment, dict) else None
             if type(comment_id) is not int or comment_id <= 0:
@@ -1742,14 +1845,21 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
                 "receipt_sha256": hashlib.sha256(_canonical_bytes(receipt)).hexdigest(),
             }
             try:
-                trusted = authenticate_receipt(
-                    pointer, candidate, context, endpoint, authority,
-                )
+                if curator_only and reservation is not None \
+                        and receipt.get("master_sha") != authority["master_sha"]:
+                    trusted, status = _authenticate_historical_curator(
+                        receipt, pointer, candidate, context, endpoint, authority, reservation,
+                    )
+                else:
+                    trusted = authenticate_receipt(
+                        pointer, candidate, context, endpoint, authority,
+                    )
+                    status = "AUTHENTICATED"
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
                 continue
-            authenticated.append((trusted, pointer))
+            authenticated.append((trusted, pointer, status))
             if len(authenticated) > 1:
                 raise ValueError("duplicate_authenticated_receipts")
     except ValueError as exc:
@@ -1757,13 +1867,17 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
             raise
         return {"status": "UNAVAILABLE"}
     if authenticated:
-        receipt, pointer = authenticated[0]
+        receipt, pointer, status = authenticated[0]
         return {
-            "status": "AUTHENTICATED",
+            "status": status,
             "receipt": deepcopy(receipt),
             "pointer": pointer,
         }
-    return {"status": "UNAUTHENTICATED" if saw_matching else "MISSING"}
+    # OTHER_REVISION is not authenticated evidence. It can only exclude a
+    # consumed non-current attempt from a current-revision pair count.
+    # Any matching but unusable proof takes precedence over this filter.
+    return {"status": "UNAUTHENTICATED" if saw_matching else
+            "OTHER_REVISION" if saw_other_revision else "MISSING"}
 
 
 def recover_receipt(
@@ -1789,10 +1903,13 @@ def recover_receipt_with_pointer(
     context: dict,
     endpoint: object,
     authority: dict,
+    *,
+    reservation: dict | None = None,
 ) -> dict:
-    """Recover authenticated proof and distinguish API outages from unusable proof."""
+    """Recover current proof or, with a durable attempt, authenticate historical effects."""
     return _recover_matching_receipt(
         candidate, reservation_id, context, endpoint, authority, curator_only=True,
+        reservation=reservation,
     )
 
 

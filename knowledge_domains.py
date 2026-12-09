@@ -1893,7 +1893,12 @@ def materialize_group(group: list[dict], context: dict) -> dict[str, bytes]:
         )
         if result["disposition"] != "READY":
             raise ValueError("candidate_not_ready:" + result["reason"])
-        _apply_practice(candidate, working)
+        # The split-run handoff carries evidence per candidate, not in the
+        # shared snapshot map. Use the exact snapshots just assessed while
+        # retaining the current working registries and accumulated mutations.
+        _apply_practice(candidate, {
+            **working, "source_snapshots": candidate_context["source_snapshots"],
+        })
 
     sources = compass.index(list(working["sources"].values()))
     targets = compass.index(list(working["targets"].values()))

@@ -45,6 +45,26 @@ _GITHUB_APP_ID = 15368
 _GITHUB_APP_SLUG = "github-actions"
 _HANDOFF_MAX_BYTES = 32 * 1024 * 1024
 _HANDOFF_MAX_CANDIDATES = 100
+_POLICY_PATHS = (
+    ".github/workflows/knowledge-pipeline.yml",
+    "knowledge_github.py",
+    "knowledge_pipeline.py",
+    "knowledge_state.py",
+    "knowledge_batch.py",
+    "knowledge_curator.py",
+    "knowledge_domains.py",
+    "knowledge_policy.py",
+    "knowledge_types.py",
+    "knowledge_extractor.py",
+    "knowledge_applicability.py",
+    "maintenance.py",
+    "advisory.py",
+    "compass.py",
+    "model_selection.py",
+    "registry/knowledge-policy.json",
+    "registry/maintenance.json",
+    "registry/knowledge-control.json",
+)
 _ADAPTER_ERROR_CODES = (
     (subprocess.CalledProcessError, "SUBPROCESS_ERROR"),
     (OSError, "IO_ERROR"),
@@ -1028,6 +1048,8 @@ class GitHubPipelineEndpoint:
         # Immutable verified bytes from the last fully read state tree only.
         # Never cache the ref, commit/tree responses, control, or receipt evidence.
         self._state_blob_cache = {}
+        # Commit-addressed policy identities only; never cache mutable run/receipt proof.
+        self._receipt_policy_cache = {}
         self._control = knowledge_pipeline.GitHubControlEndpoint(
             gh=self._control_get,
         )
@@ -1267,6 +1289,31 @@ class GitHubPipelineEndpoint:
             raise ValueError("workflow_blob_unavailable")
         return self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
 
+    def committed_receipt_policy_binding(self, master_sha):
+        """Independently reconstruct the policy digest from a historical commit."""
+        self._checked_sha(master_sha, "github_commit_sha")
+        cached = self._receipt_policy_cache.get(master_sha)
+        if cached is not None:
+            return deepcopy(cached)
+        try:
+            entries = self._git_tree_entries(master_sha)
+            blobs = {}
+            for path in _POLICY_PATHS:
+                mode, kind, sha = entries[path]
+                if mode not in {"100644", "100755"} or kind != "blob":
+                    raise ValueError("historical_policy_file")
+                blobs[path] = self._checked_sha(sha, "historical_policy_blob")
+            binding = {
+                "workflow_blob_sha": blobs[".github/workflows/knowledge-pipeline.yml"],
+                "policy_identity": hashlib.sha256(canonical(blobs)).hexdigest(),
+            }
+        except (GitHubAPIError, ValueError, TypeError, KeyError):
+            raise ValueError("historical_policy_unavailable") from None
+        if len(self._receipt_policy_cache) >= 32:
+            self._receipt_policy_cache.pop(next(iter(self._receipt_policy_cache)))
+        self._receipt_policy_cache[master_sha] = deepcopy(binding)
+        return binding
+
     def runtime_context(self):
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
@@ -1376,29 +1423,9 @@ class GitHubPipelineEndpoint:
             for path in registry_paths
         }
         registry_sha256 = hashlib.sha256(canonical(registry_blobs)).hexdigest()
-        policy_paths = (
-            ".github/workflows/knowledge-pipeline.yml",
-            "knowledge_github.py",
-            "knowledge_pipeline.py",
-            "knowledge_state.py",
-            "knowledge_batch.py",
-            "knowledge_curator.py",
-            "knowledge_domains.py",
-            "knowledge_policy.py",
-            "knowledge_types.py",
-            "knowledge_extractor.py",
-            "knowledge_applicability.py",
-            "maintenance.py",
-            "advisory.py",
-            "compass.py",
-            "model_selection.py",
-            "registry/knowledge-policy.json",
-            "registry/maintenance.json",
-            "registry/knowledge-control.json",
-        )
         policy_blobs = {
             path: self._git_blob(runtime["master_sha"], path)
-            for path in policy_paths
+            for path in _POLICY_PATHS
         }
         policy_identity = hashlib.sha256(canonical(policy_blobs)).hexdigest()
         context_digest = hashlib.sha256(canonical({

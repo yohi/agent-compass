@@ -9,7 +9,9 @@ from datetime import date
 
 import auto_adoption
 import knowledge_domains
-from knowledge_state import authenticate_receipt, validate_receipt_authority
+from knowledge_state import (
+    authenticate_receipt, compatible_curator_receipt_context, validate_receipt_authority,
+)
 from knowledge_types import canonical, revision_digest, validate_candidate
 
 
@@ -917,6 +919,18 @@ def validate_batch(
         ]
         try:
             validate_receipt_authority(item_receipt_authority)
+            if item["receipt_master_sha"] != base:
+                if item["decision_kind"] != "CURATOR" \
+                        or item["context_digest"] != shared_context["context_digest"]:
+                    raise ValueError("batch_historical_context")
+                current_context = {**candidate_context, "master_sha": base,
+                                   "workflow_blob_sha": shared_context["workflow_blob_sha"]}
+                compatible_curator_receipt_context(
+                    item["receipt_master_sha"], item["receipt_workflow_blob_sha"],
+                    current_context, endpoint,
+                    {**receipt_authority, "master_sha": base,
+                     "workflow_blob_sha": shared_context["workflow_blob_sha"]},
+                )
         except (ValueError, TypeError, KeyError):
             raise ValueError("batch_receipt_authority") from None
         try:

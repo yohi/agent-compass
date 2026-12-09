@@ -903,6 +903,40 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             with self.subTest(name=name), mock.patch.object(endpoint, "_git_blob", side_effect=blobs(name)):
                 self.assertNotEqual(initial, endpoint.pipeline_snapshot()["context"]["policy_identity"])
 
+    def test_historical_policy_binding_uses_same_committed_paths_and_fails_closed(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        master = endpoint._local_head()
+        blobs = {
+            path: hashlib.sha256(path.encode()).hexdigest()[:40]
+            for path in knowledge_github._POLICY_PATHS
+        }
+        endpoint._runtime_context = {
+            "master_sha": master,
+            "workflow_blob_sha": blobs[".github/workflows/knowledge-pipeline.yml"],
+            "control_epoch": 7, "run_id": 101, "run_attempt": 1,
+        }
+        entries = {path: ("100644", "blob", sha) for path, sha in blobs.items()}
+        with mock.patch.object(endpoint, "_git_tree_entries", return_value=entries) as tree:
+            binding = endpoint.committed_receipt_policy_binding(master)
+            self.assertEqual(binding, {
+                "workflow_blob_sha": blobs[".github/workflows/knowledge-pipeline.yml"],
+                "policy_identity": hashlib.sha256(canonical(blobs)).hexdigest(),
+            })
+            self.assertEqual(endpoint.committed_receipt_policy_binding(master), binding)
+            tree.assert_called_once_with(master)
+        def committed_blob(commit, path):
+            self.assertEqual(commit, master)
+            return blobs.get(path, hashlib.sha256(path.encode()).hexdigest()[:40])
+        with mock.patch.object(endpoint, "_git_blob", side_effect=committed_blob):
+            current = endpoint.pipeline_snapshot()["context"]
+        self.assertEqual(current["policy_identity"], binding["policy_identity"])
+        self.assertEqual(current["workflow_blob_sha"], binding["workflow_blob_sha"])
+        bad_entries = dict(entries)
+        del bad_entries["knowledge_curator.py"]
+        with mock.patch.object(endpoint, "_git_tree_entries", return_value=bad_entries):
+            with self.assertRaisesRegex(ValueError, "historical_policy_unavailable"):
+                endpoint.committed_receipt_policy_binding("b" * 40)
+
     def test_extractor_provider_requires_free_flag_valid_key_and_non_pr_event(self):
         endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
         for env in (

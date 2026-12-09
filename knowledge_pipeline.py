@@ -1030,7 +1030,8 @@ _CURATOR_HOLD_REASONS = frozenset({
     "terminal_candidate", "authenticated_receipt_unavailable",
     "attestation_recovery_exhausted", "live_control_changed_before_inference",
     "inference_reconcile_required", "inference_reconciled_without_result",
-    "inference_reservation_unresolved",
+    "inference_reservation_unresolved", "historical_receipt_settled",
+    "historical_receipt_owner_required",
 })
 _CURATOR_WAIT_REASONS = frozenset({
     "reconciliation_required", "curator_provider_blocked",
@@ -1316,7 +1317,6 @@ def _candidate_result(candidate, result, context, runtime, endpoint, authority):
         and decision.get("evidence_digest") == context.get("evidence_digest")
         and decision.get("context_digest") == context.get("context_digest")
         and decision.get("policy_identity") == context.get("policy_identity")
-        and decision.get("master_sha") == context.get("master_sha")
         and decision.get("workflow_path") == ".github/workflows/knowledge-pipeline.yml"
         and decision.get("workflow_blob_sha") == context.get("workflow_blob_sha")
         and decision.get("control_epoch") == context.get("control_epoch")
@@ -1338,9 +1338,12 @@ def _candidate_result(candidate, result, context, runtime, endpoint, authority):
         return False
     receipt_authority = deepcopy(authority)
     receipt_authority.update(issuer)
-    receipt_context = deepcopy(context)
-    receipt_context["reservation_id"] = decision.get("reservation_id")
     try:
+        receipt_context, receipt_authority = knowledge_state.compatible_curator_receipt_context(
+            decision.get("master_sha"), decision.get("workflow_blob_sha"),
+            context, endpoint, receipt_authority,
+        )
+        receipt_context["reservation_id"] = decision.get("reservation_id")
         authenticated = knowledge_state.authenticate_receipt(
             pointer, value, receipt_context, endpoint, receipt_authority,
         )
@@ -1740,13 +1743,28 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
             } if callable(providers.get("extract")) and not quota_unknown else set()
+            linked_batch_ids = {
+                item["candidate_id"]
+                for batch in state["batches"].values()
+                if batch["status"] in {"BATCHED", "PREPARED"}
+                for item in batch["items"]
+            }
             candidate_context_pending = {
                 candidate["candidate_id"]: {candidate["source_id"]} | {
                     item["source_id"] for item in candidate["evidence"]
                 }
                 for candidate in state["candidates"].values()
                 if candidate["operation_kind"] == "SEMANTIC"
-                and candidate["state"] in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                and (
+                    candidate["state"] in {"DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE"}
+                    or (
+                        candidate["state"] in {"CURATED", "READY", "BATCHED"}
+                        and (candidate["state"] != "BATCHED"
+                             or candidate["candidate_id"] in linked_batch_ids)
+                        and (stage == "maintenance" or candidate["candidate_id"]
+                             not in context.get("candidate_contexts", {}))
+                    )
+                )
                 and candidate["type"] not in {
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
@@ -2083,10 +2101,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         for saved in work:
             if saved.get("operation_kind") != "SEMANTIC" or saved.get("state") not in {
                 "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                "CURATED", "READY", "BATCHED",
             }:
                 continue
             ident = saved["candidate_id"]
             required = candidate_context_pending.get(ident)
+            if saved["state"] in {"CURATED", "READY", "BATCHED"} and required is None:
+                # Existing scoped bindings in the combined path and unlinked
+                # batches are not new observation work. Split maintenance
+                # schedules linked semantic candidates explicitly above.
+                continue
             if required is not None and not required <= observed_source_ids:
                 if stage == "maintenance":
                     candidate_contexts.pop(ident, None)
@@ -2423,6 +2447,15 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             _curator_hold(result, ident, curated)
             continue
         ready_candidate = validate_candidate(curated["candidate"])
+        # Preserve the original issuer only in the candidate-scoped binding
+        # after current-context compatibility and API attestation have passed.
+        # The root context and batch base always remain the live master.
+        if curated["decision"]["master_sha"] != context.get("master_sha"):
+            candidate_contexts[ident] = {
+                **deepcopy(candidate_context),
+                "master_sha": curated["decision"]["master_sha"],
+                "workflow_blob_sha": curated["decision"]["workflow_blob_sha"],
+            }
         curated_results[ident] = deepcopy(curated)
         receipt_summary = _receipt_summary(ident, curated)
         if receipt_summary is not None:
