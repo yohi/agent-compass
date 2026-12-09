@@ -2,6 +2,12 @@ name: GitHub API rate limit
 
 on:
   workflow_dispatch:
+  # TEMPORARY: remove this branch-only push trigger before merging (#44).
+  push:
+    branches:
+      - feat/manual-github-api-rate-limit
+    paths:
+      - .github/workflows/github-api-rate-limit.yml
 
 permissions:
   contents: read
@@ -10,8 +16,11 @@ jobs:
   rate-limit:
     if: >-
       github.repository == 'yohi/agent-compass' &&
-      github.ref == 'refs/heads/master' &&
-      github.event_name == 'workflow_dispatch' &&
+      ((github.ref == 'refs/heads/master' &&
+        github.event_name == 'workflow_dispatch') ||
+       (github.ref == 'refs/heads/feat/manual-github-api-rate-limit' &&
+        github.event_name == 'push' &&
+        github.event.deleted == false)) &&
       github.actor == github.repository_owner &&
       github.triggering_actor == github.repository_owner
     runs-on: ubuntu-latest
