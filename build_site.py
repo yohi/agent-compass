@@ -37,11 +37,12 @@ def write_json(path, data):
 
 
 def model_variables_from_environment(environ):
-    return {
-        name: value
-        for name in agent_exports.MODEL_VARIABLES
-        if (value := environ.get("PAGES_MODEL_" + name, ""))
-    }
+    variables = {}
+    for name in agent_exports.PUBLISHED_MODEL_VARIABLES:
+        value = environ.get("PAGES_MODEL_" + name, "")
+        if isinstance(value, str) and (value := value.strip()):
+            variables[name] = value
+    return variables
 
 
 def bundle_name(harness, model, framework, language):

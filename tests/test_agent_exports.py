@@ -22,6 +22,18 @@ class AgentExportsTests(unittest.TestCase):
     def read(cls, path):
         return json.loads((cls.site / path).read_text(encoding="utf-8"))
 
+    def test_published_model_variable_allowlist_is_explicit(self):
+        self.assertEqual(agent_exports.PUBLISHED_MODEL_VARIABLES, frozenset({
+            "GEMINI_CLASSIFY_MODEL",
+            "GEMINI_ANALYZE_MODEL",
+            "GEMINI_COMPLEX_MODEL",
+            "GEMINI_ALTERNATE_MODEL",
+            "NVIDIA_PRIMARY_MODEL",
+            "NVIDIA_FALLBACK_MODEL",
+            "OPENROUTER_MODEL",
+            "GROQ_MODEL",
+        }))
+
     def test_model_variable_environment_uses_only_explicit_nonempty_names(self):
         variables = build_site.model_variables_from_environment({
             "PAGES_MODEL_GEMINI_CLASSIFY_MODEL": "gemini-classify",
@@ -34,6 +46,16 @@ class AgentExportsTests(unittest.TestCase):
         self.assertEqual(variables, {
             "GEMINI_CLASSIFY_MODEL": "gemini-classify",
             "NVIDIA_PRIMARY_MODEL": "moonshotai/kimi",
+        })
+
+    def test_model_variable_environment_trims_values_and_omits_whitespace_only(self):
+        variables = build_site.model_variables_from_environment({
+            "PAGES_MODEL_GEMINI_CLASSIFY_MODEL": "  gemini-classify  ",
+            "PAGES_MODEL_GROQ_MODEL": " \t ",
+        })
+
+        self.assertEqual(variables, {
+            "GEMINI_CLASSIFY_MODEL": "gemini-classify",
         })
 
     def test_manifest_and_file_identities(self):
@@ -53,8 +75,9 @@ class AgentExportsTests(unittest.TestCase):
 
     def test_model_variable_endpoint_allowlists_values_and_manifest_identity(self):
         variables = {
-            "GEMINI_ANALYZE_MODEL": 'model "alpha"\nnext',
+            "GEMINI_ANALYZE_MODEL": '  model "alpha"\nnext  ',
             "GROQ_MODEL": "openai/gpt-oss-120b",
+            "OPENROUTER_MODEL": " \t ",
             "GEMINI_COMPLEX_MODEL": "",
             "OPENROUTER_API_KEY": "must-not-be-published",
             "UNRELATED_SETTING": "also-hidden",

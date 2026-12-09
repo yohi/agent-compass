@@ -14,7 +14,7 @@ SKILL_PACKAGES = {
     "agent-compass-agents-md": (SKILL_ENTRY,),
     "agent-compass-model-selection": (SKILL_ENTRY,),
 }
-MODEL_VARIABLES = frozenset({
+PUBLISHED_MODEL_VARIABLES = frozenset({
     "GEMINI_CLASSIFY_MODEL",
     "GEMINI_ANALYZE_MODEL",
     "GEMINI_COMPLEX_MODEL",
@@ -127,9 +127,9 @@ def export(output, metadata, *, changelog=None, model_variables=None):
              intro + f"Registry SHA-256: {digest}\n\n" + "\n---\n\n".join(full[lang]))
     emit_json("api/v1/model-selection.json", metadata["model_selection"])
     variables = {
-        name: value
+        name: value.strip()
         for name, value in (model_variables or {}).items()
-        if name in MODEL_VARIABLES and isinstance(value, str) and value
+        if name in PUBLISHED_MODEL_VARIABLES and isinstance(value, str) and value.strip()
     }
     emit_json("api/v1/model-variables.json", {
         "schema_version": 1,

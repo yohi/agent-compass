@@ -49,6 +49,8 @@ def verify(get=fetch, expected=None):
         raise PublishedManifestMismatch("published snapshot differs from expected build")
     files = manifest["files"]
     for path in ENDPOINTS:
+        if path not in files:
+            raise ValueError("manifest missing endpoint: " + path)
         content = get(path)
         entry = files[path]
         if len(content) != entry["bytes"] or hashlib.sha256(content).hexdigest() != entry["sha256"]:

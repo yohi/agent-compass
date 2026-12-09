@@ -135,6 +135,16 @@ class SiteTests(unittest.TestCase):
         with self.assertRaises(health.PublishedManifestMismatch):
             health.verify(served.__getitem__, expected=expected + b" ")
 
+        legacy_manifest = json.loads(expected)
+        del legacy_manifest["files"]["api/v1/model-variables.json"]
+        served["api/v1/manifest.json"] = json.dumps(legacy_manifest).encode()
+        with self.assertRaisesRegex(
+            ValueError,
+            "manifest missing endpoint: api/v1/model-variables.json",
+        ):
+            health.verify(served.__getitem__)
+        served["api/v1/manifest.json"] = expected
+
         served["api/v1/model-variables.json"] = b'{"schema_version":1}'
         with self.assertRaisesRegex(ValueError, "endpoint digest mismatch"):
             health.verify(served.__getitem__, expected=expected)
