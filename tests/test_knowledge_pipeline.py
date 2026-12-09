@@ -2463,6 +2463,80 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(store.load()[1], before)
         self.assertEqual(len(endpoint.created), 1)
 
+    def test_owner_retirement_of_stale_batch_reobserves_and_rebatches(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        ident = candidate["candidate_id"]
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        old_id = first["batch_id"]
+        old_row = copy.deepcopy(store.load()[1]["batches"][old_id])
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.current_master = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                                 "event": "workflow_dispatch", "actor": "yohi",
+                                 "triggering_actor": "yohi"})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        endpoint.snapshot["sources"] = [
+            endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        ]
+        receipts = []
+
+        def maintain(value, obs, context, _store, fenced, _clock, authority):
+            receipt = knowledge_domains.maintenance_receipt(value, obs, context, authority)
+            pointer = knowledge_state.publish_receipt(receipt, fenced, authority)
+            receipts.append(receipt)
+            return {"candidate": value, "pointer": pointer}
+
+        proof = {"master_sha": "c" * 40, "pr_number": old_row["pr_number"],
+                 "head": old_row["head"], "reason": "owner_closed_unmerged_branch_deleted"}
+        endpoint.closed_unmerged_batch = lambda *_: proof
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": candidate["source_id"]}]):
+            staged = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda *_: {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+                 "maintain": maintain},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(staged["batch_retirements"], [{"status": "RETIRED", "batch_id": old_id}])
+        self.assertEqual(staged.get("attestation_pending_candidate_ids"), [ident], staged)
+        retired = store.load()[1]["batches"][old_id]
+        self.assertEqual(retired, {**old_row, "status": "RETIRED", "retirement": proof})
+        self.assertEqual(store.load()[1]["candidates"][ident]["state"], "RECOVERABLE")
+        self.assertEqual(len(receipts), 1)
+        endpoint.attest(receipts[0])
+        endpoint.runtime.update({"run_id": 401, "job_id": 402})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        resumed = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertNotEqual(resumed["batch_id"], old_id)
+        self.assertEqual(store.load()[1]["batches"][old_id], retired)
+        self.assertEqual(len(endpoint.created), 2)
+
+    def test_retirement_denied_without_exact_closed_unmerged_proof(self):
+        _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        before = store.load()
+        endpoint.current_master = "c" * 40
+        for proof in (None, {"status": "MERGED"}, {"status": "RACE"}):
+            endpoint.closed_unmerged_batch = lambda *_: proof
+            result = knowledge_batch.retire_stale_maintenance_batch(
+                first["batch_id"], "c" * 40, 7, endpoint, store,
+            )
+            self.assertEqual(result["status"], "HOLD")
+            self.assertEqual(store.load(), before)
+
     def test_maintenance_stage_reports_recovered_ready_candidate(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         result = knowledge_pipeline.run(
@@ -2595,6 +2669,30 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(recovered["status"], "AUTHENTICATED")
         self.assertEqual(recovered["receipt"]["master_sha"], "c" * 40)
+
+    def test_distinct_historical_maintenance_receipts_do_not_conflict(self):
+        candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
+        context = copy.deepcopy(endpoint.snapshot["context"])
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
+        context["master_sha"] = "c" * 40
+        binding = knowledge_pipeline._maintenance_candidate_context(
+            context, candidate, observation, context["sources"][candidate["source_id"]],
+            None, "2026-12-05",
+        )
+        authority = pipeline_authority(endpoint)
+        receipt = knowledge_domains.maintenance_receipt(candidate, observation, binding, authority)
+        knowledge_state.publish_receipt(receipt, endpoint, authority)
+        endpoint.attest(receipt)
+        # Historical authentication independently resolves the committed blob.
+        endpoint.committed_workflow_blobs["c" * 40] = {
+            authority["workflow_path"]: authority["workflow_blob_sha"],
+        }
+        endpoint.runtime.update({"master_sha": "d" * 40, "run_id": 105, "job_id": 106})
+        binding["master_sha"] = "d" * 40
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, binding, endpoint, pipeline_authority(endpoint),
+        )
+        self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
 
     def test_changed_master_and_workflow_receipt_certified_stale_master(self):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()

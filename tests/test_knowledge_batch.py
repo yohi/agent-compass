@@ -352,7 +352,11 @@ def ordinary_source_fixture(source_ids, *, semantic=False, prior_hash=False):
         "run_id": 101, "run_attempt": 1, "job_id": 102,
     }
     for index, source_id in enumerate(source_ids):
+        # Keep real source identities/schema, independent of live maintenance.
         source = context["sources"][source_id]
+        for field in ("content_sha256", "verification_state", "inspected",
+                      "expires", "last_attempt_at", "last_error"):
+            source.pop(field, None)
         if prior_hash:
             source.update(content_sha256="a" * 64, verification_state="ACTIVE",
                           inspected="2026-11-27", expires="2027-02-25")
@@ -437,6 +441,22 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
             )
         self.assertTrue(validated["valid"])
         self.assertEqual(authenticate.call_count, 12)
+
+    def test_ordinary_fixture_is_independent_of_already_suppressed_registry(self):
+        source_ids = ("copilot-instructions", "codex-prompting")
+        candidates, context = ordinary_source_fixture(source_ids)
+        before = knowledge_batch.plan_batch(candidates, context)
+        committed = make_shared_context(today_utc="2026-12-09")
+        for ident in source_ids:
+            committed["sources"][ident].update(
+                verification_state="STALE", last_error="verified_changed",
+                last_attempt_at="2026-12-09T00:00:00Z",
+            )
+        with patch(__name__ + ".make_shared_context", return_value=committed):
+            candidates, context = ordinary_source_fixture(source_ids)
+        after = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(before, after)
+        self.assertEqual(len(after["record_digests"]), 2)
 
     def test_ordinary_source_suppression_preserves_last_good_metadata(self):
         candidates, context = ordinary_source_fixture(("agent-skills",), prior_hash=True)

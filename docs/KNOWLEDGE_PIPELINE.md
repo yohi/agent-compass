@@ -204,6 +204,24 @@ offline Task 9 authorization.
 
 ## Run summaries and recovery
 
+### Owner-authorized abandonment of an unmerged maintenance batch
+
+A failed-CI PREPARED maintenance batch must not be edited, rebased, squash
+merged, or adopted against a changed master. If the Owner chooses to abandon
+it, close the exact PR **unmerged** and delete its dedicated
+`knowledge-batches/<batch-id>` branch. Never recreate that ref or reopen the
+retired PR. After the corrective master merge, manually dispatch assisted mode
+as the repository Owner. Maintenance verifies canonical non-merge, divergent
+ancestry from the exact old base, absence of the adoption receipt on current
+master, the closed unmerged PR's identity and the deleted branch. Only then
+does a fenced atomic state update preserve the old batch as `RETIRED` and
+return its maintenance candidates to `RECOVERABLE` for current observation.
+The old receipt is never current adoption authority. Scheduled runs, open or
+merged PRs, incomplete BATCHED rows, unknown evidence, semantic/mixed batches
+and conflicting active batch links do not qualify. No automatic PR/ref deletion
+or State reset is performed. Review the `batch_retirements` summary; an
+unresolved HOLD is not proof of abandonment.
+
 Pipeline summaries contain bounded identifiers and fixed reason codes, not
 source bodies, prompts, provider responses, secrets or arbitrary exceptions.
 Review due/carry source IDs, fetch/suppression/refresh counts, held and ready

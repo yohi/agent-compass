@@ -479,6 +479,24 @@ def validate_state(state: dict) -> KnowledgeState:
     for ident, value in batches.items():
         _sha256(ident, "batch_id")
         _require(isinstance(value, dict), "batch_record")
+        if value.get("status") == "RETIRED" or "retirement" in value:
+            marker = value.get("retirement")
+            _require(value.get("status") == "RETIRED"
+                     and value.get("batch_id") == ident
+                     and isinstance(marker, dict)
+                     and set(marker) == {"master_sha", "pr_number", "head", "reason"}
+                     and marker.get("reason") == "owner_closed_unmerged_branch_deleted"
+                     and type(marker.get("pr_number")) is int
+                     and marker["pr_number"] > 0
+                     and marker["pr_number"] == value.get("pr_number")
+                     and marker["head"] == value.get("head")
+                     and marker["master_sha"] != value.get("base")
+                     and not any(field in value for field in (
+                         "merge_sha", "publication_manifest_sha256", "publication_dispatch",
+                     )), "batch_retirement_shape")
+            _git_sha(marker["master_sha"], "batch_retirement_master")
+            _git_sha(marker["head"], "batch_retirement_head")
+            _git_sha(value.get("base"), "batch_retirement_base")
         if "publication_manifest_sha256" in value:
             _sha256(
                 value["publication_manifest_sha256"],
@@ -2048,7 +2066,10 @@ def recover_maintenance_receipt_for_candidate(
                 return {"status": "CONFLICT"}
     except (ValueError, TypeError, KeyError):
         return {"status": "UNAVAILABLE"}
-    if not authenticated and len(stale_authenticated) > 1:
+    # Distinct historical masters can have completed re-observations.
+    # They authorize no current adoption; same-master duplicates still conflict.
+    stale_masters = [receipt["master_sha"] for receipt in stale_authenticated]
+    if not authenticated and len(stale_masters) != len(set(stale_masters)):
         return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, observation = authenticated[0]
@@ -2062,7 +2083,7 @@ def recover_maintenance_receipt_for_candidate(
         # Pending execution is neither authenticated nor certified stale/failed.
         # Do not reobserve or reissue while the producing run is still active.
         return {"status": "PENDING_ATTESTATION"}
-    if stale_authenticated:
+    if stale_authenticated and not unresolved_matches:
         return {"status": "STALE_MASTER"}
     if failed_steps and not unresolved_matches:
         return {"status": "FAILED_STEP"}

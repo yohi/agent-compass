@@ -2542,6 +2542,48 @@ class GitHubPipelineEndpoint:
             raise ValueError("github_merge_response")
         return {"merged": True, "merge_sha": merge_sha}
 
+    def closed_unmerged_batch(self, batch, current_base):
+        """Read-only proof for explicitly abandoned PREPARED maintenance batches."""
+        batch_id = batch["batch_id"]
+        branch = f"knowledge-batches/{batch_id}"
+        old_base, head, number = batch["base"], batch["head"], batch["pr_number"]
+        self._checked_sha(current_base, "github_retirement_master")
+        self._checked_sha(old_base, "github_retirement_base")
+        self._checked_sha(head, "github_retirement_head")
+        self._positive_id(number, "github_retirement_pr")
+        if old_base == current_base or self.current_ref("master") != current_base:
+            return None
+        if self.canonical_merge(batch_id) != {"status": "NOT_MERGED"}:
+            return None
+        # No fast-forward, squash adoption receipt, or unrelated ancestry.
+        comparison = self._request(
+            "GET", f"repos/{REPOSITORY}/compare/{head}...{current_base}",
+        )
+        if (not isinstance(comparison, dict) or comparison.get("status") != "diverged"
+                or not isinstance(comparison.get("merge_base_commit"), dict)
+                or comparison["merge_base_commit"].get("sha") != old_base):
+            return None
+        if f"adoptions/{batch_id}.json" in self._git_tree_entries(current_base):
+            return None
+        pull = self._request("GET", f"repos/{REPOSITORY}/pulls/{number}")
+        if (not isinstance(pull, dict) or pull.get("number") != number
+                or pull.get("state") != "closed" or pull.get("merged") is not False
+                or "merged_at" not in pull or pull["merged_at"] is not None):
+            return None
+        for field, ref in (("head", branch), ("base", "master")):
+            side = pull.get(field)
+            if (not isinstance(side, dict) or side.get("ref") != ref
+                    or not isinstance(side.get("repo"), dict)
+                    or side["repo"].get("full_name") != REPOSITORY):
+                return None
+        if (pull["head"].get("sha") != head or self.current_ref(branch) is not None
+                or self.current_ref("master") != current_base):
+            return None
+        return {
+            "master_sha": current_base, "pr_number": number, "head": head,
+            "reason": "owner_closed_unmerged_branch_deleted",
+        }
+
     def canonical_merge(self, batch_id):
         """Prove an exact merge in the current first-parent master history."""
         if not isinstance(batch_id, str) \

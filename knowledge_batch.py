@@ -1057,6 +1057,63 @@ def validate_batch(
     }
 
 
+def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
+                                   endpoint: object, store: object) -> dict:
+    """Retire only an owner-closed, branch-deleted, provably unmerged batch.
+
+    Caller supplies an owner-dispatched assisted runtime and fenced store.
+    Never delete identities, reinterpret old receipts, or write PRs/refs.
+    """
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if (not isinstance(batch_id, str) or not _SHA256.fullmatch(batch_id)
+            or not isinstance(current_base, str) or not _GIT_SHA.fullmatch(current_base)):
+        return held
+    try:
+        state_head, state = store.load()
+        row = state["batches"].get(batch_id)
+        if (not isinstance(row, dict) or row.get("status") != "PREPARED"
+                or row.get("batch_id") != batch_id or row.get("base") == current_base
+                or not isinstance(row.get("base"), str) or not _GIT_SHA.fullmatch(row["base"])
+                or row.get("control_epoch") != epoch
+                or row.get("branch") != f"knowledge-batches/{batch_id}"
+                or not isinstance(row.get("head"), str) or not _GIT_SHA.fullmatch(row["head"])
+                or type(row.get("pr_number")) is not int or row["pr_number"] <= 0
+                or not isinstance(row.get("items"), list) or not row["items"]):
+            return held
+        ids = set()
+        for item in row["items"]:
+            ident = item["candidate_id"]
+            candidate = validate_candidate(state["candidates"][ident])
+            if (ident in ids or item.get("decision_kind") != "MAINTENANCE"
+                    or item.get("receipt_master_sha") != row["base"]
+                    or candidate["state"] != "BATCHED"
+                    or candidate["operation_kind"] not in {"SUPPRESS", "REFRESH", "RESTORE"}
+                    or revision_digest(candidate) != item.get("revision_digest")):
+                return held
+            ids.add(ident)
+        for other_id, other in state["batches"].items():
+            if (other_id != batch_id and other.get("status") in {"BATCHED", "PREPARED"}
+                    and any(item["candidate_id"] in ids for item in other["items"])):
+                return held
+        proof = endpoint.closed_unmerged_batch(copy.deepcopy(row), current_base)
+        expected = {
+            "master_sha": current_base, "pr_number": row["pr_number"],
+            "head": row["head"], "reason": "owner_closed_unmerged_branch_deleted",
+        }
+        if proof != expected or endpoint.current_ref("master") != current_base:
+            return held
+    except Exception:
+        return held
+    # Single CAS under the existing control fence. New observations and newly
+    # authenticated receipts are required; never restore READY here.
+    row["status"] = "RETIRED"
+    row["retirement"] = expected
+    for ident in ids:
+        state["candidates"][ident]["state"] = "RECOVERABLE"
+    store.commit(state_head, state)
+    return {"status": "RETIRED", "batch_id": batch_id}
+
+
 def reconcile_merge(batch: dict, endpoint: object, store: object) -> dict:
     """Record only a merge proven in the canonical ancestry and exact merge tree."""
     if not isinstance(batch, dict):
