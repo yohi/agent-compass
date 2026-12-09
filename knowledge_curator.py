@@ -755,11 +755,13 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             state, working["candidate_id"],
         )
     receipts = []
+    stale_receipts = []
     for attempt in reservations:
         attempt_context = {**normalized_context, "reservation_id": attempt["reservation_id"]}
         try:
             recovered = recover_receipt_with_pointer(
                 working, attempt["reservation_id"], attempt_context, endpoint, authority,
+                reservation=attempt,
             )
         except (ValueError, TypeError, KeyError):
             return _save_result(store, working, "OWNER_REQUIRED", "receipt_conflict")
@@ -767,8 +769,32 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             return _save_result(store, working, "RECOVERABLE", "receipt_lookup_unavailable")
         if recovered.get("status") == "AUTHENTICATED":
             receipts.append(recovered)
-    if len(receipts) > 1:
+        elif recovered.get("status") == "STALE_AUTHENTICATED":
+            stale_receipts.append(recovered)
+    if len(receipts) + len(stale_receipts) > 1:
         return _save_result(store, working, "OWNER_REQUIRED", "multiple_authenticated_receipts")
+    if stale_receipts:
+        # A historical decision under changed context/policy is accounting
+        # evidence only. Do not apply its verdict, revision or evidence request.
+        # Do not settle partial operations or multiple unresolved reservations.
+        if len(reservations) != 1 or reservations[0]["status"] != "RESERVED" \
+                or progress["pending_operation"] is not None \
+                or working["state"] not in {"VALIDATED", "RECOVERABLE"}:
+            return _result(working, "RECOVERABLE", "historical_receipt_owner_required")
+        stale = stale_receipts[0]["receipt"]
+        safe_to_recurate = (
+            stale["verdict"] in {"ADOPT", "NEED_EVIDENCE"}
+            and stale["semantic_risk"] in {"LOW", "MODERATE"}
+        )
+        working["state"] = "RECOVERABLE" if safe_to_recurate else "OWNER_REQUIRED"
+        saved = _persist(
+            store, working, revision_digest(working),
+            consume_reservation_id=stale["reservation_id"],
+        )
+        # Return no adoption proof. The next normal invocation may re-evaluate
+        # under the existing candidate attempt and technical recovery limits.
+        return _result(saved, saved["state"], "historical_receipt_settled"
+                       if safe_to_recurate else "historical_receipt_owner_required")
     if progress["pending_operation"] is not None and not receipts:
         return _save_result(
             store, working, "RECOVERABLE", "pending_operation_receipt_unavailable",

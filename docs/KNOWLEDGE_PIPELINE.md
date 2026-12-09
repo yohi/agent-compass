@@ -79,8 +79,22 @@ completed producing run, successful step, matching bot comment, and log marker.
 The same-run curate stage reports `PENDING_ATTESTATION` and does not refetch or
 reissue that receipt. A subsequent run on the same trusted master and policy
 can recover the receipt and prepare a batch without repeating the observation.
-A new master or policy identity still requires the existing stale-evidence
-recovery rules. Curator receipts likewise require a completed producing run.
+Maintenance receipts still follow the existing stale-master recovery rules.
+Curator receipts likewise require a completed producing run. Across master
+changes, the original curator receipt is authenticated against its exact
+issuer commit, independently reconstructed committed policy/workflow identity,
+original bot comment and successful attestation log, candidate revision,
+evidence, epoch and durable reservation/route. If current context, policy,
+workflow and evidence match, the original issuer is retained in the scoped
+candidate binding; batch preparation uses the current master and current
+domain assessment. Batch validation independently checks the compatibility.
+If context or policy changed, a single historical reserved effect can be
+settled as consumed without refund or applying its verdict, revision or
+evidence requests. A later ordinary invocation can re-evaluate low/moderate
+ADOPT or NEED_EVIDENCE under existing attempt/recovery and quota limits.
+Other historical verdicts, ambiguous effects and partial operations remain
+held for owner disposition. Historical context is attested, not reconstructed
+as current evidence. No stale decision authorizes a batch.
 
 ## Evidence-bound practice extraction
 
