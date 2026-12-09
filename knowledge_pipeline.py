@@ -1523,6 +1523,8 @@ def _prepare_and_publish(ready, curated_results, context, store, endpoint,
         ))
         result["ready_candidate_ids"] = []
         return
+    if plan.get("omission_reasons"):
+        result["batch_omissions"] = deepcopy(plan["omission_reasons"])
     if plan.get("status") == "NO_ELIGIBLE_COMPONENTS":
         result["status"] = "NO_ELIGIBLE_COMPONENTS"
         result["held_candidate_ids"] = sorted(set(
@@ -1852,7 +1854,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     ready_resume_source_ids = {
         candidate.get("source_id") for candidate in work
         if isinstance(candidate, dict)
-        and candidate.get("state") in {"RECOVERABLE", "READY"}
+        and (candidate.get("state") in {"RECOVERABLE", "READY"}
+             or candidate.get("state") == "BATCHED"
+             and candidate.get("candidate_id") in batched_candidate_ids)
         and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         and isinstance(candidate.get("source_id"), str)
     }
@@ -1865,7 +1869,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             candidate for candidate in work
             if isinstance(candidate, dict)
             and candidate.get("source_id") == source_id
-            and candidate.get("state") in {"RECOVERABLE", "READY"}
+            and (candidate.get("state") in {"RECOVERABLE", "READY"}
+                 or candidate.get("state") == "BATCHED"
+                 and candidate.get("candidate_id") in batched_candidate_ids)
             and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         ]
         statuses = []
@@ -1897,7 +1903,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 for status in statuses
             ],
         })
-        if saved and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
+        if saved and all(candidate["state"] != "BATCHED" for candidate in saved) \
+                and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
     if stage != "curate" and state is not None:
@@ -2233,7 +2240,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     for candidate in work:
         if not isinstance(candidate, dict) \
-                or candidate.get("state") not in {"RECOVERABLE", "READY"} \
+                or (candidate.get("state") not in {"RECOVERABLE", "READY"}
+                    and not (candidate.get("state") == "BATCHED"
+                             and candidate.get("candidate_id") in batched_candidate_ids)) \
                 or candidate.get("operation_kind") not in {
                     "SUPPRESS", "REFRESH", "RESTORE",
                 }:
@@ -2255,7 +2264,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         maintenance_result, observation, maintenance_context = recovered
         ready_candidate = deepcopy(candidate)
         ready_candidate["state"] = "READY"
-        if candidate.get("state") != "READY":
+        if candidate.get("state") not in {"READY", "BATCHED"}:
             try:
                 head, updated = store.load()
                 existing = updated["candidates"].get(ident)
