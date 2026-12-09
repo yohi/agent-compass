@@ -1761,6 +1761,10 @@ def _authenticate_historical_curator(receipt, pointer, candidate, context, endpo
              and reservation.get("provider") == receipt.get("provider")
              and reservation.get("model") == receipt.get("model"),
              "historical_reservation_binding")
+    _require(context.get("master_sha") == authority["master_sha"]
+             and context.get("workflow_blob_sha") == authority["workflow_blob_sha"]
+             and context.get("control_epoch") == authority["control_epoch"],
+             "receipt_current_authority")
     old_master = receipt.get("master_sha")
     _require(old_master != authority["master_sha"], "historical_receipt_master")
     _require(context.get("verified_evidence") == candidate["evidence"],

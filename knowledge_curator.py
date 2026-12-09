@@ -779,6 +779,7 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
         # Do not settle partial operations or multiple unresolved reservations.
         if len(reservations) != 1 or reservations[0]["status"] != "RESERVED" \
                 or progress["pending_operation"] is not None \
+                or progress["next_purpose"] is not None \
                 or working["state"] not in {"VALIDATED", "RECOVERABLE"}:
             return _result(working, "RECOVERABLE", "historical_receipt_owner_required")
         stale = stale_receipts[0]["receipt"]
