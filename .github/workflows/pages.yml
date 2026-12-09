@@ -1,5 +1,7 @@
 name: Publish knowledge portal
 on:
+  schedule:
+    - cron: "17 3 * * *"
   push:
     branches: [master]
   workflow_dispatch:
@@ -37,10 +39,24 @@ jobs:
         id: site
         env:
           PAGES_BUILD_DATE: ${{ github.event.inputs.build_date }}
+          PAGES_MODEL_GEMINI_CLASSIFY_MODEL: ${{ vars.GEMINI_CLASSIFY_MODEL }}
+          PAGES_MODEL_GEMINI_ANALYZE_MODEL: ${{ vars.GEMINI_ANALYZE_MODEL }}
+          PAGES_MODEL_GEMINI_COMPLEX_MODEL: ${{ vars.GEMINI_COMPLEX_MODEL }}
+          PAGES_MODEL_GEMINI_ALTERNATE_MODEL: ${{ vars.GEMINI_ALTERNATE_MODEL }}
+          PAGES_MODEL_NVIDIA_PRIMARY_MODEL: ${{ vars.NVIDIA_PRIMARY_MODEL }}
+          PAGES_MODEL_NVIDIA_FALLBACK_MODEL: ${{ vars.NVIDIA_FALLBACK_MODEL }}
+          PAGES_MODEL_OPENROUTER_MODEL: ${{ vars.OPENROUTER_MODEL }}
+          PAGES_MODEL_GROQ_MODEL: ${{ vars.GROQ_MODEL }}
         run: |
           build_date="${PAGES_BUILD_DATE:-$(date -u +%F)}"
           python build_site.py --output _site --public-build --today-utc "$build_date"
           echo "build_date=$build_date" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages-manifest-${{ github.run_id }}-${{ github.run_attempt }}
+          path: _site/api/v1/manifest.json
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: _site

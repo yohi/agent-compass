@@ -3,7 +3,8 @@
 The static site is built from the canonical registry and published by
 [pages.yml](../.github/workflows/pages.yml) on master pushes or explicit
 workflow dispatch, including dispatch by controlled auto adoption after a
-verified merge. No external CDN, analytics, paid API or backend. Public URL:
+verified merge, and daily at 03:17 UTC (12:17 JST). No external CDN, analytics,
+paid API or backend. Public URL:
 https://yohi.github.io/agent-compass/ (availability depends on Pages configuration).
 
 ## Initial setup
@@ -33,6 +34,13 @@ which labels the bounded history incomplete.
 
 The same build publishes llms.txt, scoped Markdown, static JSON API v1 and
 three portable Agent Skills (general guidance, instruction-file specialization and model selection). See [agent interface](AGENT_INTERFACE.md). No separate data store.
+
+The public [`api/v1/model-variables.json`](https://yohi.github.io/agent-compass/api/v1/model-variables.json)
+snapshot contains only configured LLM model override Variables from the
+repository's Actions settings. It is refreshed by the daily Pages build; unset
+overrides are omitted, and API-key Secrets are never included.
+Repository Variables can change independently of Git commits, so a local build
+from a commit alone cannot necessarily reproduce the published manifest.
 
 ## Features and boundaries
 
@@ -91,13 +99,22 @@ A successful dispatch does not mean a successful deployment. Check the build
 and deploy jobs, then [Verify public portal](../.github/workflows/portal-health.yml).
 The health workflow has daily, deployment-completion and manual triggers.
 Do not assume a chained workflow actually ran: verify its run record. A
-deployment-triggered health run compares the exact deployment manifest; a
-scheduled/manual run checks the consistency of the served snapshot, not
-necessarily current master. For exact manual comparison, build the intended
-commit locally and run:
+deployment-triggered health run downloads the manifest artifact created from
+the Pages build and compares the served manifest byte-for-byte, then verifies
+the manifest schema/base URL, every listed endpoint digest and byte count, and
+the portal index. The artifact is bound to the triggering workflow run and
+attempt; a missing artifact fails the check. A scheduled/manual run performs
+the same served-snapshot consistency checks but has no deployment-specific
+expected manifest and does not assert that the snapshot matches current master.
+
+For local exact-manifest verification, reproduce the Pages build inputs,
+including the model Variables as they existed for that build, and use the
+same build date. Provide configured values through the corresponding
+`PAGES_MODEL_<VARIABLE_NAME>` environment variables. Git history alone is
+insufficient when those Variables have changed. Then run:
 
 ~~~sh
-python build_site.py --output _site
+python build_site.py --output _site --public-build --today-utc YYYY-MM-DD
 python check_portal.py --expected-manifest _site/api/v1/manifest.json
 ~~~
 

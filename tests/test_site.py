@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import build_site
+import check_portal as health
 import compass
 import generator
 
@@ -72,6 +73,81 @@ class SiteTests(unittest.TestCase):
                             "model_selection_sha256"
                         ],
                     )
+
+    def test_model_variable_endpoint_defaults_to_no_overrides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            build_site.build(output, strict_history=False)
+            endpoint = json.loads(
+                (output / "api/v1/model-variables.json").read_text(
+                    encoding="utf-8",
+                ),
+            )
+
+        self.assertEqual(endpoint, {"schema_version": 1, "variables": {}})
+
+    def test_deployment_manifest_verifies_the_published_variable_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            published = root / "published"
+            changed = root / "changed"
+            build_site.build(
+                published,
+                model_variables={"GROQ_MODEL": "published-model"},
+                strict_history=False,
+            )
+            expected = (published / "api/v1/manifest.json").read_bytes()
+            build_site.build(
+                changed,
+                model_variables={"GROQ_MODEL": "changed-after-deploy"},
+                strict_history=False,
+            )
+            changed_manifest = (changed / "api/v1/manifest.json").read_bytes()
+            served = {
+                path: (published / path).read_bytes()
+                for path in health.ENDPOINTS
+            }
+            served["api/v1/manifest.json"] = expected
+            served[""] = (published / "index.html").read_bytes()
+
+        self.assertNotEqual(expected, changed_manifest)
+        self.assertEqual(
+            health.verify(served.__getitem__, expected=expected),
+            json.loads(expected),
+        )
+
+    def test_deployment_manifest_verification_rejects_mismatch_and_tampering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            build_site.build(
+                output,
+                model_variables={"GROQ_MODEL": "published-model"},
+                strict_history=False,
+            )
+            expected = (output / "api/v1/manifest.json").read_bytes()
+            served = {
+                path: (output / path).read_bytes()
+                for path in health.ENDPOINTS
+            }
+            served["api/v1/manifest.json"] = expected
+            served[""] = (output / "index.html").read_bytes()
+
+        with self.assertRaises(health.PublishedManifestMismatch):
+            health.verify(served.__getitem__, expected=expected + b" ")
+
+        legacy_manifest = json.loads(expected)
+        del legacy_manifest["files"]["api/v1/model-variables.json"]
+        served["api/v1/manifest.json"] = json.dumps(legacy_manifest).encode()
+        with self.assertRaisesRegex(
+            ValueError,
+            "manifest missing endpoint: api/v1/model-variables.json",
+        ):
+            health.verify(served.__getitem__)
+        served["api/v1/manifest.json"] = expected
+
+        served["api/v1/model-variables.json"] = b'{"schema_version":1}'
+        with self.assertRaisesRegex(ValueError, "endpoint digest mismatch"):
+            health.verify(served.__getitem__, expected=expected)
 
     def test_site_build_pinned_date_changes_synthetic_expiry_manifest(self):
         selection = copy.deepcopy(build_site.model_selection.load())

@@ -9,6 +9,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import check_portal
 import compass
 import knowledge_pipeline
 
@@ -1369,6 +1370,116 @@ class KnowledgeCutoverTests(unittest.TestCase):
             body,
         )
         self.assertIn('test "$BUILD_DATE" = "$(date -u +%F)"', text)
+
+    def test_pages_workflow_schedules_public_model_variable_snapshot(self):
+        text = (ROOT / ".github/workflows/pages.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertRegex(
+            text,
+            r'(?m)^  schedule:\n    - cron: "17 3 \* \* \*"$',
+        )
+        self.assertIn("  push:\n", text)
+        self.assertIn("  workflow_dispatch:\n", text)
+        self.assertIn("if: github.ref == 'refs/heads/master'", text)
+        self.assertIn("permissions:\n  contents: read", text)
+        self.assertNotIn("secrets.", text)
+
+        build_step = re.search(
+            r"(?ms)^      - name: Build site\n"
+            r"(?P<body>.*?)(?=^      - |\Z)",
+            text,
+        )
+        self.assertIsNotNone(build_step)
+        mappings = re.findall(
+            r"(?m)^\s+(PAGES_MODEL_[A-Z_]+): \$\{\{ vars\.([A-Z_]+) \}\}$",
+            build_step.group("body"),
+        )
+        self.assertEqual(mappings, [
+            ("PAGES_MODEL_GEMINI_CLASSIFY_MODEL", "GEMINI_CLASSIFY_MODEL"),
+            ("PAGES_MODEL_GEMINI_ANALYZE_MODEL", "GEMINI_ANALYZE_MODEL"),
+            ("PAGES_MODEL_GEMINI_COMPLEX_MODEL", "GEMINI_COMPLEX_MODEL"),
+            ("PAGES_MODEL_GEMINI_ALTERNATE_MODEL", "GEMINI_ALTERNATE_MODEL"),
+            ("PAGES_MODEL_NVIDIA_PRIMARY_MODEL", "NVIDIA_PRIMARY_MODEL"),
+            ("PAGES_MODEL_NVIDIA_FALLBACK_MODEL", "NVIDIA_FALLBACK_MODEL"),
+            ("PAGES_MODEL_OPENROUTER_MODEL", "OPENROUTER_MODEL"),
+            ("PAGES_MODEL_GROQ_MODEL", "GROQ_MODEL"),
+        ])
+        self.assertIn("api/v1/model-variables.json", check_portal.ENDPOINTS)
+
+    def test_pages_workflow_uploads_attempt_scoped_manifest(self):
+        text = (ROOT / ".github/workflows/pages.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "name: pages-manifest-${{ github.run_id }}-${{ github.run_attempt }}",
+            text,
+        )
+        self.assertRegex(
+            text,
+            r"(?ms)- uses: actions/upload-artifact@[0-9a-f]{40} # v7\.0\.2\n"
+            r"\s+with:\n"
+            r"\s+name: pages-manifest-\$\{\{ github\.run_id \}\}-"
+            r"\$\{\{ github\.run_attempt \}\}\n"
+            r"\s+path: _site/api/v1/manifest\.json\n"
+            r"\s+if-no-files-found: error\n"
+            r"\s+retention-days: 7",
+        )
+        self.assertIn(
+            "uses: actions/upload-pages-artifact@",
+            text,
+        )
+
+    def test_portal_health_downloads_exact_pages_run_attempt_manifest(self):
+        text = (ROOT / ".github/workflows/portal-health.yml").read_text(
+            encoding="utf-8",
+        )
+        self.assertIn(
+            "if: github.event_name != 'workflow_run' || "
+            "(github.event.workflow_run.conclusion == 'success' && "
+            "github.event.workflow_run.head_branch == 'master' && "
+            "github.event.workflow_run.name == 'Publish knowledge portal' && "
+            "github.event.workflow_run.repository.full_name == github.repository)",
+            text,
+        )
+        self.assertRegex(
+            text,
+            r"(?ms)^  health:\n(?:(?!^  [a-zA-Z_-]+:).)*?"
+            r"^    permissions:\n"
+            r"      actions: read\n"
+            r"      contents: read$",
+        )
+        self.assertRegex(
+            text,
+            r"uses: actions/download-artifact@[0-9a-f]{40} # v8\.0\.2",
+        )
+        self.assertIn(
+            "name: pages-manifest-${{ github.event.workflow_run.id }}-"
+            "${{ github.event.workflow_run.run_attempt }}",
+            text,
+        )
+        self.assertIn(
+            "run-id: ${{ github.event.workflow_run.id }}",
+            text,
+        )
+        self.assertIn("repository: ${{ github.repository }}", text)
+        self.assertIn("github-token: ${{ github.token }}", text)
+        self.assertIn(
+            "path: ${{ runner.temp }}/portal-manifest",
+            text,
+        )
+        self.assertNotIn("continue-on-error: true", text)
+        self.assertIn(
+            "ref: ${{ github.event_name == 'workflow_run' && "
+            "github.event.workflow_run.head_sha || github.sha }}",
+            text,
+        )
+        self.assertIn(
+            "if: github.event_name != 'workflow_run'",
+            text,
+        )
+        self.assertIn("python check_portal.py --expected-manifest", text)
+        self.assertIn("python check_portal.py && exit 0", text)
 
     def test_pipeline_pages_dispatch_permission_is_scoped_to_curate_job(self):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(

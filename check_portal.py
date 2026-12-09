@@ -17,7 +17,7 @@ ENDPOINTS = ("llms.txt", "llms.ja.txt", "api/v1/targets.json",
               "skills/agent-compass/references/evidence-policy.md",
               "skills/agent-compass-agents-md/SKILL.md", "api/v1/model-selection.json",
               "skills/agent-compass-model-selection/SKILL.md", "changelog.html",
-              "api/v1/changelog.json")
+              "api/v1/changelog.json", "api/v1/model-variables.json")
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -49,6 +49,8 @@ def verify(get=fetch, expected=None):
         raise PublishedManifestMismatch("published snapshot differs from expected build")
     files = manifest["files"]
     for path in ENDPOINTS:
+        if path not in files:
+            raise ValueError("manifest missing endpoint: " + path)
         content = get(path)
         entry = files[path]
         if len(content) != entry["bytes"] or hashlib.sha256(content).hexdigest() != entry["sha256"]:

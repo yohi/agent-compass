@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -33,6 +34,15 @@ REGISTRY_INPUTS = (
 def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n",
                     encoding="utf-8")
+
+
+def model_variables_from_environment(environ):
+    variables = {}
+    for name in agent_exports.PUBLISHED_MODEL_VARIABLES:
+        value = environ.get("PAGES_MODEL_" + name, "")
+        if isinstance(value, str) and (value := value.strip()):
+            variables[name] = value
+    return variables
 
 
 def bundle_name(harness, model, framework, language):
@@ -81,7 +91,14 @@ def _load_registry_inputs(root, today_utc):
     return sources, targets, practices, data, rules, selection
 
 
-def build(output, *, today_utc=None, strict_history=True, public_build=False):
+def build(
+    output,
+    *,
+    model_variables=None,
+    today_utc=None,
+    strict_history=True,
+    public_build=False,
+):
     if public_build:
         current_day = model_selection._today_utc(None)
         if today_utc is not None and model_selection._today_utc(today_utc) != current_day:
@@ -160,7 +177,12 @@ def build(output, *, today_utc=None, strict_history=True, public_build=False):
         source_commit,
     ))
     write_json(output / "data.json", metadata)
-    agent_exports.export(output, metadata, changelog=changelog)
+    agent_exports.export(
+        output,
+        metadata,
+        changelog=changelog,
+        model_variables=model_variables,
+    )
     (output / ".nojekyll").touch()
     print(f"Built {len(practices)} practices, {len(sources)} sources, "
           f"{len(targets)} targets and {len(profiles)} generator bundles")
@@ -188,6 +210,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     build(
         args.output,
+        model_variables=model_variables_from_environment(os.environ),
         today_utc=args.today_utc,
         strict_history=not args.allow_incomplete_history,
         public_build=args.public_build,
