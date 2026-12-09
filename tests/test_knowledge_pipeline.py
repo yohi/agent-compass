@@ -2683,6 +2683,10 @@ class KnowledgePipelineTests(unittest.TestCase):
         receipt = knowledge_domains.maintenance_receipt(candidate, observation, binding, authority)
         knowledge_state.publish_receipt(receipt, endpoint, authority)
         endpoint.attest(receipt)
+        # Historical authentication independently resolves the committed blob.
+        endpoint.committed_workflow_blobs["c" * 40] = {
+            authority["workflow_path"]: authority["workflow_blob_sha"],
+        }
         endpoint.runtime.update({"master_sha": "d" * 40, "run_id": 105, "job_id": 106})
         binding["master_sha"] = "d" * 40
         recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
