@@ -1,0 +1,286 @@
+[
+  {
+    "id": "openai-models",
+    "target": "codex",
+    "url": "https://developers.openai.com/api/docs/models/all",
+    "format": "html",
+    "prefixes": [
+      "/api/docs/models/"
+    ],
+    "model_prefixes": [
+      "gpt-"
+    ],
+    "publisher": "OpenAI"
+  },
+  {
+    "id": "openai-guides",
+    "target": "codex",
+    "url": "https://developers.openai.com/api/docs/guides/prompt-engineering",
+    "format": "html",
+    "prefixes": [
+      "/api/docs/guides/",
+      "/blog/",
+      "/cookbook/"
+    ],
+    "model_prefixes": [
+      "gpt-"
+    ],
+    "publisher": "OpenAI"
+  },
+  {
+    "id": "anthropic-models",
+    "target": "claude",
+    "url": "https://platform.claude.com/docs/en/models/overview",
+    "format": "html",
+    "prefixes": [
+      "/docs/en/models/",
+      "/docs/en/build-with-claude/prompt-engineering/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
+  },
+  {
+    "id": "anthropic-releases",
+    "target": "claude",
+    "url": "https://platform.claude.com/docs/en/release-notes/overview",
+    "format": "html",
+    "prefixes": [
+      "/docs/en/models/",
+      "/docs/en/build-with-claude/prompt-engineering/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
+  },
+  {
+    "id": "google-models",
+    "target": "gemini",
+    "url": "https://aistudio.google.com/llms.txt",
+    "format": "text",
+    "prefixes": [
+      "/docs/"
+    ],
+    "model_prefixes": [
+      "gemini-"
+    ],
+    "publisher": "Google"
+  },
+  {
+    "id": "moonshot-index",
+    "target": "kimi",
+    "url": "https://github.com/MoonshotAI",
+    "format": "html",
+    "prefixes": [
+      "/MoonshotAI/"
+    ],
+    "model_prefixes": [
+      "kimi-"
+    ],
+    "publisher": "Moonshot AI"
+  },
+  {
+    "id": "zai-index",
+    "target": "glm",
+    "url": "https://docs.z.ai/llms.txt",
+    "format": "text",
+    "prefixes": [
+      "/guides/",
+      "/api-reference/"
+    ],
+    "model_prefixes": [
+      "glm-"
+    ],
+    "publisher": "Z.ai"
+  },
+  {
+    "id": "deepseek-releases",
+    "target": "deepseek",
+    "url": "https://api-docs.deepseek.com/updates/",
+    "format": "html",
+    "prefixes": [
+      "/guides/",
+      "/news/"
+    ],
+    "model_prefixes": [
+      "deepseek-"
+    ],
+    "publisher": "DeepSeek"
+  },
+  {
+    "id": "qwen-index",
+    "target": "qwen",
+    "url": "https://qwen.readthedocs.io/en/latest/",
+    "format": "html",
+    "prefixes": [
+      "/en/latest/"
+    ],
+    "model_prefixes": [
+      "qwen"
+    ],
+    "publisher": "Qwen"
+  },
+  {
+    "id": "opencode-releases",
+    "target": "opencode",
+    "url": "https://opencode.ai/changelog",
+    "format": "html",
+    "prefixes": [
+      "/docs/",
+      "/changelog"
+    ],
+    "model_prefixes": [],
+    "publisher": "OpenCode"
+  },
+  {
+    "id": "anthropic-engineering",
+    "target": "claude",
+    "url": "https://www.anthropic.com/engineering",
+    "format": "html",
+    "prefixes": [
+      "/engineering/",
+      "/research/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
+  },
+  {
+    "id": "anthropic-news",
+    "target": "claude",
+    "url": "https://www.anthropic.com/news",
+    "format": "html",
+    "prefixes": [
+      "/news/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
+  },
+  {
+    "id": "openai-developer-blog",
+    "target": "codex",
+    "url": "https://developers.openai.com/blog",
+    "format": "html",
+    "prefixes": [
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "gpt-"
+    ],
+    "publisher": "OpenAI"
+  },
+  {
+    "id": "openai-news",
+    "target": "codex",
+    "url": "https://openai.com/news/",
+    "format": "html",
+    "prefixes": [
+      "/index/"
+    ],
+    "model_prefixes": [
+      "gpt-"
+    ],
+    "publisher": "OpenAI"
+  },
+  {
+    "id": "google-deepmind-blog",
+    "target": "gemini",
+    "url": "https://deepmind.google/blog/",
+    "format": "html",
+    "prefixes": [
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "gemini-"
+    ],
+    "publisher": "Google"
+  },
+  {
+    "id": "google-gemini-blog",
+    "target": "gemini",
+    "url": "https://blog.google/products-and-platforms/products/gemini/",
+    "format": "html",
+    "prefixes": [
+      "/innovation-and-ai/models-and-research/gemini-models/",
+      "/innovation-and-ai/products/gemini-app/"
+    ],
+    "model_prefixes": [
+      "gemini-"
+    ],
+    "publisher": "Google"
+  },
+  {
+    "id": "moonshot-platform-blog",
+    "target": "kimi",
+    "url": "https://platform.kimi.ai/blog",
+    "format": "html",
+    "prefixes": [
+      "/blog/posts/"
+    ],
+    "model_prefixes": [
+      "kimi-"
+    ],
+    "publisher": "Moonshot AI"
+  },
+  {
+    "id": "zai-release-notes",
+    "target": "glm",
+    "url": "https://docs.z.ai/release-notes/new-released",
+    "format": "html",
+    "prefixes": [
+      "/release-notes/",
+      "/guides/",
+      "/api-reference/"
+    ],
+    "model_prefixes": [
+      "glm-"
+    ],
+    "publisher": "Z.ai"
+  },
+  {
+    "id": "claude-articles",
+    "target": "claude",
+    "url": "https://claude.com/resources/articles",
+    "format": "html",
+    "prefixes": [
+      "/resources/articles/"
+    ],
+    "model_prefixes": [
+      "claude-"
+    ],
+    "publisher": "Anthropic"
+  },
+  {
+    "id": "kimi-blog",
+    "target": "kimi",
+    "url": "https://www.kimi.ai/blog/",
+    "format": "html",
+    "prefixes": [
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "kimi-"
+    ],
+    "publisher": "Moonshot AI"
+  },
+  {
+    "id": "zai-research",
+    "target": "glm",
+    "url": "https://www.zhipuai.cn/en/research",
+    "format": "html",
+    "prefixes": [
+      "/en/research/",
+      "/research/",
+      "/blog/"
+    ],
+    "model_prefixes": [
+      "glm-"
+    ],
+    "publisher": "Z.ai"
+  }
+]

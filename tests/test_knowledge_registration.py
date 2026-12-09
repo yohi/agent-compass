@@ -9,7 +9,7 @@ import knowledge_batch
 import knowledge_domains
 from knowledge_policy import assess
 from knowledge_types import canonical
-from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
+from knowledge_pipeline_fixtures import FIXTURE_ROOT, make_curator_result, make_shared_context
 
 
 INDEX_ID = "google-models"
@@ -43,7 +43,7 @@ def index_observation(index, *, text=TEXT, final_url=None, sha256=None):
 
 
 def registry_context():
-    sources, targets, practices = compass.load_registry()
+    sources, targets, practices = compass.load_registry(FIXTURE_ROOT)
     return {
         "sources": copy.deepcopy(sources),
         "targets": copy.deepcopy(targets),
@@ -141,7 +141,7 @@ def registration_plan_context(candidates, index, observed, registry=None):
 class KnowledgeRegistrationTests(unittest.TestCase):
     def setUp(self):
         self.canonical = registry_context()
-        self.indexes = discovery.load_indexes(self.canonical["targets"])
+        self.indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         self.index = self.indexes[INDEX_ID]
         self.indexes = {INDEX_ID: self.index}
 
@@ -515,7 +515,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "kind": "model",
             "name": "Gemini 2.5 Pro",
         }
-        indexes = discovery.load_indexes(self.canonical["targets"])
+        indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         text = f"{model_id} is generally available in this official catalog."
         observed = index_observation(indexes[INDEX_ID], text=text)
         observed["candidates"] = [("model-mention", model_id)]
@@ -536,7 +536,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "kind": "model",
             "name": "Gemini Fixture 999",
         }
-        indexes = discovery.load_indexes(self.canonical["targets"])
+        indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         lifecycle_text = TEXT.replace(
             "is listed in model documentation", "is currently in preview",
         )
@@ -636,7 +636,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "name": "Gemini Fixture 999",
             "lifecycle": old_lifecycle,
         }
-        indexes = discovery.load_indexes(registry["targets"])
+        indexes = discovery.load_indexes(registry["targets"], root=FIXTURE_ROOT)
         lifecycle_text = TEXT.replace(
             "is listed in model documentation", "is generally available",
         )

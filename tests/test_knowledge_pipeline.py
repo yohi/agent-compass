@@ -857,43 +857,49 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(observed[0][0]["id"], "fixture")
         self.assertEqual(observed[0][1], content)
 
-    def test_suppressed_source_is_not_selected_for_extraction(self):
-        row = source("suppressed")
-        row["verification_state"] = "SUPPRESSED"
-        endpoint = PipelineEndpoint(sources=[row])
-        endpoint.snapshot["context"]["sources"] = {"suppressed": row}
-        content = "Previously suppressed source content."
-        selected = []
+    def test_extraction_eligibility_respects_source_verification_state(self):
+        # Explicit scenario inputs, not the live registry's state.
+        for verification_state, expected in (
+            ("UNVERIFIED", ["fixture"]),
+            ("ACTIVE", ["fixture"]),
+            ("STALE", []),
+            ("UNAVAILABLE", []),
+            ("SUPPRESSED", []),
+        ):
+            with self.subTest(verification_state=verification_state):
+                row = source("fixture")
+                row["verification_state"] = verification_state
+                endpoint = PipelineEndpoint(sources=[row])
+                endpoint.snapshot["context"]["sources"] = {"fixture": row}
+                content = "Synthetic verified source content."
+                selected = []
 
-        def fetch(source_row, _):
-            return {
-                "complete": True,
-                "normalized_content": content,
-                "final_url": source_row["url"],
-                "sha256": hashlib.sha256(content.encode()).hexdigest(),
-            }
+                def fetch(source_row, _):
+                    return {
+                        "complete": True,
+                        "normalized_content": content,
+                        "final_url": source_row["url"],
+                        "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                    }
 
-        with patch.object(
-            knowledge_domains, "select_revalidation",
-            return_value=[{
-                "source_id": "suppressed", "priority": "DUE",
-                "reason": "restore_probe",
-            }],
-        ), patch.object(knowledge_domains, "observe_source", return_value=[]):
-            knowledge_pipeline.run(
-                "assisted",
-                CountingStore(),
-                {
-                    "fetch_source": fetch,
-                    "extract": lambda source_row, *_: selected.append(source_row["id"])
-                    or {"status": "CONTINUE", "candidates": []},
-                },
-                endpoint,
-                Clock(),
-                stage="maintenance",
-            )
+                with patch.object(
+                    knowledge_domains, "select_revalidation",
+                    return_value=[{
+                        "source_id": "fixture", "priority": "DUE",
+                        "reason": "restore_probe",
+                    }],
+                ), patch.object(knowledge_domains, "observe_source", return_value=[]):
+                    knowledge_pipeline.run(
+                        "assisted", CountingStore(),
+                        {
+                            "fetch_source": fetch,
+                            "extract": lambda source_row, *_: selected.append(source_row["id"])
+                            or {"status": "CONTINUE", "candidates": []},
+                        },
+                        endpoint, Clock(), stage="maintenance",
+                    )
 
-        self.assertEqual(selected, [])
+                self.assertEqual(selected, expected)
 
     def test_extractor_quota_reconciliation_blocks_discovery(self):
         row = source("fixture")
