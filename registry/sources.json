@@ -60,7 +60,10 @@
     "target": "codex",
     "kind": "official-guide",
     "checked": "2026-12-04",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "astra-prompting",
@@ -168,7 +171,10 @@
     "target": "github-copilot",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "kimi-k25-card",
