@@ -1,0 +1,520 @@
+{
+  "schema_version": 2,
+  "policy": {
+    "max_age_days": 90,
+    "ranking": "disabled",
+    "admission": "curated primary-source evidence only; no automatic adoption",
+    "required_confirmation": "Caller confirms exact available model, provider/harness compatibility, required features, budget and permissions; not performance evidence."
+  },
+  "tasks": [
+    {
+      "id": "small-edit",
+      "ja": "小規模編集",
+      "en": "Bounded file edit"
+    },
+    {
+      "id": "routine",
+      "ja": "定型処理・抽出",
+      "en": "Routine extraction / triage"
+    },
+    {
+      "id": "implementation",
+      "ja": "コード実装・機能追加",
+      "en": "Code implementation"
+    },
+    {
+      "id": "bug-fix",
+      "ja": "既存コードのバグ修正",
+      "en": "Bug fixing"
+    },
+    {
+      "id": "complex-engineering",
+      "ja": "複雑な設計・エンジニアリング",
+      "en": "Complex engineering"
+    },
+    {
+      "id": "refactoring",
+      "ja": "大規模リファクタリング",
+      "en": "Large refactoring"
+    },
+    {
+      "id": "long-horizon-coding",
+      "ja": "長時間の自律開発",
+      "en": "Long-horizon coding"
+    },
+    {
+      "id": "research",
+      "ja": "複数工程の技術調査",
+      "en": "Multistep research"
+    },
+    {
+      "id": "reasoning",
+      "ja": "複雑な推論",
+      "en": "Demanding reasoning"
+    },
+    {
+      "id": "documents",
+      "ja": "文書作成",
+      "en": "Document drafting"
+    },
+    {
+      "id": "subagent",
+      "ja": "高頻度・分業処理",
+      "en": "High-volume subagent"
+    },
+    {
+      "id": "computer-use",
+      "ja": "GUI操作",
+      "en": "Computer use"
+    },
+    {
+      "id": "review",
+      "ja": "コードレビュー",
+      "en": "Code review"
+    },
+    {
+      "id": "security-audit",
+      "ja": "セキュリティ監査",
+      "en": "Security audit"
+    },
+    {
+      "id": "devops",
+      "ja": "DevOps・インフラ操作",
+      "en": "DevOps"
+    },
+    {
+      "id": "requirements",
+      "ja": "要件定義",
+      "en": "Requirements"
+    }
+  ],
+  "models": [
+    {
+      "id": "gpt-6-luna",
+      "family": "OpenAI GPT",
+      "name": "GPT-6 Luna"
+    },
+    {
+      "id": "gpt-6.1-terra",
+      "family": "OpenAI GPT",
+      "name": "GPT-6.1 Terra"
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "family": "OpenAI GPT",
+      "name": "GPT-6.2 Sol"
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "family": "OpenAI GPT",
+      "name": "GPT-6.2 Astra"
+    },
+    {
+      "id": "claude-haiku-5.5",
+      "family": "Claude",
+      "name": "Claude Haiku 5.5"
+    },
+    {
+      "id": "claude-sonnet-5.5",
+      "family": "Claude",
+      "name": "Claude Sonnet 5.5"
+    },
+    {
+      "id": "claude-opus-5.5",
+      "family": "Claude",
+      "name": "Claude Opus 5.5"
+    },
+    {
+      "id": "claude-fable-5.2",
+      "family": "Claude",
+      "name": "Claude Fable 5.2"
+    },
+    {
+      "id": "kimi-k2.7-code",
+      "family": "Kimi",
+      "name": "Kimi K2.7 Code"
+    },
+    {
+      "id": "kimi-k3",
+      "family": "Kimi",
+      "name": "Kimi K3"
+    },
+    {
+      "id": "glm-5.2",
+      "family": "GLM",
+      "name": "GLM-5.2"
+    },
+    {
+      "id": "glm-5.3",
+      "family": "GLM",
+      "name": "GLM-5.3"
+    },
+    {
+      "id": "glm-5.3-flash",
+      "family": "GLM",
+      "name": "GLM-5.3 Flash"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "family": "DeepSeek",
+      "name": "DeepSeek V4 Pro"
+    }
+  ],
+  "sources": [
+    {
+      "id": "openai-selection",
+      "publisher": "OpenAI",
+      "url": "https://developers.openai.com/api/docs/guides/model-selection",
+      "model_ids": [
+        "gpt-6-luna",
+        "gpt-6.1-terra",
+        "gpt-6.2-sol",
+        "gpt-6.2-astra"
+      ],
+      "kind": "official_recommendation",
+      "inspected": "2026-11-29",
+      "expires": "2027-02-27",
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "openai-selection",
+      "observed_link": null
+    },
+    {
+      "id": "anthropic-selection",
+      "publisher": "Anthropic",
+      "url": "https://platform.claude.com/docs/en/about-claude/models/choosing-a-model",
+      "model_ids": [
+        "claude-haiku-5.5",
+        "claude-sonnet-5.5",
+        "claude-opus-5.5",
+        "claude-fable-5.2"
+      ],
+      "kind": "official_recommendation",
+      "inspected": "2026-11-29",
+      "expires": "2027-02-27",
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "anthropic-selection",
+      "observed_link": null
+    },
+    {
+      "id": "kimi-k27-card",
+      "publisher": "Moonshot AI",
+      "url": "https://huggingface.co/moonshotai/Kimi-K2.7-Code",
+      "model_ids": [
+        "kimi-k2.7-code"
+      ],
+      "kind": "official_recommendation",
+      "inspected": "2026-11-29",
+      "expires": "2027-02-27",
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "kimi-k27-card",
+      "observed_link": null
+    },
+    {
+      "id": "kimi-k3-card",
+      "publisher": "Moonshot AI",
+      "url": "https://github.com/MoonshotAI/Kimi-K3",
+      "model_ids": [
+        "kimi-k3"
+      ],
+      "kind": "official_recommendation",
+      "inspected": "2026-11-29",
+      "expires": "2027-02-27",
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "kimi-k3-card",
+      "observed_link": null
+    },
+    {
+      "id": "glm5-card",
+      "publisher": "Z.ai",
+      "url": "https://github.com/zai-org/GLM-5",
+      "model_ids": [
+        "glm-5.2"
+      ],
+      "kind": "official_recommendation",
+      "inspected": "2026-11-29",
+      "expires": "2027-02-27",
+      "content_sha256": null,
+      "verification_state": "UNVERIFIED",
+      "last_attempt_at": null,
+      "last_error": null,
+      "trust_anchor_id": "glm5-card",
+      "observed_link": null
+    }
+  ],
+  "evidence": [
+    {
+      "id": "MS-001",
+      "source": "openai-selection",
+      "model": "gpt-6-luna",
+      "tasks": [
+        "small-edit",
+        "routine"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model and reasoning effort, item 1",
+      "ja": "低effortで明確な小規模編集・項目抽出を試す。",
+      "en": "Start with low effort for clear bounded edits and extraction.",
+      "effort": "low",
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-002",
+      "source": "openai-selection",
+      "model": "gpt-6.1-terra",
+      "tasks": [
+        "computer-use",
+        "bug-fix"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model and reasoning effort, item 3",
+      "ja": "中程度のeffortでGUI操作や検証可能な限定修正を試す。",
+      "en": "Try medium effort for GUI operations or focused verifiable fixes.",
+      "effort": "medium",
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-003",
+      "source": "openai-selection",
+      "model": "gpt-6.2-sol",
+      "tasks": [
+        "implementation",
+        "bug-fix",
+        "documents"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model and reasoning effort, item 4",
+      "ja": "既存コードの変更やレビュー用文書ではmediumを起点にする。",
+      "en": "Use medium as a starting point for code changes and document drafts.",
+      "effort": "medium",
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-004",
+      "source": "openai-selection",
+      "model": "gpt-6.2-astra",
+      "tasks": [
+        "complex-engineering"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model and reasoning effort, item 7",
+      "ja": "複雑なプロジェクトの計画・遂行にmediumを試す。",
+      "en": "Try medium for planning and executing complex projects.",
+      "effort": "medium",
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-005",
+      "source": "openai-selection",
+      "model": "gpt-6.2-astra",
+      "tasks": [
+        "reasoning"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model and reasoning effort, item 8",
+      "ja": "開放的な問題で仮説・トレードオフを検討する際にextra highを試す。",
+      "en": "Try extra high for open-ended trade-off and assumption testing.",
+      "effort": "extra-high",
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-006",
+      "source": "anthropic-selection",
+      "model": "claude-haiku-5.5",
+      "tasks": [
+        "routine",
+        "subagent"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model selection matrix; Option 1",
+      "ja": "大量・定型・低遅延処理の試験候補。",
+      "en": "Starting candidate for high-volume straightforward or latency-sensitive work.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-007",
+      "source": "anthropic-selection",
+      "model": "claude-sonnet-5.5",
+      "tasks": [
+        "implementation",
+        "documents"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model selection matrix",
+      "ja": "日常的なコード生成・コンテンツ作成の試験候補。",
+      "en": "Starting candidate for everyday code and content generation.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-008",
+      "source": "anthropic-selection",
+      "model": "claude-opus-5.5",
+      "tasks": [
+        "complex-engineering",
+        "refactoring",
+        "long-horizon-coding"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Model selection matrix; Option 2",
+      "ja": "複雑な自律開発、大規模改修、システム設計の試験候補。",
+      "en": "Starting candidate for complex agentic coding, major refactoring and systems engineering.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-009",
+      "source": "anthropic-selection",
+      "model": "claude-fable-5.2",
+      "tasks": [
+        "reasoning",
+        "research"
+      ],
+      "kind": "official_recommendation",
+      "locator": "Option 2; Model selection matrix",
+      "ja": "高度な推論や複数工程の調査に対する候補。",
+      "en": "Candidate for demanding reasoning and multistep research.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-010",
+      "source": "kimi-k27-card",
+      "model": "kimi-k2.7-code",
+      "tasks": [
+        "complex-engineering",
+        "long-horizon-coding"
+      ],
+      "kind": "official_recommendation",
+      "locator": "1. Model Introduction; 6. Model Usage / Coding Agent Framework",
+      "ja": "長工程のソフトウェア開発向けに設計。提供元はKimi Code CLIを推奨。",
+      "en": "Designed for extended software engineering workflows; provider favors Kimi Code CLI.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-011",
+      "source": "kimi-k3-card",
+      "model": "kimi-k3",
+      "tasks": [
+        "long-horizon-coding",
+        "reasoning"
+      ],
+      "kind": "official_recommendation",
+      "locator": "1. Model Introduction",
+      "ja": "長工程の開発・推論を設計目的とするモデル。",
+      "en": "Model designed for extended coding and reasoning work.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    },
+    {
+      "id": "MS-012",
+      "source": "glm5-card",
+      "model": "glm-5.2",
+      "tasks": [
+        "long-horizon-coding"
+      ],
+      "kind": "official_recommendation",
+      "locator": "GLM-5.2 section",
+      "ja": "長工程・コード作業向けとして提供元が説明。",
+      "en": "Provider describes this model as designed for long-horizon coding.",
+      "effort": null,
+      "limitations": "Provider guidance / design intent; no comparative performance or deployment compatibility established.",
+      "reviewed": "2026-11-29",
+      "state": "UNVERIFIED",
+      "state_reason": "legacy_unverified",
+      "source_sha256": null,
+      "evidence_locator": null
+    }
+  ],
+  "benchmarks": [
+    {
+      "id": "metr-time-horizon-1.1",
+      "publisher": "METR",
+      "url": "https://metr.org/time-horizons/",
+      "kind": "independent_benchmark",
+      "version": "1.1",
+      "inspected": "2026-11-29",
+      "license": "CC BY 4.0 for data and plots",
+      "limitations": "Page last updated 2026-09-08; no longer actively updated. Human-expert task duration at predicted success probability, not agent runtime. No model measurements admitted."
+    },
+    {
+      "id": "livecodebench",
+      "publisher": "LiveCodeBench authors",
+      "url": "https://github.com/LiveCodeBench/LiveCodeBench",
+      "kind": "independent_benchmark",
+      "version": null,
+      "inspected": "2026-11-29",
+      "license": null,
+      "limitations": "Dataset releases and date windows vary; code generation and related tasks. No score or redistribution admitted."
+    }
+  ],
+  "evaluations": []
+}

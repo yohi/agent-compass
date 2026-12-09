@@ -1,0 +1,1068 @@
+[
+  {
+    "id": "BP-001",
+    "target": "common",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Put project-specific setup, test commands and conventions in a predictable agent instruction file.",
+    "ja": "プロジェクト固有のセットアップ・テスト・規約を、予測可能な指示ファイルに記載する。",
+    "evidence": [
+      "agents-md"
+    ],
+    "scope": "Format guidance; not a guarantee of every harness's loading behavior.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-002",
+    "target": "common",
+    "category": "skills",
+    "status": "recommended",
+    "en": "Keep detailed reusable procedures in skills and load their references as needed.",
+    "ja": "再利用する詳細手順はSkillsに分離し、必要時に参照する。",
+    "evidence": [
+      "agent-skills"
+    ],
+    "scope": "Applies to skills-compatible harnesses.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-003",
+    "target": "codex",
+    "category": "persistent-instructions",
+    "status": "conditional",
+    "en": "Use a short AGENTS.md as a map to deeper repository knowledge rather than a comprehensive manual.",
+    "ja": "AGENTS.mdを巨大な説明書ではなく、詳細なリポジトリ知識への索引として使う。",
+    "evidence": [
+      "codex-harness"
+    ],
+    "scope": "OpenAI engineering case study; not a universal line limit.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-004",
+    "target": "codex",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Account for directory scope and override files when configuring Codex instructions.",
+    "ja": "Codexの指示設定ではディレクトリの適用範囲とoverrideファイルを考慮する。",
+    "evidence": [
+      "codex-instructions"
+    ],
+    "scope": "Codex-specific loading rules.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-005",
+    "target": "gpt-6-astra",
+    "category": "migration",
+    "status": "recommended",
+    "en": "Reassess accumulated prompts and skills for this model; remove redundant constraints when evaluations support it.",
+    "ja": "このモデルへの移行時に既存指示を見直し、評価で不要と判断できる制約を削除する。",
+    "evidence": [
+      "astra-prompting"
+    ],
+    "scope": "Specific to the cited model guidance; do not remove security boundaries.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-006",
+    "target": "claude-code",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Keep persistent instructions concise and scope rules to the relevant part of the codebase.",
+    "ja": "常時指示を簡潔に保ち、ルールを対象コードの範囲に限定する。",
+    "evidence": [
+      "claude-code-practices",
+      "claude-code-memory"
+    ],
+    "scope": "Claude Code guidance.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-007",
+    "target": "claude-code",
+    "category": "verification",
+    "status": "recommended",
+    "en": "Provide a concrete check; use deterministic controls for rules that cannot have exceptions.",
+    "ja": "具体的な検証方法を示し、例外を許さないルールは決定的な制御で強制する。",
+    "evidence": [
+      "claude-code-practices"
+    ],
+    "scope": "A check is not equivalent to an authorization gate.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-008",
+    "target": "claude",
+    "category": "prompting",
+    "status": "recommended",
+    "en": "Use clear explicit instructions and evaluate model-specific behavior rather than assuming identical behavior across versions.",
+    "ja": "明確な指示を使い、世代間で同じ動作を仮定せずモデル別に評価する。",
+    "evidence": [
+      "claude-prompting"
+    ],
+    "scope": "Family-level guidance; model-specific exceptions need separate records.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-009",
+    "target": "opencode",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Use AGENTS.md and configured instruction sources according to OpenCode's documented loading rules.",
+    "ja": "OpenCodeの読み込み仕様に従いAGENTS.mdと設定された指示源を使う。",
+    "evidence": [
+      "opencode-instructions"
+    ],
+    "scope": "Harness-specific; verify installed version.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-010",
+    "target": "gemini-cli",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Use scoped GEMINI.md files and account for contextual discovery.",
+    "ja": "GEMINI.mdの適用範囲とコンテキストに応じた探索を考慮する。",
+    "evidence": [
+      "gemini-cli-context"
+    ],
+    "scope": "Gemini CLI only.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-011",
+    "target": "gemini",
+    "category": "prompting",
+    "status": "recommended",
+    "en": "Start with clear specific instructions and refine prompts against observed responses.",
+    "ja": "明確で具体的な指示から始め、応答の実測で改善する。",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "scope": "General Gemini prompt guidance.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-012",
+    "target": "cursor",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Use scoped project rules when instructions only apply to certain files.",
+    "ja": "特定ファイルだけに適用する指示は範囲指定されたプロジェクトルールに置く。",
+    "evidence": [
+      "cursor-rules"
+    ],
+    "scope": "Cursor rules; check active product version.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-013",
+    "target": "github-copilot",
+    "category": "persistent-instructions",
+    "status": "conditional",
+    "en": "Choose custom instruction types supported by the Copilot surface in use.",
+    "ja": "利用するCopilot機能が対応する指示ファイル形式を選択する。",
+    "evidence": [
+      "copilot-instructions"
+    ],
+    "scope": "Support differs across surfaces.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-014",
+    "target": "kimi-k2.5",
+    "category": "integration",
+    "status": "conditional",
+    "en": "Consider the provider's recommended Kimi Code CLI for this particular model.",
+    "ja": "このモデルについて提供元が推奨するKimi Code CLIを選択肢にする。",
+    "evidence": [
+      "kimi-k25-card"
+    ],
+    "scope": "Provider recommendation, not independent comparative evidence. Historical model-card guidance; availability not asserted.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-015",
+    "target": "glm-5.3",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Use the documented reasoning_effort parameter for GLM-5.3 and GLM-5.3-Flash on compatible endpoints.",
+    "ja": "対応するAPIではGLM-5.3/Flashのreasoning_effort設定を利用する。",
+    "evidence": [
+      "glm5-card"
+    ],
+    "scope": "Provider API capability, not evidence of the optimal effort.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-016",
+    "target": "deepseek",
+    "category": "tools",
+    "status": "conditional",
+    "en": "Follow the documented reasoning_content handling for tool-call continuations in thinking mode.",
+    "ja": "Thinking modeのツール呼び出し継続時はreasoning_contentの扱いを公式仕様に従う。",
+    "evidence": [
+      "deepseek-thinking"
+    ],
+    "scope": "API integration only; not an AGENTS.md rule.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-017",
+    "target": "qwen",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Use the supported thinking-mode control for the relevant model and chat template.",
+    "ja": "対象モデルとチャットテンプレートに対応するthinking mode制御を使用する。",
+    "evidence": [
+      "qwen-quickstart"
+    ],
+    "scope": "Do not generalize to all Qwen variants.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-018",
+    "target": "codex",
+    "category": "persistent-instructions",
+    "status": "conditional",
+    "en": "Use a concise navigation map to repository knowledge and load details when the task requires them; the case study is not a mandated line count.",
+    "ja": "AGENTS.mdはリポジトリ知識への短い案内とし、詳細は必要に応じて読む。行数の一律制限ではない。",
+    "evidence": [
+      "codex-harness"
+    ],
+    "scope": "OpenAI harness-engineering case study; implementation pattern, not a format requirement.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-019",
+    "target": "gpt-6-astra",
+    "category": "context",
+    "status": "conditional",
+    "en": "Reconsider instructions that force a file reread before every edit when the necessary context is already present.",
+    "ja": "編集前のファイル再読込を常に強制する指示は、必要な情報が既にある場合に見直す。",
+    "evidence": [
+      "astra-prompting"
+    ],
+    "scope": "GPT-6 Astra; preserve necessary freshness and safety checks.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-020",
+    "target": "gpt-6.2-astra",
+    "category": "completion",
+    "status": "recommended",
+    "en": "State the deliverable, permitted autonomous steps and decisions reserved for the user; allow reversible assumptions within scope.",
+    "ja": "成果物・自律実行可能な範囲・ユーザー判断事項を明示し、範囲内の可逆な仮定を許容する。",
+    "evidence": [
+      "gpt62-guide"
+    ],
+    "scope": "Task completion guidance for GPT-6.2; does not confer authorization.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-021",
+    "target": "gpt-6.2-astra",
+    "category": "verification",
+    "status": "recommended",
+    "en": "Specify project conventions, compatibility expectations and checks that demonstrate the requested behavior.",
+    "ja": "プロジェクト規約、互換性の要求、依頼された挙動を実証する検証方法を明示する。",
+    "evidence": [
+      "gpt62-guide"
+    ],
+    "scope": "Coding guidance; avoid unsupported completion claims.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-022",
+    "target": "gpt-6.2-astra",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Begin a new API integration at medium reasoning effort and evaluate higher effort for complex work.",
+    "ja": "新規API統合ではmediumを起点に、複雑な作業では高い推論設定の効果を測る。",
+    "evidence": [
+      "gpt62-guide"
+    ],
+    "scope": "API default starting point, not a Codex UI guarantee.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-023",
+    "target": "gpt-6.2-sol",
+    "category": "completion",
+    "status": "recommended",
+    "en": "Define the outcome and which decisions require user involvement rather than requiring a checkpoint for every routine operation.",
+    "ja": "通常操作ごとの承認ではなく、目的とユーザー判断が必要な事項を定義する。",
+    "evidence": [
+      "gpt62-guide"
+    ],
+    "scope": "Guide explicitly covers GPT-6.2 Astra and Sol; retain genuine approval gates.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-024",
+    "target": "gpt-6.2-sol",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Use medium reasoning effort as an initial API configuration and tune against task outcomes.",
+    "ja": "APIではmediumを初期設定とし、実際のタスク成果で調整する。",
+    "evidence": [
+      "gpt62-guide"
+    ],
+    "scope": "API integration only; effort labels are not interchangeable with other vendors.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-025",
+    "target": "claude-opus-5.5",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Start effort calibration at medium, explicitly set the level, and reserve xhigh or max for measured benefit.",
+    "ja": "mediumを明示的な起点にして推論量を評価し、xhigh/maxは品質向上が実測できる場合に選ぶ。",
+    "evidence": [
+      "opus55-guide"
+    ],
+    "scope": "Claude Opus 5.5 API; not the Opus 5 default.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-026",
+    "target": "claude-opus-5.5",
+    "category": "migration",
+    "status": "recommended",
+    "en": "Recalibrate effort instead of carrying forward the value selected for Opus 5; adjust effort before adding prompts to reduce thinking.",
+    "ja": "Opus 5のeffort設定をそのまま移植せず再評価する。思考量を抑える際は指示追加よりeffort調整を優先する。",
+    "evidence": [
+      "opus55-guide"
+    ],
+    "scope": "Applies to supported effort configuration; local eval required.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-027",
+    "target": "claude-sonnet-5.5",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "For well-defined agentic coding start at medium; try high for harder or longer tasks, then evaluate cost and quality.",
+    "ja": "明確なエージェント実装タスクはmediumから、難しい・長いタスクはhighを試し費用と品質を評価する。",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "scope": "Provider starting points for coding, not universal optimal settings.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-028",
+    "target": "claude-sonnet-5.5",
+    "category": "completion",
+    "status": "conditional",
+    "en": "If low or medium effort causes premature check-ins, evaluate higher effort or clarify the expected completion boundary; constrain scope at higher effort.",
+    "ja": "low/mediumで途中確認が増える場合はeffort引上げ又は完了境界の明確化を試す。高effortでは作業範囲の逸脱を防ぐ。",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "scope": "Behavior-dependent; risky operations still require approval.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-029",
+    "target": "claude-sonnet-5.5",
+    "category": "verification",
+    "status": "recommended",
+    "en": "Require a real executable check of changed behavior; a syntax check alone or a command that never started is not equivalent evidence.",
+    "ja": "変更挙動を実際に通す検証を求める。構文確認だけや起動不能のコマンドは同等の証拠としない。",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "scope": "Report blocked checks; no unapproved environment changes.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-030",
+    "target": "claude-haiku-5.5",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Replace obsolete budget_tokens settings when migrating from Haiku 4.5 and compare supported effort levels.",
+    "ja": "Haiku 4.5から移行する際は旧budget_tokens設定を除き、対応するeffortを比較評価する。",
+    "evidence": [
+      "haiku55-guide"
+    ],
+    "scope": "Claude Haiku 5.5 API; budget_tokens requests can fail.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-031",
+    "target": "claude-haiku-5.5",
+    "category": "verification",
+    "status": "recommended",
+    "en": "Explicitly require an executable check before reporting coding changes complete, especially if the model tends to skip verification.",
+    "ja": "コード変更の完了報告前に実行可能な検証を明示し、検証省略が観測される場合に重点的に適用する。",
+    "evidence": [
+      "haiku55-guide"
+    ],
+    "scope": "Model-specific coding guidance; no mandatory independent review implied.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-032",
+    "target": "claude-fable-5.2",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Start with high effort and retune against representative tasks instead of copying the previous model's level.",
+    "ja": "highを起点に代表タスクで調整し、旧モデルのeffortをそのまま流用しない。",
+    "evidence": [
+      "fable52-guide"
+    ],
+    "scope": "Claude Fable 5.2 API starting point.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-033",
+    "target": "claude-fable-5.2",
+    "category": "completion",
+    "status": "recommended",
+    "en": "Name routine steps that need no additional approval, narrow obsolete stopping conditions, and retain confirmation for risky or irreversible actions.",
+    "ja": "追加承認不要な通常手順を明示し、不要な停止条件を限定する。危険・不可逆な操作の承認は維持する。",
+    "evidence": [
+      "fable52-guide"
+    ],
+    "scope": "Only within existing authorization; does not relax policy.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-034",
+    "target": "claude-fable-5.2",
+    "category": "delegation",
+    "status": "conditional",
+    "en": "If delegation exceeds task needs, first revisit standing instructions in agent files and skills; remove unnecessary delegation requirements after evaluation.",
+    "ja": "委譲が過剰な場合はAGENTS.mdやSkills等の常設委譲指示を見直し、評価で不要と判断した指示を除く。",
+    "evidence": [
+      "fable52-guide"
+    ],
+    "scope": "Behavior-dependent; independent review remains appropriate where justified.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-035",
+    "target": "claude-fable-5.2",
+    "category": "context",
+    "status": "conditional",
+    "en": "Use append-only conversation history outside supported context editing or compaction; rewriting earlier messages can invalidate preserved thinking blocks.",
+    "ja": "対応するコンテキスト編集・圧縮を除き会話履歴を追記型に保つ。過去メッセージの書換えは保存済みthinking blockを無効化し得る。",
+    "evidence": [
+      "fable52-guide"
+    ],
+    "scope": "API harness integration only, not repository instructions.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-036",
+    "target": "claude-mythos-5.2",
+    "category": "migration",
+    "status": "conditional",
+    "en": "Consult the shared Fable 5.2/Mythos 5.2 prompting guide when migrating and validate model-specific behavior against your own tasks.",
+    "ja": "移行時にはFable 5.2/Mythos 5.2共通の公式プロンプトガイドを参照し、対象モデルで挙動を検証する。",
+    "evidence": [
+      "fable52-guide"
+    ],
+    "scope": "Guide covers both models; no claim of general access or identical behavior.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-037",
+    "target": "kimi-k2.7-code",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Treat thinking and preserved thinking as enabled in the provider's documented K2.7 Code API; do not assume instant mode is available.",
+    "ja": "K2.7 Code公式APIではthinkingとpreserved thinkingが有効という仕様に従い、instant modeの利用を前提にしない。",
+    "evidence": [
+      "kimi-k27-card"
+    ],
+    "scope": "Official model card; third-party endpoints and lifecycle may differ.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-038",
+    "target": "kimi-k2.7-code",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "For compatible self-hosted vLLM/SGLang deployments use the provider's generation recommendations as an evaluation baseline, temperature 1.0 and top_p 0.95.",
+    "ja": "対応するvLLM/SGLang環境では提供元推奨のtemperature 1.0、top_p 0.95を評価の起点にする。",
+    "evidence": [
+      "kimi-k27-card"
+    ],
+    "scope": "Self-hosted inference settings, not an AGENTS.md rule or universal API setting.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-039",
+    "target": "kimi-k3",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Configure reasoning_effort with the supported low, high or max values; the model card documents max as default and thinking as always enabled.",
+    "ja": "reasoning_effortはlow/high/maxの対応値で設定する。モデルカードではmaxが既定でthinkingは常時有効。",
+    "evidence": [
+      "kimi-k3-card"
+    ],
+    "scope": "Official Kimi K3 interface; validate provider adapter compatibility.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-040",
+    "target": "kimi-k3",
+    "category": "tools",
+    "status": "recommended",
+    "en": "Preserve complete assistant messages across model turns and tool continuations, including reasoning_content and tool_calls.",
+    "ja": "複数ターン・ツール継続時にreasoning_contentとtool_callsを含むassistant messageを保持する。",
+    "evidence": [
+      "kimi-k3-card"
+    ],
+    "scope": "API integration requirement; do not expose or publicly log reasoning.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-041",
+    "target": "glm-5.2",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Use the documented high or max reasoning_effort options; do not assume GLM-5.3's low setting exists in GLM-5.2.",
+    "ja": "GLM-5.2ではhigh/maxの公式対応値を利用し、GLM-5.3のlowが使えると仮定しない。",
+    "evidence": [
+      "glm5-card"
+    ],
+    "scope": "Model card; max is the documented default.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-042",
+    "target": "glm-5.3",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Set low or high explicitly when evaluating cost-sensitive work; the documented default is max, also used for benchmark reproduction.",
+    "ja": "費用を抑える評価ではlow/highを明示する。モデルカード上の既定値maxはベンチマーク再現にも使われる。",
+    "evidence": [
+      "glm5-card"
+    ],
+    "scope": "GLM-5.3 and 5.3 Flash; provider support required.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-043",
+    "target": "deepseek-v4-pro",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Do not tune thinking behavior via temperature or penalties; in thinking mode top_p is fixed according to tool availability.",
+    "ja": "thinking時にtemperatureやpenaltyで推論を調整しない。top_pはツール利用可否に応じて固定される。",
+    "evidence": [
+      "deepseek-thinking"
+    ],
+    "scope": "Current DeepSeek V4 Pro API, not third-party inference servers.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-044",
+    "target": "deepseek-flash",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "Use documented thinking and effort controls; in thinking mode top_p below 0.95 is clamped to 0.95.",
+    "ja": "公式thinking/effort制御を使用する。thinking時のtop_pは0.95未満が0.95に補正される。",
+    "evidence": [
+      "deepseek-thinking"
+    ],
+    "scope": "Current deepseek-flash API identifier; do not infer alias equivalence or lifecycle.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-045",
+    "target": "gemini-3",
+    "category": "prompting",
+    "status": "recommended",
+    "en": "Put key behavioral constraints first, use consistent delimiters, and place specific questions after large context blocks.",
+    "ja": "重要な行動制約は先に置き、区切り形式を統一し、大量の文脈の後に具体的な質問を配置する。",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "scope": "Gemini 3 prompting guidance; distinguish task data from instructions.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-046",
+    "target": "gemini-3",
+    "category": "reasoning",
+    "status": "conditional",
+    "en": "For Gemini 3.6 and later remove custom temperature, top_p and top_k from requests; earlier Gemini 3 models should use defaults.",
+    "ja": "Gemini 3.6以降ではtemperature/top_p/top_kの独自指定を除く。以前のGemini 3では既定値を使用する。",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "scope": "Version-specific Gemini API parameter guidance, not an instruction-file rule.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-047",
+    "target": "opencode",
+    "category": "persistent-instructions",
+    "status": "recommended",
+    "en": "Avoid assuming configured instructions override AGENTS.md; initial sources are combined and nested instructions are discovered during exploration.",
+    "ja": "設定した指示がAGENTS.mdを上書きすると仮定しない。初期指示は結合され、下位指示は探索時に発見される。",
+    "evidence": [
+      "opencode-instructions"
+    ],
+    "scope": "Current OpenCode docs; check installed release.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-048",
+    "target": "opencode",
+    "category": "context",
+    "status": "conditional",
+    "en": "Start a new session if an already-discovered nested AGENTS.md must take effect immediately after editing.",
+    "ja": "読み込み済みの下位AGENTS.mdを編集し、即時反映が必須なら新規セッションを開始する。",
+    "evidence": [
+      "opencode-instructions"
+    ],
+    "scope": "Nested-file behavior differs from global/upward instruction refresh.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-049",
+    "target": "opencode",
+    "category": "security",
+    "status": "recommended",
+    "en": "Use policy denies for hard boundaries; a policy allow only lifts a prior deny and does not grant permission beyond the agent's own rules.",
+    "ja": "強制境界にはpolicy denyを利用する。policy allowは先行denyの解除に留まり、エージェント自身の権限を超えて許可しない。",
+    "evidence": [
+      "opencode-policies"
+    ],
+    "scope": "Current OpenCode policy semantics; do not substitute prompts for enforcement.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-050",
+    "target": "opencode",
+    "category": "skills",
+    "status": "recommended",
+    "en": "Place reusable task instructions in SKILL.md with a description of triggering conditions and verify skill permission settings.",
+    "ja": "再利用する手順をSKILL.mdへ置き、適用条件をdescriptionで示し、skill権限設定を確認する。",
+    "evidence": [
+      "opencode-skills"
+    ],
+    "scope": "OpenCode skill discovery; actual paths and autoinvoke depend on configuration.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-051",
+    "target": "superpowers",
+    "category": "workflow",
+    "status": "conditional",
+    "en": "Use the upstream workflow of design agreement, implementation planning and test-driven execution when that methodology is adopted.",
+    "ja": "Superpowersを採用する場合は設計合意、実装計画、TDDによる実行という上流の方法論を利用する。",
+    "evidence": [
+      "superpowers-guide"
+    ],
+    "scope": "Framework-specific; not a universal rule or authorization for repeated review cycles.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-052",
+    "target": "superpowers",
+    "category": "skills",
+    "status": "conditional",
+    "en": "Use the framework's composable skills rather than reproducing the complete workflow in every persistent instruction file.",
+    "ja": "フレームワークの組み合わせ可能なSkillsを利用し、全手順を常設指示へ複製しない。",
+    "evidence": [
+      "superpowers-guide",
+      "agent-skills"
+    ],
+    "scope": "Agent Compass synthesis of upstream methodology and skill specification; not verbatim vendor requirement.",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-053",
+    "target": "qwen",
+    "category": "reasoning",
+    "en": "For Qwen3, avoid greedy decoding in thinking mode and use mode-specific sampling parameters (Temperature=0.6, TopP=0.95, TopK=20, MinP=0 for thinking; Temperature=0.7, TopP=0.8, TopK=20, MinP=0 for non-thinking).",
+    "ja": "Qwen3のthinking modeではグリーディデコーディングを避け、モード別の推奨サンプリング設定（thinking時はTemperature=0.6・TopP=0.95・TopK=20・MinP=0、非thinking時はTemperature=0.7・TopP=0.8・TopK=20・MinP=0）を使用する。",
+    "scope": "Applies to Qwen3 models; do not generalize these exact sampling values to other Qwen variants.",
+    "evidence": [
+      "qwen-quickstart"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-054",
+    "target": "qwen",
+    "category": "reasoning",
+    "en": "When bounding Qwen3 reasoning length, tune thinking_budget above 1024 tokens for meaningful task improvements, or use enable_thinking=False if thinking is not desired.",
+    "ja": "Qwen3の思考長を制限する場合は実用的な精度向上のためthinking_budgetを1024より大きく調整し、思考が不要な場合はenable_thinking=Falseのハードスイッチを使用する。",
+    "scope": "Applies to Qwen3 thinking-budget implementations (Alibaba Cloud Model Studio API or two-pass open-source generation).",
+    "evidence": [
+      "qwen-quickstart"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-11-27"
+  },
+  {
+    "id": "BP-055",
+    "target": "cursor",
+    "category": "workflow",
+    "en": "Use Plan Mode (Shift+Tab) for non-trivial changes so the agent researches the codebase, asks clarifying questions, and produces an editable Markdown plan before writing code; save plans to .cursor/plans/ when team documentation or resumption is needed.",
+    "ja": "非自明な変更ではPlan Mode（Shift+Tab）を使い、実装前にエージェントにコードベースの調査・要件の確認・編集可能なMarkdown計画の作成を行わせ、チーム共有や作業再開が必要な場合は .cursor/plans/ に保存する。",
+    "scope": "Non-trivial feature implementation or multi-file changes in Cursor agent",
+    "evidence": [
+      "cursor-agent-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-056",
+    "target": "cursor",
+    "category": "persistent-instructions",
+    "en": "Keep project rules in .cursor/rules/ concise and focused on essential commands, patterns, and file references rather than duplicating style guides or rare edge cases, adding new rules only when the agent repeats the same mistake.",
+    "ja": ".cursor/rules/ のプロジェクトルールはスタイルガイド全体や稀なエッジケースの複製を避け、必須コマンド・パターン・参照ファイルに絞って簡潔に保ち、エージェントが同じミスを繰り返す場合にのみルールを追加する。",
+    "scope": "Project-level persistent instructions stored in .cursor/rules/ for Cursor",
+    "evidence": [
+      "cursor-agent-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-057",
+    "target": "cursor",
+    "category": "context",
+    "en": "Start a new conversation when switching tasks, completing a logical unit of work, or seeing agent effectiveness drop due to accumulated noise, and use @Chats to reference prior discussions instead of copy-pasting whole transcripts.",
+    "ja": "別タスクへの切り替え時、作業の区切りがついた時、またはノイズ蓄積でエージェントの精度が落ちた時は新しい会話を開始し、過去の文脈は全文コピーではなく @Chats で参照する。",
+    "scope": "Multi-turn agent sessions and task transitions in Cursor",
+    "evidence": [
+      "cursor-agent-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-058",
+    "target": "gemini",
+    "category": "persistent-instructions",
+    "en": "For complex agentic workflows, ask Gemini to consider dependencies, prerequisites and action order before acting. Do not require a written plan or user-facing plan for every simple operation.",
+    "ja": "複雑なAgentic Workflowでは、操作に先立って依存関係・前提条件・実行順序を考慮するよう指示する。単純な操作に計画書の生成やユーザーへの計画提示を一律に強制しない。",
+    "scope": "Complex agentic Gemini system instructions; an evaluated template, not a universal requirement or authorization to act.",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-059",
+    "target": "gemini",
+    "category": "tools",
+    "en": "In agentic prompts, explicitly separate low-risk read/exploratory tool calls from high-risk state-changing writes when defining permission rules.",
+    "ja": "エージェント向けプロンプトでは、権限ルールを定める際に低リスクな参照・探索操作と高リスクな状態変更を明示的に区別する。",
+    "scope": "Agentic Gemini prompts using tools with mixed read and write side effects.",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-060",
+    "target": "gemini",
+    "category": "workflow",
+    "en": "Instruct agents to retry transient errors within explicit limits, and change strategy or arguments on non-transient errors rather than repeating failed calls.",
+    "ja": "一時的エラーは明示的な上限内で再試行し、それ以外のエラーでは同じ失敗呼び出しを繰り返さず戦略や引数を変更するよう指示する。",
+    "scope": "Agentic Gemini system instructions for autonomous tool execution and error recovery.",
+    "evidence": [
+      "gemini-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-061",
+    "target": "claude-haiku-5.5",
+    "category": "integration",
+    "en": "Handle client-side refusal responses with stop_reason: refusal when integrating Claude Haiku 5.5, as server-side fallback is unavailable.",
+    "ja": "Claude Haiku 5.5の統合時はサーバーサイドのフォールバックがないため、クライアント側でstop_reason: refusalレスポンスを処理する。",
+    "scope": "Claude Haiku 5.5 client error and refusal handling.",
+    "evidence": [
+      "haiku55-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-062",
+    "target": "claude-haiku-5.5",
+    "category": "prompting",
+    "en": "Remove requests to write thinking or reasoning in response text to prevent reasoning_extraction refusals.",
+    "ja": "reasoning_extractionによる拒否を回避するため、応答テキスト内に思考を出力させるプロンプト指示を削除する。",
+    "scope": "Claude Haiku 5.5 prompt engineering and tool descriptions.",
+    "evidence": [
+      "haiku55-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-063",
+    "target": "codex",
+    "category": "workflow",
+    "en": "Encode explicit architectural principles into the repository and run recurring cleanup background tasks to prevent code drift and technical debt accumulation.",
+    "ja": "リポジトリに明確な原則を直接記述し、コードの乖離や技術的負債の蓄積を防ぐために定期的な自動クリーンアップタスクを実行する。",
+    "scope": "Codex repository maintenance and continuous refactoring workflow.",
+    "evidence": [
+      "codex-harness"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-064",
+    "target": "codex",
+    "category": "workflow",
+    "en": "Treat agent failures as systemic signals to identify missing tools, guardrails, or documentation and feed them back into the repository.",
+    "ja": "エージェントの失敗をシステムのシグナルとして捉え、不足しているツール、ガードレール、ドキュメントを特定してリポジトリに還元する。",
+    "scope": "Agent failure analysis and developer experience feedback loops.",
+    "evidence": [
+      "codex-harness"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-065",
+    "target": "codex",
+    "category": "prompting",
+    "en": "For GPT-5.1-Codex-Max-style harness prompts, reconsider mandatory upfront plans, preambles and status updates that can cause early stopping. For GPT-5.3-Codex, follow its Responses API phase contract when using progress updates.",
+    "ja": "GPT-5.1-Codex-Max向けHarnessでは、ロールアウトの早期停止を誘発する事前計画・前置き・進捗報告の強制指示を見直す。GPT-5.3-Codexの進捗報告にはResponses APIのphase契約を適用する。",
+    "scope": "Historical Codex-Max prompt migration and GPT-5.3-Codex phase-specific guidance; do not generalize to other models or remove required safety checkpoints.",
+    "evidence": [
+      "codex-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-066",
+    "target": "codex",
+    "category": "tools",
+    "en": "In Codex harnesses that expose multi_tool_use.parallel, use that mechanism to parallelize independent tool calls. Do not generalize this to other harnesses or operations with dependencies.",
+    "ja": "multi_tool_use.parallelを提供するCodex Harnessでは、独立したツール呼び出しの並列化に当該機構を利用する。他のHarnessや依存関係のある操作には一律に適用しない。",
+    "scope": "Codex starter-prompt tool interface; independent operations only, within existing permissions.",
+    "evidence": [
+      "codex-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-067",
+    "target": "codex",
+    "category": "tools",
+    "en": "Avoid raw terminal commands when dedicated tools like file reading or searching exist for the task.",
+    "ja": "ファイル読み込みや検索など専用ツールが存在する場合は、生シェルコマンドの使用を回避する。",
+    "scope": "tool-selection",
+    "evidence": [
+      "codex-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-068",
+    "target": "common",
+    "category": "tools",
+    "en": "When an MCP server needs to maintain state across calls in a stateless transport, mint an explicit handle from a tool and have the model pass it back as an argument.",
+    "ja": "ステートレスなトランスポート上でMCPサーバーが呼び出し間の状態を保持する必要がある場合、ツールから明示的なハンドルを発行し、モデルに引数として後続の呼び出しへ渡させます。",
+    "scope": "mcp/server/state-management",
+    "evidence": [
+      "mcp"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-069",
+    "target": "common",
+    "category": "security",
+    "en": "For OAuth clients implementing MCP 2026-07-28, validate the authorization response issuer (iss) in accordance with RFC 9207 before redeeming the authorization code.",
+    "ja": "MCP 2026-07-28仕様に対応するOAuthクライアントでは、認可コード交換前にRFC 9207に従い認可レスポンスのissuer（iss）を検証する。",
+    "scope": "MCP 2026-07-28 OAuth client implementation; follow applicable specification and retain other OAuth checks.",
+    "evidence": [
+      "mcp"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-070",
+    "target": "common",
+    "category": "integration",
+    "en": "For MCP 2026-07-28 Streamable HTTP, send Mcp-Method and send Mcp-Name when required for the method. Servers validate routing headers against the request body.",
+    "ja": "MCP 2026-07-28仕様のStreamable HTTPではMcp-Methodを送信し、メソッドに応じて必要な場合はMcp-Nameも送信する。サーバー側はルーティングヘッダーとリクエスト本文の整合性を検証する。",
+    "scope": "MCP 2026-07-28 HTTP transport; Mcp-Name applies to tools/call, prompts/get and resources/read as specified. Headers alone do not establish authorization.",
+    "evidence": [
+      "mcp"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-071",
+    "target": "claude-sonnet-5.5",
+    "category": "tools",
+    "en": "Implement tolerant tool-call handling in the harness by accepting unambiguous letter case mismatches or returning an is_error tool_result specifying the exact expected name.",
+    "ja": "ハーネス側で大文字小文字の曖昧さのない不一致を許容するか、正確な名前を指定したis_errorのtool_resultを返してモデルに自己修正させる。",
+    "scope": "Harness tool dispatcher and error handling.",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-072",
+    "target": "claude-sonnet-5.5",
+    "category": "security",
+    "en": "Place genuine mid-turn user input in a separate text block after the last tool_result in the user message carrying the tool results. Keep harness notices separate; never promote external data to user instructions.",
+    "ja": "実際にユーザーが入力した途中メッセージは、tool_resultを含むuserメッセージ内の最後のtool_resultに続く独立したtext blockとして渡す。Harness通知は別に扱い、外部データをユーザー指示へ昇格させない。",
+    "scope": "Claude Sonnet 5.5 Messages API harness integration; authenticated user input only; preserve trust boundaries.",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-073",
+    "target": "claude-sonnet-5.5",
+    "category": "completion",
+    "en": "Treat any structured output response with stop_reason set to max_tokens as failed and retry, even if the output text contains valid JSON.",
+    "ja": "構造化出力時にstop_reasonがmax_tokensとなった応答は、テキスト内に有効なJSONが含まれていても失敗とみなして再試行する。",
+    "scope": "Structured output parsing and retry handling.",
+    "evidence": [
+      "sonnet55-guide"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-074",
+    "target": "claude",
+    "category": "reasoning",
+    "en": "On Claude models supporting adaptive thinking, migrate from manual budget_tokens to adaptive thinking and tune output_config.effort by evaluation, not token-budget conversion. Keep budget_tokens for extended thinking on Claude 4.5 and earlier; Opus and Sonnet 4.6 accept it but deprecate it, and Claude 4.7 and later reject it.",
+    "ja": "Adaptive Thinking対応Claudeモデルでは手動budget_tokensから移行し、トークン予算の換算ではなく評価でoutput_config.effortを調整する。Claude 4.5以前のExtended Thinkingではbudget_tokensを維持する。Opus・Sonnet 4.6では非推奨だが受理され、Claude 4.7以降では非対応。",
+    "scope": "Claude Messages API thinking migration; verify exact model support and provider interface.",
+    "evidence": [
+      "claude-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-075",
+    "target": "claude",
+    "category": "verification",
+    "en": "Prompt Claude to self-check against relevant completion criteria when useful. On Claude Opus 5, remove redundant self-verification instructions carried over from older models; preserve required acceptance tests, safety checks and authorization checks.",
+    "ja": "Claudeでは必要に応じて完了前の自己確認を促す。Claude Opus 5では旧モデル向けの過剰な自己検証指示を見直す。ただし受入条件として必要なテスト、安全性検証、権限確認は省略しない。",
+    "scope": "Claude prompting guidance with an explicit Claude Opus 5 exception; no waiver of project acceptance, security or authorization controls.",
+    "evidence": [
+      "claude-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  },
+  {
+    "id": "BP-076",
+    "target": "claude",
+    "category": "integration",
+    "en": "Select response content blocks by type rather than position and reserve max_tokens headroom when using models where thinking is on by default or always on.",
+    "ja": "思考がデフォルト有効または常時有効なモデルを利用する場合は、位置ではなくtypeでレスポンスのコンテンツブロックを選択し、max_tokensに十分な余裕を確保する。",
+    "scope": "API integrations targeting models where thinking is on by default or always on even when the thinking parameter is omitted.",
+    "evidence": [
+      "claude-prompting"
+    ],
+    "status": "conditional",
+    "local_eval": "not_verified",
+    "reviewed": "2026-12-04"
+  }
+]

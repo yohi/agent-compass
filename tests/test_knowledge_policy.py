@@ -322,9 +322,10 @@ class KnowledgePolicyTests(unittest.TestCase):
         self.assertNotEqual(result["disposition"], "READY")
 
     def test_non_object_selection_model_record_is_held(self):
-        import model_selection
+        from knowledge_pipeline_fixtures import make_shared_context
 
-        model_id = model_selection.load()["models"][0]["id"]
+        selection = make_shared_context()["selection_registry"]
+        model_id = selection["models"][0]["id"]
         candidate = make_candidate(
             candidate_id="a" * 64,
             kind="SELECTION_EVIDENCE_ADD",
@@ -338,7 +339,7 @@ class KnowledgePolicyTests(unittest.TestCase):
         context = make_context(candidate)
         context["sources"][candidate["source_id"]]["target"] = model_id
         receipt = make_curator_result(candidate, context)
-        context["selection_registry"] = model_selection.load()
+        context["selection_registry"] = selection
 
         result = assess(candidate, receipt, context)
 

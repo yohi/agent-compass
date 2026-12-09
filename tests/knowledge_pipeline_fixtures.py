@@ -1,10 +1,14 @@
-"""Synthetic fixtures shared by the offline knowledge policy/domain tests."""
+"""Offline knowledge policy/domain fixtures; never read mutable live registries."""
 import copy
 import hashlib
+from pathlib import Path
 
 import compass
 import generator
 from knowledge_types import canonical, revision_digest
+
+
+FIXTURE_ROOT = Path(__file__).resolve().parent / "fixtures" / "knowledge-registry"
 
 
 SOURCE_TEXT = (
@@ -151,12 +155,12 @@ def typed_candidate(*, extraction=0, curation=0, scope=None):
 
 
 def _registry():
-    source_rows, target_rows, practice_rows = compass.load_registry()
+    source_rows, target_rows, practice_rows = compass.load_registry(FIXTURE_ROOT)
     sources = copy.deepcopy(source_rows)
     targets = copy.deepcopy(target_rows)
     practices = copy.deepcopy(practice_rows)
-    generation = generator.load_generation(targets, practices)
-    audit = compass.read_json(compass.ROOT / "registry/audit.json")
+    generation = generator.load_generation(targets, practices, root=FIXTURE_ROOT)
+    audit = compass.read_json(FIXTURE_ROOT / "registry/audit.json")
     return sources, targets, practices, generation, audit
 
 
@@ -170,7 +174,7 @@ def make_shared_context(**overrides):
         "generation": generation,
         "audit": audit,
         "selection_registry": compass.read_json(
-            compass.ROOT / "registry/model-selection.json",
+            FIXTURE_ROOT / "registry/model-selection.json",
         ),
         "source_snapshots": {},
         "conflicts": [],
@@ -211,7 +215,7 @@ def make_context(candidate, *, complete=True, final_url=None):
         "generation": generation,
         "audit": audit,
         "selection_registry": compass.read_json(
-            compass.ROOT / "registry/model-selection.json",
+            FIXTURE_ROOT / "registry/model-selection.json",
         ),
         "source_snapshots": {candidate["source_id"]: snapshot},
         "conflicts": [],
