@@ -52,13 +52,21 @@ async function until(predicate){
   }
   assert.fail("expected asynchronous state not reached");
 }
-function harness(selectionPayload=selection, storedTimezone=null, registryPayload=normal){
+function harness(selectionPayload=selection, storedTimezone=null, registryPayload=normal,
+  {storedTheme=null,storageThrows=false,systemDark=false}={}){
   const fixture=fixtureFor(selectionPayload);
   const pending = Object.fromEntries(["./data.json","./api/v1/manifest.json","./"+path]
     .map(p=>[p,deferred()]));
   const nodes=new Map();
   const storage=new Map();
+  const mediaQuery={matches:systemDark,handlers:{}};
+  mediaQuery.addEventListener=(event,handler)=>{mediaQuery.handlers[event]=handler;};
+  const setSystemDark=value=>{
+    mediaQuery.matches=value;
+    mediaQuery.handlers.change?.({matches:value});
+  };
   if(storedTimezone!==null)storage.set("agent-compass-timezone",storedTimezone);
+  if(storedTheme!==null)storage.set("agent-compass-theme",storedTheme);
   const get=id=>{
     if(!nodes.has(id)){
       const node=new Element();
@@ -73,8 +81,13 @@ function harness(selectionPayload=selection, storedTimezone=null, registryPayloa
     constructor(...args){super(...(args.length?args:[asOf+"T12:00:00Z"]));}
   }
   const globals={document:{getElementById:get,createElement:()=>new Element(),
-    querySelectorAll:()=>[],documentElement:{}}, fetch:url=>pending[url].promise,
-    localStorage:{getItem:key=>storage.get(key)??null,setItem:(key,value)=>storage.set(key,value)},
+    querySelectorAll:()=>[],documentElement:{dataset:{}}},
+    matchMedia:()=>mediaQuery,
+    fetch:url=>pending[url].promise,
+    localStorage:{
+      getItem:key=>{if(storageThrows)throw Error("storage unavailable");return storage.get(key)??null;},
+      setItem:(key,value)=>{if(storageThrows)throw Error("storage unavailable");storage.set(key,value);},
+    },
     crypto:webcrypto, Date:FixedDate};
   const previous=new Map();
   const appPath=require.resolve("../web/app.js");
@@ -99,20 +112,99 @@ function harness(selectionPayload=selection, storedTimezone=null, registryPayloa
     }
     delete require.cache[appPath];
     require("../web/app.js");
-    return {get,pending,cleanup,fixture,storage,registryPayload};
+    return {get,pending,cleanup,fixture,storage,registryPayload,setSystemDark};
   }catch(error){
     cleanup();
     throw error;
   }
 }
-test("overview reflects saved timezone before registry fetch completes",()=>{
+test("overview reflects saved timezone and theme before registry fetch completes",()=>{
   const h=harness(selection,"JST");
   try{
-    assert.equal(h.get("timezone-toggle").textContent,"JST");
+    assert.equal(h.get("timezone-toggle").getAttribute("role"),"switch");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"true");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"表示タイムゾーン");
     assert.equal(h.get("knowledge-updated-label").textContent,"ナレッジ更新 (JST)");
     assert.equal(h.get("knowledge-updated").textContent,"—");
   }finally{
     h.cleanup();
+  }
+  const dark=harness(selection,null,normal,{storedTheme:"dark"});
+  try{
+    assert.equal(globalThis.document.documentElement.dataset.theme,"dark");
+    assert.equal(dark.get("theme-toggle").type,"button");
+    assert.equal(dark.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    assert.equal(dark.get("theme-toggle").getAttribute("aria-label"),"ライトモードに切り替え");
+  }finally{
+    dark.cleanup();
+  }
+});
+test("overview theme toggle persists explicit choice and tolerates unavailable storage",()=>{
+  const h=harness();
+  try{
+    assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
+    h.get("theme-toggle").fire("click");
+    assert.equal(globalThis.document.documentElement.dataset.theme,"dark");
+    assert.equal(h.storage.get("agent-compass-theme"),"dark");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    h.get("theme-toggle").fire("click");
+    assert.equal(globalThis.document.documentElement.dataset.theme,"light");
+    assert.equal(h.storage.get("agent-compass-theme"),"light");
+  }finally{
+    h.cleanup();
+  }
+  const unavailable=harness(selection,null,normal,{storageThrows:true});
+  try{
+    assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
+    unavailable.get("theme-toggle").fire("click");
+    assert.equal(globalThis.document.documentElement.dataset.theme,"dark");
+  }finally{
+    unavailable.cleanup();
+  }
+});
+test("portal theme control reflects system dark mode without storing an override",()=>{
+  const h=harness(selection,null,normal,{systemDark:true});
+  try{
+    assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
+    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-label"),"ライトモードに切り替え");
+  }finally{
+    h.cleanup();
+  }
+});
+test("portal theme control tracks live system changes until the user chooses a theme",()=>{
+  const h=harness();
+  try{
+    const button=h.get("theme-toggle");
+    assert.equal(button.getAttribute("aria-pressed"),"false");
+    h.setSystemDark(true);
+    assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
+    assert.equal(button.getAttribute("aria-pressed"),"true");
+    assert.equal(button.getAttribute("aria-label"),"ライトモードに切り替え");
+    button.fire("click");
+    assert.equal(globalThis.document.documentElement.dataset.theme,"light");
+    h.setSystemDark(false);
+    assert.equal(button.getAttribute("aria-pressed"),"false");
+    assert.equal(button.getAttribute("aria-label"),"ダークモードに切り替え");
+  }finally{
+    h.cleanup();
+  }
+});
+test("portal theme control and stylesheet support explicit and system palettes",()=>{
+  const fs=require("node:fs");
+  const html=fs.readFileSync("web/index.html","utf8");
+  const css=fs.readFileSync("web/style.css","utf8");
+  assert.match(html,/<button id="theme-toggle" type="button"/);
+  assert.match(html,/<button id="timezone-toggle"[^>]*role="switch"/);
+  assert.match(css,/\[data-theme="light"\]/);
+  assert.match(css,/\[data-theme="dark"\]/);
+  assert.match(css,/@media\(prefers-color-scheme:dark\)/);
+  assert.match(css,/color-scheme:\s*light/);
+  assert.match(css,/color-scheme:\s*dark/);
+  for(const role of ["target","category","status","evaluation"]){
+    assert.match(css,new RegExp("\\.tag-"+role+"\\{"));
+    assert.match(css,new RegExp("--badge-"+role+"-bg"));
+    assert.match(css,new RegExp("--badge-"+role+"-ink"));
   }
 });
 test("overview timezone defaults to UTC and toggle saves JST",async()=>{
@@ -120,11 +212,15 @@ test("overview timezone defaults to UTC and toggle saves JST",async()=>{
   try{
     await ordinaryReady(h);
     assert.match(h.get("knowledge-updated").textContent,/2026-12-04 18:00 UTC/);
+    assert.equal(h.get("timezone-toggle").getAttribute("role"),"switch");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"false");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"表示タイムゾーン");
     h.get("gen-output").hidden=false;
     h.get("gen-status").textContent="Draft generated";
     h.get("audit-output").append(new Element());
     h.get("timezone-toggle").fire("click");
     assert.match(h.get("knowledge-updated").textContent,/2026-12-05 03:00 JST/);
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"true");
     assert.equal(h.storage.get("agent-compass-timezone"),"JST");
     assert.equal(h.get("gen-output").hidden,false);
     assert.equal(h.get("gen-status").textContent,"Draft generated");
@@ -149,7 +245,7 @@ test("overview restores saved JST and rejects an invalid timezone preference",as
     invalid.cleanup();
   }
 });
-test("practice cards render not_verified as a separate badge",async()=>{
+test("practice cards localize not_verified and apply role-specific badges",async()=>{
   const registry={
     ...normal,
     targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
@@ -167,11 +263,22 @@ test("practice cards render not_verified as a separate badge",async()=>{
     const descendants=[];
     const visit=node=>{descendants.push(node);for(const child of node.children)visit(child);};
     visit(card);
-    const badge=descendants.find(node=>node.className==="tag"
-      &&node.textContent==="not_verified");
-    assert.ok(badge,"not_verified should have badge styling");
+    const badge=descendants.find(node=>(node.className||"").includes("tag-evaluation"));
+    assert.ok(badge,"local evaluation should have a semantic badge class");
+    assert.equal(badge.textContent,"未検証");
+    for(const role of ["target","category","status"]){
+      assert.ok(descendants.some(node=>(node.className||"").includes("tag-"+role)),
+        role+" should have a semantic badge class");
+    }
+    assert.equal(registry.practices[0].local_eval,"not_verified");
     assert.ok(descendants.some(node=>node!==badge
       &&node.textContent.includes("2026-12-01")));
+    h.get("language").fire("click");
+    const englishCard=h.get("practice-list").children[0],englishNodes=[];
+    const visitEnglish=node=>{englishNodes.push(node);for(const child of node.children)visitEnglish(child);};
+    visitEnglish(englishCard);
+    assert.equal(englishNodes.find(node=>(node.className||"").includes("tag-evaluation")).textContent,"not_verified");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"Display time zone");
   }finally{
     h.cleanup();
   }
