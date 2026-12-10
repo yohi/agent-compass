@@ -6,7 +6,10 @@
     "target": "common",
     "kind": "standard",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "agent-skills",
@@ -15,7 +18,10 @@
     "target": "common",
     "kind": "standard",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "mcp",
@@ -42,7 +48,10 @@
     "target": "codex",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "codex-harness",
@@ -51,7 +60,10 @@
     "target": "codex",
     "kind": "official-blog",
     "checked": "2026-12-04",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "codex-prompting",
@@ -69,7 +81,10 @@
     "target": "gpt-6-astra",
     "kind": "official-guide",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "claude-code-practices",
@@ -78,7 +93,10 @@
     "target": "claude-code",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "claude-code-memory",
@@ -87,7 +105,10 @@
     "target": "claude-code",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "claude-prompting",
@@ -96,7 +117,10 @@
     "target": "claude",
     "kind": "official-guide",
     "checked": "2026-12-04",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "opencode-instructions",
@@ -321,7 +345,10 @@
     "target": "common",
     "kind": "official-blog",
     "checked": "2026-12-07",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "anthropic-context-engineering",
@@ -330,6 +357,9 @@
     "target": "common",
     "kind": "official-blog",
     "checked": "2026-12-07",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   }
 ]
