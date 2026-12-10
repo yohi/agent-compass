@@ -210,17 +210,25 @@ A failed-CI PREPARED maintenance batch must not be edited, rebased, squash
 merged, or adopted against a changed master. If the Owner chooses to abandon
 it, close the exact PR **unmerged** and delete its dedicated
 `knowledge-batches/<batch-id>` branch. Never recreate that ref or reopen the
-retired PR. After the corrective master merge, manually dispatch assisted mode
-as the repository Owner. Maintenance verifies canonical non-merge, divergent
+retired PR. After the corrective master merge, explicitly dispatch Assisted
+mode as the repository Owner. This manual dispatch is required in addition
+to the abandonment evidence. Maintenance verifies canonical non-merge, divergent
 ancestry from the exact old base, absence of the adoption receipt on current
 master, the closed unmerged PR's identity and the deleted branch. Only then
 does a fenced atomic state update preserve the old batch as `RETIRED` and
 return its maintenance candidates to `RECOVERABLE` for current observation.
-The old receipt is never current adoption authority. Scheduled runs, open or
-merged PRs, incomplete BATCHED rows, unknown evidence, semantic/mixed batches
-and conflicting active batch links do not qualify. No automatic PR/ref deletion
-or State reset is performed. Review the `batch_retirements` summary; an
-unresolved HOLD is not proof of abandonment.
+The old receipt is never current adoption authority. Scheduled runs cannot
+retire a batch, even if closure/deletion evidence is present. Open or merged
+PRs, incomplete BATCHED rows, unknown evidence, semantic/mixed batches and
+conflicting active batch links do not qualify. No automatic PR/ref closure,
+deletion or State reset is performed. Review the `batch_retirements` summary;
+an unresolved HOLD (abandonment_unproven_or_batch_ineligible) is not proof of
+abandonment. Owner intervention remains necessary for an open stale PR or
+unknown proof; unrelated safe scheduled work may continue. REPLAN /
+REASSESS_REQUIRED is not a substitute for abandonment evidence.
+Scheduled retirement with independently proven Owner authorization,
+automatic open-PR retirement and general semantic/mixed-batch replanning
+remain unresolved #42 requirements.
 
 ### Assisted settlement after an Owner merge
 
@@ -289,6 +297,31 @@ remain in force. Unknown quota or ordinary API failure is not reported as
 exhaustion. Inspect fresh diagnostics before another Owner-approved run.
 Secondary remaining is not exposed. An interruption after a write still
 requires canonical readback; do not reset state or blindly retry.
+
+### Reliability follow-up (#50, #42, #44)
+
+Run 48467686236 measured 3,903 adapter attempts, including 728 comment GETs,
+495 issue GETs and 1,831 receipt/issue/run/jobs/log GETs. The follow-up
+separates `receipt_comment_list_GET` from `receipt_comment_detail_GET`; add them
+to compare with the former `receipt_comment_GET`. POST category, metric
+schema and attempt definition are unchanged. No mutable receipt-list or
+negative lookup cache is introduced.
+
+Historical maintenance recovery reads the exact comment and issue once, checks
+the pointer digest, and chooses authority from that fresh readback. Candidate,
+evidence, context, workflow, run, attempt, job, step and attestation bindings
+must still pass. Each new authentication re-reads mutable evidence. Immutable
+commit/path workflow blob bindings may be reused in a bounded 32-entry
+stage-local cache; failures are not cached. Regression fixtures check two
+comment/issue reads reduced to one each for historical authentication and ten
+same-commit workflow reads reduced to one. The existing 60/50 fixture is
+unchanged. Production savings require a separately approved normal run.
+Runtime denial reasons are fixed categories, not raw exception text.
+
+The permanent API diagnostic is owner-only manual dispatch on master, one
+GET /rate_limit, read-only, no checkout or retry. The temporary branch-push
+exception is not included; retire PR #43 after the integrated workflow is
+merged and the Owner approves cleanup.
 
 Offline verification:
 

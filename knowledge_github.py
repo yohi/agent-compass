@@ -1083,6 +1083,9 @@ class GitHubPipelineEndpoint:
         self._state_blob_cache = {}
         # Commit-addressed policy identities only; never cache mutable run/receipt proof.
         self._receipt_policy_cache = {}
+        # Only immutable commit/path -> blob SHA bindings.
+        self._committed_workflow_cache = {}
+        self._runtime_denial_reason = None
         self._control = knowledge_pipeline.GitHubControlEndpoint(
             gh=self._control_get,
         )
@@ -1157,8 +1160,10 @@ class GitHubPipelineEndpoint:
         if relative.startswith("git/trees"):
             return "git_tree"
         if relative.startswith("issues/"):
-            if "/comments" in relative:
-                return "receipt_comment"
+            if relative.startswith("issues/comments/"):
+                return "receipt_comment_detail"
+            if relative.endswith("/comments"):
+                return "receipt_comment_list"
             return "issue"
         if relative.startswith("actions/runs/"):
             return "attempt_jobs" if "/jobs" in relative else (
@@ -1232,9 +1237,10 @@ class GitHubPipelineEndpoint:
         }
 
     def _request(self, method, path, payload=None):
-        return self._counted_api(
-            self._api_category(path), method, lambda: self._api(method, path, payload),
-        )
+        category = self._api_category(path)
+        if method != "GET" and category in {"receipt_comment_list", "receipt_comment_detail"}:
+            category = "receipt_comment"
+        return self._counted_api(category, method, lambda: self._api(method, path, payload))
 
     def _read_job_log(self, job_id):
         return self._counted_api("job_log", "GET", lambda: self._log_fetcher(job_id))
@@ -1461,6 +1467,9 @@ class GitHubPipelineEndpoint:
         if not isinstance(path, str) or not path or path.startswith("-") \
                 or "\x00" in path or ".." in path.split("/"):
             raise ValueError("github_checkout_path")
+        key = (master_sha, path)
+        if key in self._committed_workflow_cache:
+            return self._committed_workflow_cache[key]
         try:
             result = self._request(
                 "GET",
@@ -1472,7 +1481,11 @@ class GitHubPipelineEndpoint:
         if not isinstance(result, dict) or result.get("type") != "file" \
                 or result.get("path") != path:
             raise ValueError("workflow_blob_unavailable")
-        return self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
+        blob = self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
+        if len(self._committed_workflow_cache) >= 32:
+            self._committed_workflow_cache.pop(next(iter(self._committed_workflow_cache)))
+        self._committed_workflow_cache[key] = blob
+        return blob
 
     def committed_receipt_policy_binding(self, master_sha):
         """Independently reconstruct the policy digest from a historical commit."""
@@ -1500,6 +1513,7 @@ class GitHubPipelineEndpoint:
         return binding
 
     def runtime_context(self):
+        self._runtime_denial_reason = "RUNTIME_ENVIRONMENT"
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
         master_sha = self.env.get("GITHUB_SHA")
@@ -1515,6 +1529,7 @@ class GitHubPipelineEndpoint:
                 or workflow_id is None or run_id is None or run_attempt is None:
             return {}
         try:
+            self._runtime_denial_reason = "RUNTIME_CHECKOUT"
             if self._local_head() != master_sha:
                 return {}
             if self._git_output("status", "--porcelain"):
@@ -1522,9 +1537,11 @@ class GitHubPipelineEndpoint:
             workflow_blob_sha = self._git_blob(
                 master_sha, ".github/workflows/knowledge-pipeline.yml",
             )
+            self._runtime_denial_reason = "RUNTIME_CONTROL"
             control = knowledge_pipeline.load_live_control(self)
             if control["master_sha"] != master_sha:
                 return {}
+            self._runtime_denial_reason = "RUNTIME_RUN_IDENTITY"
             run = self.get_run(run_id)
             if run.get("workflow_id") != workflow_id \
                     or run.get("path") != ".github/workflows/knowledge-pipeline.yml" \
@@ -1538,6 +1555,7 @@ class GitHubPipelineEndpoint:
                     or not isinstance(run.get("head_repository"), dict) \
                     or run["head_repository"].get("full_name") != REPOSITORY:
                 return {}
+            self._runtime_denial_reason = "RUNTIME_JOB_IDENTITY"
             jobs_page = self.get_attempt_jobs(run_id, run_attempt)
             jobs = [
                 job for job in jobs_page["jobs"]
@@ -1546,6 +1564,7 @@ class GitHubPipelineEndpoint:
             if len(jobs) != 1 or type(jobs[0].get("id")) is not int \
                     or jobs[0]["id"] <= 0 or jobs[0].get("status") != "in_progress":
                 return {}
+            self._runtime_denial_reason = "RUNTIME_ACTOR_IDENTITY"
             actor = run.get("actor")
             triggering_actor = run.get("triggering_actor")
             if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) \
@@ -1569,6 +1588,7 @@ class GitHubPipelineEndpoint:
             }
         except (KeyError, TypeError, ValueError):
             return {}
+        self._runtime_denial_reason = None
         self._runtime_context = deepcopy(result)
         return result
 
@@ -4099,7 +4119,14 @@ def main(argv=None):
         operation = "runtime"
         runtime = endpoint.runtime_context()
         if not isinstance(runtime, dict) or not runtime:
-            print(json.dumps({"status": "DENIED"}, sort_keys=True))
+            diagnostic = {"status": "DENIED"}
+            reason = getattr(endpoint, "_runtime_denial_reason", None)
+            if isinstance(reason, str) and reason in {
+                "RUNTIME_ENVIRONMENT", "RUNTIME_CHECKOUT", "RUNTIME_CONTROL",
+                "RUNTIME_RUN_IDENTITY", "RUNTIME_JOB_IDENTITY", "RUNTIME_ACTOR_IDENTITY",
+            }:
+                diagnostic["reason"] = reason
+            print(json.dumps(diagnostic, sort_keys=True))
             return 1
         operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)

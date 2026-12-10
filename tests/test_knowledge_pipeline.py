@@ -2525,6 +2525,68 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(store.load()[1]["batches"][old_id], retired)
         self.assertEqual(len(endpoint.created), 2)
 
+    def test_retirement_requires_explicit_owner_dispatch_even_with_valid_proof(self):
+        for event, actor, triggering_actor, valid_proof in (
+            ("schedule", "yohi", "yohi", True),
+            ("workflow_dispatch", "other", "other", True),
+            ("workflow_dispatch", "yohi", "other", True),
+            ("workflow_dispatch", "other", "yohi", True),
+            ("workflow_dispatch", "yohi", "yohi", False),
+        ):
+            with self.subTest(event=event, actor=actor,
+                              triggering_actor=triggering_actor, proof=valid_proof):
+                candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+                endpoint.runtime.update({"run_id": 301, "job_id": 302})
+                endpoint.snapshot["context"]["candidate_contexts"] = {}
+                first = knowledge_pipeline.run(
+                    "assisted", store, {}, endpoint, Clock(), stage="curate",
+                )
+                self.assertEqual(first["status"], "BATCH_PREPARED", first)
+                batch_id = first["batch_id"]
+                before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+                endpoint.control["commit_sha"] = "c" * 40
+                endpoint.current_master = "c" * 40
+                endpoint.runtime.update({
+                    "master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                    "event": event, "actor": actor, "triggering_actor": triggering_actor,
+                })
+                endpoint.snapshot["context"]["master_sha"] = "c" * 40
+                proof = {
+                    "master_sha": "c" * 40, "pr_number": before["pr_number"],
+                    "head": before["head"], "reason": "owner_closed_unmerged_branch_deleted",
+                }
+                endpoint.closed_unmerged_batch = Mock(
+                    return_value=proof if valid_proof else None,
+                )
+                discover = Mock(return_value=[])
+                result = knowledge_pipeline.run(
+                    "assisted", store, {"discover_candidates": discover},
+                    endpoint, Clock(), stage="maintenance",
+                )
+                if event == "schedule":
+                    # A valid proof is available, but schedule is not approval.
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    self.assertNotIn("batch_retirements", result)
+                    self.assertIn(result["status"], {
+                        "MAINTENANCE_COMPLETE", "MAINTENANCE_STAGED", "HELD",
+                    })
+                    discover.assert_called_once()
+                elif actor != "yohi" or triggering_actor != "yohi":
+                    self.assertEqual(result["status"], "DENIED", result)
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    discover.assert_not_called()
+                else:
+                    self.assertEqual(result["batch_retirements"], [{
+                        "status": "HOLD", "batch_id": batch_id,
+                        "reason": "abandonment_unproven_or_batch_ineligible",
+                    }])
+                    endpoint.closed_unmerged_batch.assert_called_once()
+                state = store.load()[1]
+                self.assertEqual(state["batches"][batch_id], before)
+                self.assertEqual(state["batches"][batch_id]["status"], "PREPARED")
+                self.assertEqual(state["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+                self.assertEqual(len(endpoint.created), 1)
+
     def test_retirement_denied_without_exact_closed_unmerged_proof(self):
         _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         endpoint.runtime.update({"run_id": 301, "job_id": 302})
@@ -2704,6 +2766,32 @@ class KnowledgePipelineTests(unittest.TestCase):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
         recovered = stale_recovered_under_dual_change(candidate, endpoint)
         self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_historical_maintenance_authentication_reuses_only_fresh_readback(self):
+        candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
+        with (
+            patch.object(endpoint, "get_comment", wraps=endpoint.get_comment) as comment,
+            patch.object(endpoint, "get_issue", wraps=endpoint.get_issue) as issue,
+            patch.object(endpoint, "get_run", wraps=endpoint.get_run) as run,
+            patch.object(endpoint, "get_attempt_jobs", wraps=endpoint.get_attempt_jobs) as jobs,
+            patch.object(endpoint, "get_step_log", wraps=endpoint.get_step_log) as log,
+        ):
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+            # Previous graph: two comment/issue reads, one run/jobs/log read.
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [1, 1, 1, 1, 1])
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER")
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [2, 2, 2, 2, 2])
+            target = next(key for key, row in endpoint.comments.items()
+                          if candidate["candidate_id"] in row["body"])
+            endpoint.comments[target]["updated_at"] = "2026-12-06T01:00:00Z"
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertNotIn(recovered["status"], {"AUTHENTICATED", "STALE_MASTER"})
+            self.assertEqual(comment.call_count, 3)
+            self.assertEqual(log.call_count, 2)
 
     def test_wrong_workflow_blob_in_old_receipt_is_not_certified_stale_master(self):
         candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()

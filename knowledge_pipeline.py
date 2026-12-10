@@ -1813,19 +1813,23 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 return _summary("STATE_UNAVAILABLE",
                                 assisted_reconciliations=assisted_reconciliations)
 
-    # Retirement requires an explicit owner dispatch and independently
-    # verified closure/deletion of the old PR/ref; never retire on schedule.
+    # Closure/deletion evidence alone does not establish Owner authorization.
+    # Require explicit Owner dispatch as well as the existing proof and fence.
     retired_batches = []
     if (mode == "assisted" and stage == "maintenance" and state is not None
-            and runtime.get("event") == "workflow_dispatch" and _owner_runtime(runtime)):
+            and runtime.get("event") == "workflow_dispatch"
+            and _owner_runtime(runtime)):
         for batch_id, row in sorted(state["batches"].items()):
             if row.get("status") != "PREPARED" or row.get("base") == control["master_sha"]:
                 continue
             try:
-                retired_batches.append(knowledge_batch.retire_stale_maintenance_batch(
+                retirement = knowledge_batch.retire_stale_maintenance_batch(
                     batch_id, control["master_sha"], control["epoch"], endpoint,
                     _FencedStore(store, endpoint, control["epoch"], runtime),
-                ))
+                )
+                if retirement.get("status") == "HOLD":
+                    retirement["reason"] = "abandonment_unproven_or_batch_ineligible"
+                retired_batches.append(retirement)
                 state_head, state = store.load()
                 knowledge_state.validate_state(state)
             except Exception:
