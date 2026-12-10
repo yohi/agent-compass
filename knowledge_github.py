@@ -138,14 +138,37 @@ def _split_github_api_headers(output):
     return int(match.group(1)), values, parts[1]
 
 
+def _binary_quota_headers(headers):
+    """Extract only the same bounded numeric headers as the REST adapter."""
+    values = {}
+    for header, key in (
+        ("X-RateLimit-Remaining", "rate_limit_remaining"),
+        ("X-RateLimit-Reset", "rate_limit_reset"),
+        ("Retry-After", "retry_after"),
+    ):
+        value = headers.get(header, "") if headers is not None else ""
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value.strip()):
+            values[key] = int(value)
+    return values
+
+
 class _SingleHttpsRedirect(HTTPRedirectHandler):
     """Follow one signed-log redirect without forwarding the repository token."""
 
-    def __init__(self):
+    def __init__(self, observe_headers=None):
         super().__init__()
         self.redirect_count = 0
+        self._observe_headers = observe_headers
+
+    def observe_initial_response(self, headers):
+        # A storage response is not a response to the GitHub API request.
+        if self.redirect_count == 0 and self._observe_headers is not None:
+            self._observe_headers(_binary_quota_headers(headers))
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.redirect_count == 0 and urlsplit(req.full_url).hostname == "api.github.com" \
+                and urlsplit(req.full_url).scheme == "https":
+            self.observe_initial_response(headers)
         parsed = urlsplit(newurl)
         self.redirect_count += 1
         if self.redirect_count != 1 or parsed.scheme != "https" \
@@ -1221,20 +1244,25 @@ class GitHubPipelineEndpoint:
         # A failed signed storage redirect is not evidence about GitHub quota.
         if urlsplit(exc.url).hostname != "api.github.com":
             return GitHubAPIError()
-        values = {}
-        for header, key in (
-            ("X-RateLimit-Remaining", "rate_limit_remaining"),
-            ("X-RateLimit-Reset", "rate_limit_reset"),
-            ("Retry-After", "retry_after"),
-        ):
-            value = exc.headers.get(header, "") if exc.headers is not None else ""
-            if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value.strip()):
-                values[key] = int(value)
-        return GitHubAPIError(
-            exc.code, rate_limited=(exc.code == 429 or exc.code == 403 and (
-                values.get("rate_limit_remaining") == 0 or "retry_after" in values
-            )), **values,
+        values = _binary_quota_headers(exc.headers)
+        rate_limited = exc.code == 429 or exc.code == 403 and (
+            values.get("rate_limit_remaining") == 0 or "retry_after" in values
         )
+        if exc.code == 403 and not rate_limited:
+            # GitHub sometimes reports secondary limits only in its JSON
+            # message. Read at most 8193 bytes and never retain or emit it.
+            try:
+                raw = exc.read(8193)
+                if isinstance(raw, bytes) and len(raw) <= 8192:
+                    body = json.loads(raw)
+                    message = body.get("message") if isinstance(body, dict) else None
+                    rate_limited = isinstance(message, str) and re.search(
+                        r"\b(?:secondary rate limit|(?:api )?rate limit exceeded)\b",
+                        message, re.IGNORECASE,
+                    ) is not None
+            except (OSError, ValueError, TypeError):
+                pass
+        return GitHubAPIError(exc.code, rate_limited=rate_limited, **values)
 
     def _download_job_log(self, job_id):
         token = self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
@@ -1251,11 +1279,15 @@ class GitHubPipelineEndpoint:
             },
             method="GET",
         )
+        redirect = _SingleHttpsRedirect(self._observe_api_headers)
         try:
-            opener = build_opener(_SingleHttpsRedirect())
+            opener = build_opener(redirect)
             with opener.open(request, timeout=60) as response:
+                redirect.observe_initial_response(response.headers)
                 raw = response.read(1024 * 1024 + 1)
         except HTTPError as exc:
+            if redirect.redirect_count:
+                raise GitHubAPIError() from None
             raise self._binary_http_error(exc) from None
         except Exception:
             raise GitHubAPIError() from None
@@ -3437,10 +3469,14 @@ class GitHubPipelineEndpoint:
             },
             method="GET",
         )
+        redirect = _SingleHttpsRedirect(self._observe_api_headers)
         try:
-            with build_opener(_SingleHttpsRedirect()).open(request, timeout=60) as response:
+            with build_opener(redirect).open(request, timeout=60) as response:
+                redirect.observe_initial_response(response.headers)
                 raw = response.read(16 * 1024 * 1024 + 1)
         except HTTPError as exc:
+            if redirect.redirect_count:
+                raise GitHubAPIError() from None
             raise self._binary_http_error(exc) from None
         except Exception:
             raise GitHubAPIError() from None
@@ -4026,6 +4062,18 @@ class GitHubPipelineEndpoint:
         }
 
 
+def _report_rate_limit_hold(endpoint, result):
+    """Keep a completed pipeline result distinct from the stage exit status."""
+    metrics = endpoint.api_metrics()
+    if not isinstance(metrics, dict) or metrics.get("rate_limit") is None:
+        return False
+    print(json.dumps({
+        **result, "pipeline_status": result.get("status"),
+        "status": "GITHUB_API_RATE_LIMIT_HOLD",
+    }, ensure_ascii=False, sort_keys=True))
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -4041,6 +4089,7 @@ def main(argv=None):
     environment = dict(os.environ)
     endpoint = GitHubPipelineEndpoint(env=environment)
     operation = "initialize"
+    result = None
     try:
         endpoint.stage = args.stage
         operation = "handoff_path"
@@ -4068,12 +4117,7 @@ def main(argv=None):
         )
         if not isinstance(result, dict):
             raise ValueError("pipeline_result")
-        metrics = endpoint.api_metrics()
-        if isinstance(metrics, dict) and metrics.get("rate_limit") is not None:
-            print(json.dumps({
-                **result, "pipeline_status": result.get("status"),
-                "status": "GITHUB_API_RATE_LIMIT_HOLD",
-            }, ensure_ascii=False, sort_keys=True))
+        if _report_rate_limit_hold(endpoint, result):
             return 1
         if result.get("status") in {
             "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
@@ -4085,6 +4129,8 @@ def main(argv=None):
         if args.stage == "maintenance":
             operation = "maintenance_state_load"
             _, state = store.load()
+            if _report_rate_limit_hold(endpoint, result):
+                return 1
             operation = "maintenance_context"
             context = endpoint._pipeline_context
             if not isinstance(context, dict):
@@ -4168,6 +4214,8 @@ def main(argv=None):
                 endpoint.candidate_handoff_path, context, runtime,
             )
         operation = "result"
+        if _report_rate_limit_hold(endpoint, result):
+            return 1
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if args.stage == "curate":
             try:
@@ -4190,6 +4238,12 @@ def main(argv=None):
         if run_id is not None and run_attempt is not None:
             diagnostic["run_id"] = run_id
             diagnostic["run_attempt"] = run_attempt
+        # A late failed/deferred State read can also observe a limit.
+        # Preserve the completed pipeline result and the bounded diagnostic.
+        if isinstance(result, dict) and _report_rate_limit_hold(
+            endpoint, {**result, "adapter_diagnostic": diagnostic},
+        ):
+            return 1
         print(json.dumps(diagnostic, sort_keys=True))
         return 1
     finally:
