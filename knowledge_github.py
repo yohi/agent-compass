@@ -11,6 +11,7 @@ import base64
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -3268,6 +3270,184 @@ class GitHubPipelineEndpoint:
             result.update({"run_id": pages["run_id"], "run_attempt": pages["run_attempt"]})
         return result
 
+    def _download_manifest_archive(self, artifact_id):
+        """Read a bounded artifact ZIP using a token-stripping HTTPS redirect."""
+        self._positive_id(artifact_id, "github_manifest_artifact_id")
+        token = self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
+        if not isinstance(token, str) or not token:
+            raise GitHubAPIError()
+        request = Request(
+            f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer " + token,
+                "User-Agent": "AgentCompass/0.1",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="GET",
+        )
+        try:
+            with build_opener(_SingleHttpsRedirect()).open(request, timeout=60) as response:
+                raw = response.read(16 * 1024 * 1024 + 1)
+        except Exception:
+            raise GitHubAPIError() from None
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("github_manifest_archive_size")
+        return raw
+
+    def verify_assisted_publication(self, batch_id, merge_sha):
+        """Prove the historical push deployment and its exact HTTP verification.
+
+        Do not rebuild using today's model Variables, assume the current live
+        site is the old snapshot, or dispatch Pages for an obsolete commit.
+        The same trusted Pages/health workflow and verifier must be present at
+        the merge and current master. Missing/expired evidence fails closed.
+        """
+        self._publication_row(batch_id, merge_sha)
+        master = self.current_ref("master")
+        self._checked_sha(master, "github_publication_master")
+        for path in (".github/workflows/pages.yml",
+                     ".github/workflows/portal-health.yml", "check_portal.py"):
+            blobs = []
+            for ref in (merge_sha, master):
+                value = self._request(
+                    "GET", f"repos/{REPOSITORY}/contents/{path}?ref={ref}",
+                )
+                if not isinstance(value, dict) or value.get("type") != "file" \
+                        or value.get("path") != path:
+                    raise ValueError("github_publication_verifier_identity")
+                blobs.append(self._checked_sha(
+                    value.get("sha"), "github_publication_verifier_blob",
+                ))
+            if blobs[0] != blobs[1]:
+                raise ValueError("github_publication_verifier_changed")
+        pages = self._pages_run_status(merge_sha, expected_event="push")
+        if pages.get("status") != "SUCCESS":
+            return {"status": "PUBLICATION_PENDING"}
+        run_id, attempt = pages["run_id"], pages["run_attempt"]
+        self._positive_id(run_id, "github_pages_run_id")
+        self._positive_id(attempt, "github_pages_run_attempt")
+        run = self.get_run(run_id)
+        # The public build and deploy both enforce the same UTC day. Do not
+        # infer a build date across midnight or from a later manual dispatch.
+        build_date = self._parse_pages_created_at(run.get("created_at"))
+        if self._parse_pages_created_at(run.get("updated_at")) != build_date \
+                or run.get("event") != "push" or run.get("head_sha") != merge_sha \
+                or run.get("run_attempt") != attempt \
+                or run.get("status") != "completed" or run.get("conclusion") != "success":
+            raise ValueError("github_publication_run_changed")
+        name = f"pages-manifest-{run_id}-{attempt}"
+        artifact_page = self._request(
+            "GET", f"repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100",
+        )
+        artifacts = artifact_page.get("artifacts") if isinstance(artifact_page, dict) else None
+        if not isinstance(artifacts, list) or len(artifacts) > 100 \
+                or type(artifact_page.get("total_count")) is not int \
+                or artifact_page["total_count"] != len(artifacts):
+            raise ValueError("github_manifest_artifacts")
+        matching = [a for a in artifacts if isinstance(a, dict) and a.get("name") == name]
+        if len(matching) != 1:
+            raise ValueError("github_manifest_artifact_missing")
+        artifact = matching[0]
+        artifact_id, size, digest = artifact.get("id"), artifact.get("size_in_bytes"), artifact.get("digest")
+        self._positive_id(artifact_id, "github_manifest_artifact_id")
+        binding = artifact.get("workflow_run")
+        repository_id = run.get("repository", {}).get("id")
+        self._positive_id(repository_id, "github_manifest_repository_id")
+        if artifact.get("expired") is not False \
+                or type(size) is not int or not 0 < size <= 16 * 1024 * 1024 \
+                or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) \
+                or not isinstance(binding, dict) or binding.get("id") != run_id \
+                or binding.get("head_sha") != merge_sha or binding.get("head_branch") != "master" \
+                or binding.get("repository_id") != repository_id \
+                or binding.get("head_repository_id") != repository_id:
+            raise ValueError("github_manifest_artifact_identity")
+
+        archive = self._download_manifest_archive(artifact_id)
+        if not isinstance(archive, bytes) or len(archive) != size \
+                or "sha256:" + hashlib.sha256(archive).hexdigest() != digest:
+            raise ValueError("github_manifest_archive_digest")
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            entries = zipped.infolist()
+            if len(entries) != 1 or entries[0].filename != "manifest.json" \
+                    or not 0 < entries[0].file_size <= 16 * 1024 * 1024:
+                raise ValueError("github_manifest_archive_entries")
+            raw = zipped.read(entries[0])
+        manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+        if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int \
+                or manifest["schema_version"] != 1 \
+                or manifest.get("base_url") != "https://yohi.github.io/agent-compass/" \
+                or not isinstance(manifest.get("files"), dict) \
+                or not isinstance(manifest.get("registry_sha256"), str) \
+                or not knowledge_state.SHA256_RE.fullmatch(manifest["registry_sha256"]):
+            raise ValueError("github_manifest_archive_shape")
+
+        # Bind the successful health job to this exact upstream run, attempt
+        # and artifact digest, not just to a workflow name or successful run.
+        workflow_path = ".github/workflows/portal-health.yml"
+        workflow = self._request("GET", f"repos/{REPOSITORY}/actions/workflows/portal-health.yml")
+        workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
+        self._positive_id(workflow_id, "github_health_workflow_id")
+        if workflow.get("path") != workflow_path:
+            raise ValueError("github_health_workflow")
+        query = urlencode({"branch": "master", "head_sha": merge_sha,
+                           "event": "workflow_run", "per_page": 100})
+        page = self._request("GET", f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}")
+        runs = page.get("workflow_runs") if isinstance(page, dict) else None
+        if not isinstance(runs, list) or len(runs) > 100 \
+                or type(page.get("total_count")) is not int or page["total_count"] != len(runs):
+            raise ValueError("github_health_runs")
+        import check_portal
+        artifact_line = f"- {name} (ID: {artifact_id}, Size: {size}, Expected Digest: {digest})"
+        success_line = (
+            f"Published portal manifest and {len(check_portal.ENDPOINTS)} agent endpoints verified: "
+            + manifest["registry_sha256"]
+        )
+        for summary in runs:
+            if not isinstance(summary, dict) or summary.get("conclusion") != "success":
+                continue
+            health_id = summary.get("id")
+            self._positive_id(health_id, "github_health_run_id")
+            health = self.get_run(health_id)
+            health_attempt = health.get("run_attempt")
+            self._positive_id(health_attempt, "github_health_attempt")
+            if health.get("workflow_id") != workflow_id or health.get("path") != workflow_path \
+                    or health.get("event") != "workflow_run" or health.get("head_branch") != "master" \
+                    or health.get("head_sha") != merge_sha or health.get("status") != "completed" \
+                    or health.get("conclusion") != "success" \
+                    or health.get("repository", {}).get("full_name") != REPOSITORY \
+                    or health.get("head_repository", {}).get("full_name") != REPOSITORY:
+                continue
+            jobs = [job for job in self.get_attempt_jobs(health_id, health_attempt)["jobs"]
+                    if job.get("name") == "health"]
+            if len(jobs) != 1 or jobs[0].get("status") != "completed" \
+                    or jobs[0].get("conclusion") != "success":
+                continue
+            steps = jobs[0].get("steps", [])
+            required_steps = (
+                "Download manifest from the completed Pages run attempt",
+                "Verify published exact snapshot (deployment runs) and endpoint bytes",
+            )
+            if any(len([step for step in steps if step.get("name") == step_name
+                        and step.get("status") == "completed"
+                        and step.get("conclusion") == "success"]) != 1
+                   for step_name in required_steps):
+                continue
+            job_id = jobs[0].get("id")
+            self._positive_id(job_id, "github_health_job_id")
+            log = self._log_fetcher(job_id)
+            if not isinstance(log, str) or len(log.encode("utf-8")) > 1024 * 1024:
+                raise ValueError("github_health_log")
+            lines = [self._strip_log_timestamp(line).strip() for line in log.splitlines()]
+            expected_lines = (f"name: {name}", f"run-id: {run_id}", artifact_line, success_line)
+            if any(lines.count(line) != 1 for line in expected_lines):
+                continue
+            if self.current_ref("master") != master:
+                raise ValueError("github_publication_master_changed")
+            return {"manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                    "build_date": build_date, "run_id": run_id, "run_attempt": attempt}
+        return {"status": "PUBLICATION_PENDING"}
+
     def dispatch_pages(self, batch_id):
         """Dispatch the existing Pages workflow only for the current merge."""
         if not isinstance(batch_id, str) \
@@ -3736,6 +3916,7 @@ def main(argv=None):
         if result.get("status") in {
             "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
             "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
+            "ASSISTED_RECONCILIATION_HOLD",
         }:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 1

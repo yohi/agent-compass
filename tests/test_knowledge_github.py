@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from unittest import mock
+import zipfile
 
 import knowledge_github
 import knowledge_batch
@@ -2380,6 +2381,97 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             [method for method, _path, _payload in api.calls],
             ["GET"],
         )
+
+    def test_assisted_historical_publication_requires_exact_verified_artifact(self):
+        import check_portal
+
+        merge_sha, master = "c" * 40, "d" * 40
+        batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
+        manifest = json.dumps({
+            "schema_version": 1,
+            "base_url": "https://yohi.github.io/agent-compass/",
+            "registry_sha256": "9" * 64, "files": {"api/v1/sources.json": "8" * 64},
+        }).encode()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("manifest.json", manifest)
+        raw = buffer.getvalue()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        name = "pages-manifest-91-1"
+        repo = {"id": 17, "full_name": knowledge_github.REPOSITORY}
+        run = {"id": 91, "created_at": "2026-12-05T10:00:00Z",
+               "updated_at": "2026-12-05T10:01:00Z", "event": "push",
+               "head_sha": merge_sha, "run_attempt": 1, "status": "completed",
+               "conclusion": "success", "repository": repo}
+        health_path = ".github/workflows/portal-health.yml"
+        health = {"id": 92, "workflow_id": 51, "path": health_path,
+                  "event": "workflow_run", "head_branch": "master", "head_sha": merge_sha,
+                  "run_attempt": 1, "status": "completed", "conclusion": "success",
+                  "repository": repo, "head_repository": repo}
+        artifact = {"id": 93, "name": name, "size_in_bytes": len(raw), "digest": digest,
+                    "expired": False, "workflow_run": {"id": 91, "head_sha": merge_sha,
+                        "head_branch": "master", "repository_id": 17, "head_repository_id": 17}}
+        prefix = "repos/" + knowledge_github.REPOSITORY
+        responses = {
+            f"{prefix}/actions/runs/91/artifacts?per_page=100": {
+                "total_count": 1, "artifacts": [artifact],
+            },
+            f"{prefix}/actions/workflows/portal-health.yml": {"id": 51, "path": health_path},
+            f"{prefix}/actions/workflows/51/runs?branch=master&head_sha={merge_sha}"
+            "&event=workflow_run&per_page=100": {"total_count": 1, "workflow_runs": [health]},
+        }
+        for path in (".github/workflows/pages.yml", health_path, "check_portal.py"):
+            for ref in (merge_sha, master):
+                responses[f"{prefix}/contents/{path}?ref={ref}"] = {
+                    "type": "file", "path": path, "sha": "e" * 40,
+                }
+        api = RecordingAPI(responses)
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {"batches": {batch_id: row}})
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.current_ref = mock.Mock(return_value=master)
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "SUCCESS", "run_id": 91, "run_attempt": 1,
+        })
+        endpoint.get_run = mock.Mock(side_effect={91: run, 92: health}.__getitem__)
+        endpoint._download_manifest_archive = mock.Mock(return_value=raw)
+        endpoint.get_attempt_jobs = mock.Mock(return_value={"jobs": [{
+            "id": 94, "name": "health", "status": "completed", "conclusion": "success",
+            "steps": [{"name": step, "status": "completed", "conclusion": "success"}
+                      for step in (
+                          "Download manifest from the completed Pages run attempt",
+                          "Verify published exact snapshot (deployment runs) and endpoint bytes",
+                      )],
+        }]})
+        log = "\n".join((
+            f"name: {name}", "run-id: 91",
+            f"- {name} (ID: 93, Size: {len(raw)}, Expected Digest: {digest})",
+            f"Published portal manifest and {len(check_portal.ENDPOINTS)} agent endpoints verified: "
+            + "9" * 64,
+        ))
+        endpoint._log_fetcher = mock.Mock(return_value=log)
+        self.assertEqual(endpoint.verify_assisted_publication(batch_id, merge_sha), {
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "build_date": "2026-12-05", "run_id": 91, "run_attempt": 1,
+        })
+        # A successful health job for a different upstream attempt proves nothing.
+        endpoint._log_fetcher.return_value = log.replace("run-id: 91", "run-id: 90")
+        self.assertEqual(endpoint.verify_assisted_publication(batch_id, merge_sha),
+                         {"status": "PUBLICATION_PENDING"})
+        endpoint._log_fetcher.return_value = log
+        endpoint._download_manifest_archive.return_value = raw + b"!"
+        with self.assertRaisesRegex(ValueError, "github_manifest_archive_digest"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        endpoint._download_manifest_archive.return_value = raw
+        artifact["expired"] = True
+        with self.assertRaisesRegex(ValueError, "github_manifest_artifact_identity"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        artifact["expired"] = False
+        responses[f"{prefix}/contents/{health_path}?ref={master}"]["sha"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "github_publication_verifier_changed"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
 
     def test_expected_publication_manifest_uses_pinned_date_across_utc_midnight(self):
         endpoint_type = self.require_endpoint()

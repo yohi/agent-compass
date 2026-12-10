@@ -222,6 +222,26 @@ and conflicting active batch links do not qualify. No automatic PR/ref deletion
 or State reset is performed. Review the `batch_retirements` summary; an
 unresolved HOLD is not proof of abandonment.
 
+### Assisted settlement after an Owner merge
+
+A normally merged PREPARED batch is reconciled before new knowledge work.
+The live control/epoch and State CAS fence stay pinned to the current master,
+even when a later software correction advanced master beyond the batch merge.
+The canonical merge proof must bind the original base, head, complete tree,
+adoption receipt and candidate revisions. Candidates become MERGED only after
+that proof; no automatic merge or LLM call is needed for settlement.
+
+For PUBLISHED, the assisted path reads the exact successful push Pages run,
+its unexpired manifest artifact (archive digest and run/attempt identity), and
+the successful portal-health job's exact upstream artifact/HTTP verification
+evidence. The Pages and health workflows and verifier must be unchanged from
+the merge to the current master. It never dispatches Pages for an old SHA or
+reconstructs history using current Variables. Missing, expired, ambiguous or
+changed evidence yields ASSISTED_RECONCILIATION_HOLD; a verified merge remains
+MERGED until publication is proven. A subsequent run skips settled PUBLISHED
+batches. Artifact retention is seven days; settle promptly. Normal inference
+may continue for unrelated work only after settlement succeeds.
+
 Pipeline summaries contain bounded identifiers and fixed reason codes, not
 source bodies, prompts, provider responses, secrets or arbitrary exceptions.
 Review due/carry source IDs, fetch/suppression/refresh counts, held and ready

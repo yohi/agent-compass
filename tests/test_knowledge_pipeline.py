@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import auto_adoption
 import knowledge_pipeline
@@ -3777,6 +3777,86 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.dispatch_calls, 0)
         batch = store.load()[1]["batches"][endpoint.plan["batch_id"]]
         self.assertEqual(batch["status"], "PREPARED")
+
+    def _assisted_merged_fixture(self):
+        result, store, endpoint = self._run_autonomous_flow(mode="assisted")
+        self.assertEqual(result["status"], "BATCH_PREPARED")
+        batch_id = result["batch_id"]
+        batch = store.load()[1]["batches"][batch_id]
+        # Model the Owner's external merge, not a pipeline merge request.
+        endpoint.canonical_merge_result = {
+            "status": "MERGED", "ancestor": True, "base": batch["base"],
+            "batch_id": batch_id, "tree_digest": batch["expected_tree"],
+            "receipt_digest": batch["file_digests"][batch["receipt_path"]],
+            "record_digests": batch["record_digests"], "merge_sha": "c" * 40,
+        }
+        # The corrective code merge has already advanced master past adoption.
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime["master_sha"] = "d" * 40
+        endpoint.snapshot["context"]["master_sha"] = "d" * 40
+        endpoint.snapshot["sources"] = []
+        endpoint.verify_assisted_publication = Mock(return_value={
+            "manifest_sha256": "8" * 64, "build_date": "2026-12-05",
+            "run_id": 901, "run_attempt": 1,
+        })
+        return batch_id, store, endpoint
+
+    def test_assisted_settles_historical_owner_merge_and_replay_is_idempotent(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        providers = {
+            "curate": lambda *_: self.fail("settled candidate invoked inference"),
+            "fetch_source": lambda *_: self.fail("unexpected source fetch"),
+            "discover_candidates": lambda *_: [],
+        }
+        result = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(result["assisted_reconciliations"][0]["status"], "PUBLISHED", result)
+        state = store.load()[1]
+        batch = state["batches"][batch_id]
+        self.assertEqual(batch["status"], "PUBLISHED")
+        self.assertEqual(batch["merge_sha"], "c" * 40)
+        self.assertEqual(batch["published_run_id"], 901)
+        self.assertEqual(batch["publication_manifest_sha256"], "8" * 64)
+        self.assertTrue(all(state["candidates"][item["candidate_id"]]["state"] == "MERGED"
+                            for item in batch["items"]))
+        before = store.load()
+        endpoint.verify_assisted_publication.reset_mock()
+        again = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertNotIn("assisted_reconciliations", again)
+        self.assertEqual(store.load(), before)
+        endpoint.verify_assisted_publication.assert_not_called()
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_assisted_unverified_publication_holds_then_retries_without_dispatch(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        success = endpoint.verify_assisted_publication.return_value
+        endpoint.verify_assisted_publication.return_value = {"status": "PUBLICATION_PENDING"}
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["status"], "ASSISTED_RECONCILIATION_HOLD")
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "MERGED")
+        self.assertNotIn("publication_manifest_sha256", store.load()[1]["batches"][batch_id])
+        endpoint.verify_assisted_publication.return_value = success
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["assisted_reconciliations"][0]["status"], "PUBLISHED", result)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_assisted_unknown_merge_never_settles_or_dispatches(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        endpoint.canonical_merge_result = {"status": "RACE"}
+        before = store.load()
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["status"], "ASSISTED_RECONCILIATION_HOLD")
+        self.assertEqual(store.load(), before)
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PREPARED")
+        endpoint.verify_assisted_publication.assert_not_called()
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
 
     def test_lost_merge_response_reconciles_without_repeating_merge(self):
         result, _store, endpoint = self._run_autonomous_flow(
