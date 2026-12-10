@@ -2360,7 +2360,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         calls = {"maintain": 0, "curate": 0}
         captured = []
 
-        def prepare(ready, curated, context, *_args):
+        def prepare(ready, curated, context, *_args, expected_batch_id=None):
+            self.assertIsNone(expected_batch_id)  # assisted path remains unchanged
             captured.append((
                 copy.deepcopy(ready), copy.deepcopy(curated), copy.deepcopy(context),
             ))
