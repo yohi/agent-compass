@@ -13,7 +13,12 @@ on:
           - offline
           - assisted
           - autonomous
+          - reconcile-operational
         default: offline
+      reservation_id:
+        description: "Exact charged reservation SHA-256 for stopped Owner reconciliation only"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -139,3 +144,36 @@ jobs:
           echo "KNOWLEDGE_STEP_LOG_BEGIN Curate and attest decision"
           python knowledge_github.py --stage curate
           echo "KNOWLEDGE_STEP_LOG_END Curate and attest decision"
+
+
+  reconcile-operational:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.mode == 'reconcile-operational'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: agent-compass-knowledge-writer
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Reconcile exact charged operational reservation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_OPERATIONAL_RECONCILE: 'true'
+          KNOWLEDGE_OPERATIONAL_RESERVATION_ID: ${{ inputs.reservation_id }}
+        run: python knowledge_github.py --stage reconcile-operational

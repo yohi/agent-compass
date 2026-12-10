@@ -57,6 +57,7 @@ WRITER_OPERATIONS = {
     "merge",
     "pages_dispatch",
     "rollback",
+    "operational_reconciliation",
 }
 LEGACY_OPERATIONS = {
     "legacy_maintenance",
@@ -466,6 +467,17 @@ def authorize_mutation(control, expected_epoch, operation, runtime):
         return False
     if operation in {"monitor", "pages_publish"}:
         return True
+    if operation == "operational_reconciliation":
+        return (
+            (current["writer_authority"], current["pipeline_mode"]) == ("stopped", "manual")
+            and runtime.get("mode") == "operational_reconciliation"
+            and runtime.get("event") == "workflow_dispatch"
+            and runtime.get("workflow_path") == ".github/workflows/knowledge-pipeline.yml"
+            and _owner_runtime(runtime)
+            and runtime.get("owner_verified") is True
+            and isinstance(runtime.get("approval_digest"), str)
+            and SHA256.fullmatch(runtime["approval_digest"]) is not None
+        )
     if operation == "rollback":
         return (
             (current["writer_authority"], current["pipeline_mode"])
@@ -1110,6 +1122,63 @@ def validate_operation_advice(observation, proposal):
     # The original Owner requirement remains visible even if advice is HOLD.
     return {**proposal, "owner_required": observation.get("owner_required") is True
             or proposal["action"] == "OWNER_REQUIRED", "effect_authorized": False}
+
+
+def reconcile_operational_reservation(endpoint, store, approval_digest):
+    """Settle only the exact charged unknown request under stopped Owner authority.
+
+    No inference, refund, cancellation, other State edits or mode changes.
+    The production adapter authenticates the current Owner dispatch and the
+    terminal historical run; uncertain evidence leaves the reservation held.
+    """
+    held = {"status": "HOLD"}
+    if not isinstance(approval_digest, str) or not SHA256.fullmatch(approval_digest):
+        return held
+    try:
+        runtime = endpoint.operational_reconciliation_runtime()
+        control = load_live_control(endpoint)
+        if not isinstance(runtime, dict) or runtime.get("approval_digest") != approval_digest \
+                or runtime.get("master_sha") != control["master_sha"] \
+                or runtime.get("control_epoch") != control["epoch"] \
+                or not authorize_mutation(control, control["epoch"], "operational_reconciliation", runtime):
+            return held
+        head, state = store.load()
+        knowledge_state.validate_state(state)
+        history = state.get("operational_reconciliations", {})
+        if approval_digest in history:
+            return {"status": "ALREADY_RECONCILED", "reservation_id": approval_digest}
+        row = state.get("operational_budget")
+        if not isinstance(row, dict) or row.get("status") != "RESERVED" \
+                or knowledge_state.operational_reservation_id(row) != approval_digest \
+                or control["epoch"] <= row["epoch"] or runtime["run_id"] == row["run_id"]:
+            return held
+        proof = endpoint.operational_reconciliation_evidence(deepcopy(row), runtime)
+        if not isinstance(proof, dict) or set(proof) != {"target_run_attempt", "target_conclusion"}:
+            return held
+        updated = deepcopy(state)
+        updated["operational_budget"]["status"] = "CHARGED_UNKNOWN"
+        updated.setdefault("operational_reconciliations", {})[approval_digest] = {
+            "reservation": deepcopy(row), "outcome": "CHARGED_UNKNOWN",
+            "approval_run_id": runtime["run_id"],
+            "approval_run_attempt": runtime["run_attempt"], "owner_id": runtime["owner_id"],
+            "stop_master_sha": control["master_sha"], "stop_epoch": control["epoch"], **proof,
+        }
+        knowledge_state.validate_state(updated)
+        # Recheck authority and writer evidence just before the normal State CAS.
+        if load_live_control(endpoint) != control \
+                or endpoint.operational_reconciliation_evidence(deepcopy(row), runtime) != proof:
+            return held
+        new_head = _FencedStore(
+            store, endpoint, control["epoch"], runtime, operation="operational_reconciliation",
+        ).commit(head, updated)
+        read_head, read_state = store.load()
+        if read_head != new_head or read_state != updated or load_live_control(endpoint) != control:
+            return held
+        return {"status": "RECONCILED", "reservation_id": approval_digest,
+                "outcome": "CHARGED_UNKNOWN"}
+    except Exception:
+        # A lost write response is not a success; re-read using the same approval.
+        return held
 
 
 def operational_advisory(summary, metrics, endpoint, store, runtime, env, clock):

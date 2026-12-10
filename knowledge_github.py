@@ -1518,7 +1518,7 @@ class GitHubPipelineEndpoint:
         self._receipt_policy_cache[master_sha] = deepcopy(binding)
         return binding
 
-    def runtime_context(self):
+    def runtime_context(self, *, job_name="curate"):
         self._runtime_denial_reason = "RUNTIME_ENVIRONMENT"
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
@@ -1565,7 +1565,7 @@ class GitHubPipelineEndpoint:
             jobs_page = self.get_attempt_jobs(run_id, run_attempt)
             jobs = [
                 job for job in jobs_page["jobs"]
-                if job.get("name") == "curate"
+                if job.get("name") == job_name
             ]
             if len(jobs) != 1 or type(jobs[0].get("id")) is not int \
                     or jobs[0]["id"] <= 0 or jobs[0].get("status") != "in_progress":
@@ -1597,6 +1597,113 @@ class GitHubPipelineEndpoint:
         self._runtime_denial_reason = None
         self._runtime_context = deepcopy(result)
         return result
+
+    def operational_reconciliation_runtime(self):
+        """Authenticate the dedicated, explicit Owner dispatch on live master."""
+        runtime = self.runtime_context(job_name="reconcile-operational")
+        digest = self.env.get("KNOWLEDGE_OPERATIONAL_RESERVATION_ID")
+        if not runtime or runtime.get("event") != "workflow_dispatch" \
+                or self.env.get("KNOWLEDGE_OPERATIONAL_RECONCILE") != "true" \
+                or not isinstance(digest, str) or not knowledge_state.SHA256_RE.fullmatch(digest):
+            return {}
+        run = self.get_run(runtime["run_id"])
+        repository = self._request("GET", f"repos/{REPOSITORY}")
+        owner = repository.get("owner") if isinstance(repository, dict) else None
+        if not isinstance(repository, dict) or repository.get("full_name") != REPOSITORY \
+                or not isinstance(owner, dict) or owner.get("login") != "yohi" \
+                or owner.get("type") != "User" or type(owner.get("id")) is not int \
+                or owner["id"] <= 0 or run.get("status") != "in_progress" \
+                or run.get("run_attempt") != runtime["run_attempt"] \
+                or run.get("head_sha") != runtime["master_sha"] \
+                or run.get("path") != runtime["workflow_path"] \
+                or run.get("event") != "workflow_dispatch":
+            return {}
+        for field in ("actor", "triggering_actor"):
+            actor = run.get(field)
+            if not isinstance(actor, dict) or actor.get("login") != "yohi" \
+                    or type(actor.get("id")) is not int or actor["id"] != owner["id"] \
+                    or actor.get("type") != "User":
+                return {}
+        return {**runtime, "mode": "operational_reconciliation", "owner_verified": True,
+                "owner_id": owner["id"], "approval_digest": digest}
+
+    def _operational_writers_absent(self, runtime):
+        # All repository runs are considered potentially writing here, including
+        # legacy workflow groups. Do not cancel or modify any competing run.
+        seen_self = False
+        for status in ("queued", "in_progress", "requested", "waiting", "pending"):
+            page = self._request(
+                "GET", f"repos/{REPOSITORY}/actions/runs?status={status}&per_page=100&page=1",
+            )
+            if not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) \
+                    or type(page.get("total_count")) is not int \
+                    or not 0 <= page["total_count"] <= 100 \
+                    or len(page["workflow_runs"]) != page["total_count"]:
+                return False
+            for row in page["workflow_runs"]:
+                if not isinstance(row, dict) or type(row.get("id")) is not int \
+                        or row["id"] <= 0 or row.get("status") != status \
+                        or not isinstance(row.get("repository"), dict) \
+                        or row["repository"].get("full_name") != REPOSITORY:
+                    return False
+                if row["id"] != runtime["run_id"] or seen_self or status != "in_progress" \
+                        or row.get("path") != runtime["workflow_path"] \
+                        or row.get("head_sha") != runtime["master_sha"] \
+                        or row.get("run_attempt") != runtime["run_attempt"]:
+                    return False
+                seen_self = True
+        return seen_self
+
+    def operational_reconciliation_evidence(self, row, runtime):
+        """Prove terminal run and historical control, then absence of other runs."""
+        if self.operational_reconciliation_runtime() != runtime:
+            return None
+        run = self.get_run(row["run_id"])
+        attempt = run.get("run_attempt")
+        conclusion = run.get("conclusion")
+        workflow_id = _positive_env_int(self.env, "KNOWLEDGE_PIPELINE_WORKFLOW_ID")
+        if run.get("status") != "completed" \
+                or not isinstance(conclusion, str) \
+                or conclusion not in knowledge_state.OPERATIONAL_TERMINAL_CONCLUSIONS \
+                or type(attempt) is not int or attempt <= 0 \
+                or workflow_id is None or run.get("workflow_id") != workflow_id \
+                or run.get("path") != runtime["workflow_path"] \
+                or run.get("head_branch") != "master" or run.get("head_sha") != row["master_sha"] \
+                or run.get("event") not in {"schedule", "workflow_dispatch"}:
+            return None
+        for field in ("repository", "head_repository"):
+            if not isinstance(run.get(field), dict) or run[field].get("full_name") != REPOSITORY:
+                return None
+        for field in ("created_at", "updated_at"):
+            if not isinstance(run.get(field), str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", run[field],
+            ):
+                return None
+        created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+        updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+        if created > updated or not created.date().isoformat() <= row["day_utc"] <= updated.date().isoformat():
+            return None
+        blob = self.committed_workflow_blob_sha(row["master_sha"], knowledge_pipeline.CONTROL_PATH)
+        raw = self._git_blob_bytes(blob)
+        if not raw or len(raw) > knowledge_pipeline.MAX_CONTROL_BYTES \
+                or knowledge_pipeline._git_blob_sha(raw) != blob:
+            return None
+        historical = knowledge_pipeline.validate_control(json.loads(
+            raw.decode("utf-8", errors="strict"), object_pairs_hook=_strict_object,
+        ))
+        if historical["epoch"] != row["epoch"] or (
+            historical["writer_authority"], historical["pipeline_mode"]
+        ) != ("pipeline", "autonomous"):
+            return None
+        jobs = self.get_attempt_jobs(row["run_id"], attempt)["jobs"]
+        if not jobs or any(not isinstance(job, dict) or job.get("status") != "completed" for job in jobs):
+            return None
+        if not any(job.get("name") == "curate" for job in jobs):
+            return None
+        # A rerun can change the latest attempt; require fresh terminal readback.
+        if self.get_run(row["run_id"]) != run or not self._operational_writers_absent(runtime):
+            return None
+        return {"target_run_attempt": attempt, "target_conclusion": conclusion}
 
     def pipeline_snapshot(self):
         runtime = self._runtime_context
@@ -4228,10 +4335,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=("maintenance", "curate"),
+        choices=("maintenance", "curate", "reconcile-operational"),
         required=True,
     )
     args = parser.parse_args(argv)
+    if args.stage == "reconcile-operational":
+        endpoint = GitHubPipelineEndpoint(env=dict(os.environ))
+        result = knowledge_pipeline.reconcile_operational_reservation(
+            endpoint, knowledge_state.GitStateBackend(endpoint),
+            endpoint.env.get("KNOWLEDGE_OPERATIONAL_RESERVATION_ID"),
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in {"RECONCILED", "ALREADY_RECONCILED"} else 1
     mode = os.environ.get("KNOWLEDGE_PIPELINE_MODE", "manual")
     if mode not in {"assisted", "autonomous"}:
         print(json.dumps({"status": "DISABLED"}, sort_keys=True))

@@ -422,10 +422,7 @@ required CI, exact merge and publication fences remain authoritative.
   routing, no paid fallback, 1 request per UTC day / 10 per UTC month, no rerun
   replay, and a durable CAS reservation before inference are enforced. A
   RESERVED record survives ambiguous failure and blocks further advice/drain
-  until explicitly reconciled; never erase it or reset quota. The optional
-  operational_budget state field is absent on older trees; downgrade to a
-  reader that cannot validate the new field is not safe without a separately
-  authorized compatibility/settlement plan. Normal outcomes do not call the
+  until explicitly reconciled; never erase it or reset quota. Normal outcomes do not call the
   model. The only model decision here is HOLD versus OWNER_REQUIRED, not a
   command, permission or direct effect. The fixed owner-intervention-requested
   diagnostic and Actions warning are notification signals, not proof of
@@ -440,3 +437,39 @@ No live free route, App installation, autonomous merge/publication, or semantic
 adoption is established by offline tests alone. Verify actual provider quota,
 trusted CI, all pending reservations/batches, drain and stop/rollback before
 any separately approved production activation.
+
+### Owner settlement of uncertain operational reservations
+
+An ambiguous operational inference leaves the charged reservation RESERVED.
+It remains held even when Advice is disabled. To settle it, first obtain
+separate Owner authorization, stop with a higher-epoch stopped/manual control
+commit, cancel active/queued writers and wait for them to become terminal as
+described above. Complete reservation settlement before declaring drain
+successful. Read the exact
+RESERVED row from canonical state/meta.json at the current State ref (read
+only); calculate its SHA-256 using
+`knowledge_state.operational_reservation_id(row)` from trusted current code.
+As Owner, manually dispatch the Knowledge pipeline on master with mode
+`reconcile-operational` and that exact reservation_id. The dedicated job shares
+the writer lock and has no provider secrets. It verifies both Owner identities
+via GitHub, stopped live control, historical autonomous control and epoch at
+the reserved master, terminal run/attempt and date, complete active-run
+listings, and State CAS/readback. Other active runs (even unrelated CI) defer
+this settlement rather than being cancelled or assumed safe. Missing or
+conflicting proof is HOLD; do not retry inference. Repeat only the same
+explicitly authorized settlement if its write response was lost.
+
+Settlement records CHARGED_UNKNOWN, not successful inference: the original
+reservation, quota charge, Owner run and terminal evidence remain in
+operational_reconciliations even after later reservations. No refund, provider
+request or other State change is authorized. The same reservation ID is
+idempotent. Drain still requires all other obligations reconciled; settlement
+is not rollback authorization. The optional operational_budget and
+operational_reconciliations fields are absent on older trees; downgrade to a
+reader that cannot validate them is not safe without a separately authorized
+compatibility/settlement plan. Actual stopped-mode settlement, provider quota,
+and transition/rollback proof remain live acceptance conditions.
+
+Transient GitHub API exceptions escaping the main stage still use the existing
+bounded diagnostic and HOLD path; advisory inference on that path is deferred
+(F-002). Rate-limit stops and original failure diagnostics remain unchanged.
