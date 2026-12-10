@@ -396,3 +396,80 @@ python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v
 Passing offline tests establish only the mocked contract. They do not establish
 live GitHub permissions, provider billing/free-tier access, receipt-log
 visibility, branch protection, deployment, or public HTTP reachability.
+
+### Optional autonomous operational completion adapters (#42, #51, #52)
+
+These adapters are inactive in Assisted mode. Merging the implementation does
+not authorize activation, credential provisioning, branch protection changes,
+production dispatch or retirement. The existing control/epoch, receipt,
+required CI, exact merge and publication fences remain authoritative.
+
+- For unattended ordinary PR CI, separately approve and install a dedicated
+  GitHub App on this repository only, with Pull requests: write (metadata
+  read implicit), no Contents write, Actions write, Checks write or bypass.
+  Configure `KNOWLEDGE_BATCH_APP_CLIENT_ID`, secret
+  `KNOWLEDGE_BATCH_APP_PRIVATE_KEY` and opt-in variable
+  `KNOWLEDGE_BATCH_APP_CI=true`. Only the normal batch PR creation POST uses
+  the short-lived token; receipt comments, refs, merge and publication retain
+  their existing credentials and checks. Missing enabled credentials fail
+  closed; do not substitute a synthetic check or approve untrusted workflows.
+  The real installation and required checks must be proven before activation.
+- For ambiguous operational HOLD, configure a dedicated free-only OpenRouter
+  credential `KNOWLEDGE_OPERATION_OPENROUTER_KEY` (not the semantic curator key),
+  an exact free model `KNOWLEDGE_OPERATION_OPENROUTER_MODEL`, explicit
+  `KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED=true` and
+  `KNOWLEDGE_OPERATION_ADVICE_ENABLED=true`. Zero-price catalog and zero-price
+  routing, no paid fallback, 1 request per UTC day / 10 per UTC month, no rerun
+  replay, and a durable CAS reservation before inference are enforced. A
+  RESERVED record survives ambiguous failure and blocks further advice/drain
+  until explicitly reconciled; never erase it or reset quota. Normal outcomes do not call the
+  model. The only model decision here is HOLD versus OWNER_REQUIRED, not a
+  command, permission or direct effect. The fixed owner-intervention-requested
+  diagnostic and Actions warning are notification signals, not proof of
+  actual Owner interventions or delivery outside Actions.
+- Stale PREPARED batch diagnosis can read current context and report
+  REASSESS_REQUIRED without treating old receipts as fresh. Unknown evidence
+  is HOLD. Open PR closure/deletion and semantic/mixed retirement remain
+  separately authorized requirements, not automatic operations. Existing
+  maintenance-only retirement and same-base recovery are unchanged.
+
+No live free route, App installation, autonomous merge/publication, or semantic
+adoption is established by offline tests alone. Verify actual provider quota,
+trusted CI, all pending reservations/batches, drain and stop/rollback before
+any separately approved production activation.
+
+### Owner settlement of uncertain operational reservations
+
+An ambiguous operational inference leaves the charged reservation RESERVED.
+It remains held even when Advice is disabled. To settle it, first obtain
+separate Owner authorization, stop with a higher-epoch stopped/manual control
+commit, cancel active/queued writers and wait for them to become terminal as
+described above. Complete reservation settlement before declaring drain
+successful. Read the exact
+RESERVED row from canonical state/meta.json at the current State ref (read
+only); calculate its SHA-256 using
+`knowledge_state.operational_reservation_id(row)` from trusted current code.
+As Owner, manually dispatch the Knowledge pipeline on master with mode
+`reconcile-operational` and that exact reservation_id. The dedicated job shares
+the writer lock and has no provider secrets. It verifies both Owner identities
+via GitHub, stopped live control, historical autonomous control and epoch at
+the reserved master, terminal run/attempt and date, complete active-run
+listings, and State CAS/readback. Other active runs (even unrelated CI) defer
+this settlement rather than being cancelled or assumed safe. Missing or
+conflicting proof is HOLD; do not retry inference. Repeat only the same
+explicitly authorized settlement if its write response was lost.
+
+Settlement records CHARGED_UNKNOWN, not successful inference: the original
+reservation, quota charge, Owner run and terminal evidence remain in
+operational_reconciliations even after later reservations. No refund, provider
+request or other State change is authorized. The same reservation ID is
+idempotent. Drain still requires all other obligations reconciled; settlement
+is not rollback authorization. The optional operational_budget and
+operational_reconciliations fields are absent on older trees; downgrade to a
+reader that cannot validate them is not safe without a separately authorized
+compatibility/settlement plan. Actual stopped-mode settlement, provider quota,
+and transition/rollback proof remain live acceptance conditions.
+
+Transient GitHub API exceptions escaping the main stage still use the existing
+bounded diagnostic and HOLD path; advisory inference on that path is deferred
+(F-002). Rate-limit stops and original failure diagnostics remain unchanged.
