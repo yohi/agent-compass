@@ -1,5 +1,5 @@
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 import io
 import unittest
 import hashlib
@@ -11,6 +11,7 @@ import sys
 import tempfile
 from unittest import mock
 import zipfile
+from urllib.error import HTTPError
 
 import knowledge_github
 import knowledge_batch
@@ -594,6 +595,273 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
             self.assertEqual(self.require_endpoint()._default_api("GET", path), {"ok": True})
             self.assertIn("--include", run.call_args.args[0])
+
+    def test_receipt_api_workload_reuses_only_this_authentication_jobs(self):
+        from test_knowledge_receipts import (
+            authority, context_for, publish_and_attest,
+        )
+        candidate = receipt_candidate()
+        receipt = decision_receipt(candidate)
+        fixture, pointer = publish_and_attest(receipt)
+        run_id, attempt, job_id = receipt["run_id"], receipt["run_attempt"], receipt["job_id"]
+        prefix = "repos/yohi/agent-compass"
+        issue_id = pointer["issue_number"]
+        comment_id = pointer["comment_id"]
+        jobs_path = f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
+        comment_path = f"{prefix}/issues/comments/{comment_id}"
+        run_path = f"{prefix}/actions/runs/{run_id}"
+        step = knowledge_state.DECISION_STEP
+        log = (
+            f"KNOWLEDGE_STEP_LOG_BEGIN {step}\n"
+            + fixture.get_step_log(run_id, attempt, job_id, step)
+            + f"KNOWLEDGE_STEP_LOG_END {step}\n"
+        )
+        def make_endpoint(legacy):
+            issue = fixture.get_issue(issue_id)
+            api = RecordingAPI({
+                comment_path: fixture.get_comment(issue_id, comment_id),
+                f"{prefix}/issues/{issue_id}": {
+                    **issue, "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+                },
+                run_path: fixture.get_run(run_id),
+                jobs_path: fixture.get_attempt_jobs(run_id, attempt),
+            })
+            endpoint = self.require_endpoint()(api=api, env={}, log_fetcher=lambda _: log)
+            if legacy:
+                # Replay the original call graph using the independent public
+                # log reader, not the new per-authentication snapshot path.
+                endpoint.get_receipt_step_log = None
+                endpoint.get_step_log = lambda r, a, j, name: (
+                    knowledge_github.GitHubPipelineEndpoint.get_receipt_step_log(
+                        endpoint, r, a, j, name, endpoint.get_attempt_jobs(r, a),
+                    )
+                )
+            return endpoint, api
+
+        outcomes = []
+        counts = []
+        for legacy in (True, False):
+            endpoint, api = make_endpoint(legacy)
+            for _ in range(10):
+                outcomes.append(knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                ))
+            counts.append(endpoint.api_metrics()["attempted"])
+            self.assertEqual(sum(path == run_path for _, path, _ in api.calls), 10)
+            self.assertEqual(sum(path == comment_path for _, path, _ in api.calls), 10)
+            self.assertEqual(endpoint.api_metrics()["categories"]["job_log_GET"]["attempted"], 10)
+            self.assertEqual(sum(path == jobs_path for _, path, _ in api.calls), 20 if legacy else 10)
+            # A subsequent authentication observes a changed attempt, a failed
+            # step, and an unavailable log instead of reusing trusted evidence.
+            api.responses[run_path]["run_attempt"] = attempt + 1
+            with self.assertRaisesRegex(ValueError, "receipt_run_attempt"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[run_path]["run_attempt"] = attempt
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+            with self.assertRaisesRegex(ValueError, "receipt_step"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "success"
+            endpoint._log_fetcher = mock.Mock(side_effect=knowledge_github.GitHubAPIError(503))
+            with self.assertRaisesRegex(ValueError, "receipt_log_unavailable"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+        self.assertEqual(outcomes, [receipt] * 20)
+        self.assertEqual(counts, [60, 50])
+
+    def test_api_rate_limit_metrics_and_stage_local_deferral(self):
+        prefix = "repos/yohi/agent-compass"
+        path = f"{prefix}/issues/77/comments?per_page=100&page=1"
+        for error, kind in (
+            (knowledge_github.GitHubAPIError(403, rate_limited=True,
+                 rate_limit_remaining=0, rate_limit_reset=1796900000), "PRIMARY"),
+            (knowledge_github.GitHubAPIError(429, rate_limited=True,
+                 rate_limit_remaining=4500, retry_after=30), "SECONDARY"),
+            (knowledge_github.GitHubAPIError(429), "RATE_LIMIT_UNKNOWN"),
+        ):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({path: error})
+                endpoint = self.require_endpoint()(api=api, env={})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("GET", path)
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("POST", f"{prefix}/issues/77/comments", {"body": "secret"})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._read_job_log(123)
+                self.assertEqual(len(api.calls), 1)
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 2)
+                self.assertEqual(metrics["rate_limit"]["kind"], kind)
+                self.assertNotIn("secret", json.dumps(metrics))
+                self.assertNotIn(path, json.dumps(metrics))
+        # Ordinary API unavailability is not proof of rate exhaustion.
+        api = RecordingAPI({path: knowledge_github.GitHubAPIError(503)})
+        endpoint = self.require_endpoint()(api=api, env={})
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            endpoint._request("GET", path)
+        self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+        api.responses[path] = []
+        self.assertEqual(endpoint._request("GET", path), [])
+        self.assertEqual(endpoint.api_metrics()["attempted"], 2)
+
+    def test_api_last_successful_quota_headers_are_observed_without_probe(self):
+        endpoint = self.require_endpoint()(env={})
+        success = subprocess.CompletedProcess(
+            ["gh"], 0, stdout="HTTP/2.0 200 OK\nX-RateLimit-Remaining: 0\n"
+            "X-RateLimit-Reset: 1796900000\n\n{\"ok\":true}", stderr="",
+        )
+        path = "repos/yohi/agent-compass/issues/77"
+        with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
+            self.assertEqual(endpoint._request("GET", path), {"ok": True})
+            with self.assertRaises(knowledge_github.GitHubAPIError):
+                endpoint._request("GET", path)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--include", run.call_args.args[0])
+        self.assertEqual(endpoint.api_metrics()["rate_limit"]["kind"], "PRIMARY")
+        self.assertEqual(endpoint.api_metrics()["deferred"], 1)
+
+    def _binary_request(self, endpoint, kind):
+        if kind == "job_log":
+            return endpoint._read_job_log(123)
+        return endpoint._counted_api(
+            "manifest_archive", "GET", lambda: endpoint._download_manifest_archive(456),
+        )
+
+    def test_binary_direct_success_observes_quota_and_defers_next_operation(self):
+        for kind in ("job_log", "manifest_archive"):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({})
+                endpoint = self.require_endpoint()(api=api, env={"GH_TOKEN": "secret-token"})
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796900000",
+                                    "X-Other": "secret-header"}
+                response.read.return_value = b"valid"
+                opener = mock.Mock()
+                opener.open.return_value = response
+                with mock.patch.object(knowledge_github, "build_opener", return_value=opener) as build:
+                    self.assertEqual(self._binary_request(endpoint, kind),
+                                     "valid" if kind == "job_log" else b"valid")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        endpoint._request("GET", "repos/yohi/agent-compass/issues/77")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        self._binary_request(endpoint, kind)
+                self.assertEqual(build.call_count, 1)
+                self.assertEqual(opener.open.call_count, 1)
+                self.assertEqual(response.read.call_args.args,
+                                 (1024 * 1024 + 1 if kind == "job_log" else 16 * 1024 * 1024 + 1,))
+                self.assertEqual(api.calls, [])
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 2)
+                self.assertEqual(metrics["rate_limit"], {
+                    "kind": "PRIMARY", "rate_limit_remaining": 0,
+                    "rate_limit_reset": 1796900000,
+                })
+                self.assertEqual(metrics["categories"][kind + "_GET"]["returned"], 1)
+                self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_binary_redirect_observes_api_only_and_strips_token(self):
+        for kind in ("job_log", "manifest_archive"):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({})
+                endpoint = self.require_endpoint()(api=api, env={"GH_TOKEN": "secret-token"})
+                signed = "https://storage.example/opaque?signature=secret-signature"
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.headers = {"X-RateLimit-Remaining": "4999", "X-RateLimit-Reset": "999"}
+                response.read.return_value = b"valid"
+                def build(redirect):
+                    opener = mock.Mock()
+                    def open_request(request, timeout):
+                        self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+                        redirected = redirect.redirect_request(
+                            request, None, 302, "Found",
+                            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796900000"},
+                            signed,
+                        )
+                        self.assertEqual(redirected.full_url, signed)
+                        self.assertIsNone(redirected.get_header("Authorization"))
+                        self.assertNotIn("secret-token", str(redirected.header_items()))
+                        return response
+                    opener.open.side_effect = open_request
+                    return opener
+                with mock.patch.object(knowledge_github, "build_opener", side_effect=build) as opened:
+                    self.assertEqual(self._binary_request(endpoint, kind),
+                                     "valid" if kind == "job_log" else b"valid")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        self._binary_request(endpoint, kind)
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(api.calls, [])
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 1)
+                self.assertEqual(metrics["last_primary_headers"], {
+                    "rate_limit_remaining": 0, "rate_limit_reset": 1796900000,
+                })
+                self.assertEqual(metrics["rate_limit"]["kind"], "PRIMARY")
+                self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_binary_http_errors_classify_only_api_rate_limit_evidence(self):
+        api_url = "https://api.github.com/repos/yohi/agent-compass/actions/jobs/123/logs"
+        signed = "https://storage.example/opaque?signature=secret-signature"
+        cases = (
+            (403, {"X-RateLimit-Remaining": "0"}, b"secret-body", "PRIMARY"),
+            (403, {"X-RateLimit-Remaining": "4990", "Retry-After": "30"}, b"secret-body", "SECONDARY"),
+            (403, {"X-RateLimit-Remaining": "4990"}, b'{"message":"You have exceeded a secondary rate limit. secret-body"}', "SECONDARY"),
+            (403, {}, b'{"message":"API rate limit exceeded. secret-body"}', "RATE_LIMIT_UNKNOWN"),
+            (429, {}, b"secret-body", "RATE_LIMIT_UNKNOWN"),
+            (403, {"X-RateLimit-Remaining": "4990"}, b'{"message":"Resource not accessible. secret-body"}', None),
+            (403, {}, b'{"message":"API rate limit exceeded"}' + b" " * 8193, None),
+            (503, {}, b"secret-body", None),
+        )
+        for code, headers, body, expected in cases:
+            for kind in ("job_log", "manifest_archive"):
+                with self.subTest(code=code, expected=expected, kind=kind):
+                    endpoint = self.require_endpoint()(api=RecordingAPI({}), env={"GH_TOKEN": "secret-token"})
+                    stream = io.BytesIO(body)
+                    error = HTTPError(api_url, code, "secret-reason", headers, stream)
+                    opener = mock.Mock()
+                    opener.open.side_effect = error
+                    with mock.patch.object(knowledge_github, "build_opener", return_value=opener) as opened:
+                        with self.assertRaises(knowledge_github.GitHubAPIError) as raised:
+                            self._binary_request(endpoint, kind)
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(opener.open.call_count, 1)
+                    self.assertLessEqual(stream.tell(), 8193)
+                    metrics = endpoint.api_metrics()
+                    self.assertEqual(metrics["attempted"], 1)
+                    self.assertEqual((metrics["rate_limit"] or {}).get("kind"), expected)
+                    self.assertEqual(metrics["categories"][kind + "_GET"]["failed"], 1)
+                    self.assertNotIn("secret", json.dumps(metrics))
+                    self.assertNotIn("secret", json.dumps(raised.exception.diagnostic()))
+                    self.assertNotIn("secret", str(raised.exception))
+        # A signed-storage error (even 429/403) is not GitHub quota evidence.
+        for code in (403, 429):
+            endpoint = self.require_endpoint()(api=RecordingAPI({}), env={"GH_TOKEN": "secret-token"})
+            def build(redirect):
+                opener = mock.Mock()
+                def open_request(request, timeout):
+                    redirect.redirect_request(request, None, 302, "Found",
+                                              {"X-RateLimit-Remaining": "4990"}, signed)
+                    raise HTTPError(signed, code, "secret-reason",
+                                    {"X-RateLimit-Remaining": "0", "Retry-After": "30"},
+                                    io.BytesIO(b'{"message":"API rate limit exceeded"}'))
+                opener.open.side_effect = open_request
+                return opener
+            with mock.patch.object(knowledge_github, "build_opener", side_effect=build) as opened:
+                with self.assertRaises(knowledge_github.GitHubAPIError) as raised:
+                    self._binary_request(endpoint, "manifest_archive")
+            self.assertEqual(opened.call_count, 1)
+            self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+            self.assertEqual(endpoint.api_metrics()["last_primary_headers"], {"rate_limit_remaining": 4990})
+            self.assertNotIn("secret", str(raised.exception))
+            self.assertNotIn("secret", json.dumps(endpoint.api_metrics()))
 
     def test_receipt_issue_and_comment_methods_normalize_github_rest_shapes(self):
         endpoint_type = self.require_endpoint()
@@ -1421,6 +1689,76 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 result = knowledge_github.main(["--stage", "curate"])
             self.assertNotEqual(result, 0)
             self.assertEqual(handoff.read_text(encoding="utf-8"), "pending")
+
+    def test_cli_maintenance_last_state_read_zero_quota_holds_before_handoff(self):
+        # Exercise the real REST response-header observer and stage boundary,
+        # using the final State load's API read rather than setting a flag.
+        for remaining in (0, 10):
+            with self.subTest(remaining=remaining), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                checkout = root / "checkout"
+                runner_temp = root / "runner-temp"
+                checkout.mkdir()
+                runner_temp.mkdir()
+                environment = {"KNOWLEDGE_PIPELINE_MODE": "assisted", "GITHUB_RUN_ID": "101",
+                               "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": str(runner_temp)}
+                context = make_shared_context()
+                endpoint = self.require_endpoint()(root=checkout, env=environment)
+                endpoint.runtime_context = mock.Mock(return_value={"run_id": 101, "run_attempt": 2})
+                endpoint._pipeline_context = context
+                state = knowledge_state.empty_state()
+                path = "repos/yohi/agent-compass/git/trees/" + "a" * 40 + "?recursive=1"
+                store = mock.Mock()
+                def load():
+                    endpoint._request("GET", path)
+                    return "b" * 40, state
+                store.load.side_effect = load
+                pipeline = {"status": "MAINTENANCE_STAGED", "fetches": 1}
+                def run_pipeline(*args, **kwargs):
+                    self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+                    return dict(pipeline)
+                success = subprocess.CompletedProcess(
+                    ["gh"], 0, stdout=f"HTTP/2.0 200 OK\nX-RateLimit-Remaining: {remaining}\n"
+                    "X-RateLimit-Reset: 1796900000\n\n{\"tree\":[]}", stderr="",
+                )
+                output, metrics_output = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, environment),
+                    mock.patch.object(knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint),
+                    mock.patch.object(knowledge_github.knowledge_state, "GitStateBackend", return_value=store),
+                    mock.patch.object(knowledge_github, "build_providers", return_value={}),
+                    mock.patch.object(knowledge_github.knowledge_pipeline, "run", side_effect=run_pipeline),
+                    mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as api,
+                    mock.patch.object(knowledge_github, "_fit_handoff_payload",
+                                      wraps=knowledge_github._fit_handoff_payload) as fit,
+                    mock.patch.object(knowledge_github, "_write_candidate_handoff",
+                                      wraps=knowledge_github._write_candidate_handoff) as write,
+                    redirect_stdout(output), redirect_stderr(metrics_output),
+                ):
+                    result = knowledge_github.main(["--stage", "maintenance"])
+                observed = json.loads(output.getvalue())
+                self.assertEqual(api.call_count, 1)
+                store.load.assert_called_once_with()
+                self.assertEqual(observed["fetches"], 1)
+                self.assertEqual(metrics_output.getvalue().count("KNOWLEDGE_GITHUB_API_METRICS "), 1)
+                metrics = json.loads(metrics_output.getvalue().split("KNOWLEDGE_GITHUB_API_METRICS ", 1)[1])
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["categories"]["git_tree_GET"]["returned"], 1)
+                if remaining == 0:
+                    self.assertEqual(result, 1)
+                    self.assertEqual(observed["status"], "GITHUB_API_RATE_LIMIT_HOLD")
+                    self.assertEqual(observed["pipeline_status"], "MAINTENANCE_STAGED")
+                    fit.assert_not_called()
+                    write.assert_not_called()
+                    self.assertFalse(endpoint.candidate_handoff_path.exists())
+                    self.assertEqual(metrics["rate_limit"]["kind"], "PRIMARY")
+                else:
+                    self.assertEqual(result, 0, output.getvalue())
+                    self.assertEqual(observed, pipeline)
+                    fit.assert_called_once()
+                    write.assert_called_once()
+                    self.assertTrue(endpoint.candidate_handoff_path.is_file())
+                    self.assertIsNone(metrics["rate_limit"])
 
     def test_cli_maintenance_stage_writes_candidate_context_handoff(self):
         candidate = make_candidate()

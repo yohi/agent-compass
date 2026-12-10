@@ -1655,9 +1655,19 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
         raise ValueError("receipt_step_failed")
     _require(matching_steps[0].get("conclusion") == "success", "receipt_step")
     try:
-        log = endpoint.get_step_log(
-            receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
-        )
+        # Reuse the exact jobs page fetched and validated above only within
+        # this authentication. Adapters without this method retain their
+        # original log contract. Every new authentication reads run/jobs anew.
+        scoped_log = getattr(endpoint, "get_receipt_step_log", None)
+        if callable(scoped_log):
+            log = scoped_log(
+                receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
+                expected_step, jobs_page,
+            )
+        else:
+            log = endpoint.get_step_log(
+                receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
+            )
     except Exception:
         raise ValueError("receipt_log_unavailable") from None
     _require(isinstance(log, str), "receipt_log")
