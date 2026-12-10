@@ -302,6 +302,26 @@ def _validate_drain_obligations(obligations):
                  "state_drain_obligation")
 
 
+def retirement_approval_text(batch, master_sha):
+    """Exact, single-purpose Owner comment; never execute free-form PR text."""
+    _require(isinstance(batch, dict), "retirement_approval_batch")
+    _sha256(batch.get("batch_id"), "retirement_approval_batch")
+    for field in ("base", "head"):
+        _git_sha(batch.get(field), "retirement_approval_identity")
+    _git_sha(master_sha, "retirement_approval_master")
+    _require(master_sha != batch["base"], "retirement_approval_stale")
+    for field in ("pr_number", "control_epoch"):
+        _require(type(batch.get(field)) is int and batch[field] > 0,
+                 "retirement_approval_identity")
+    payload = {
+        "schema_version": 1, "kind": "RETIRE_STALE_MAINTENANCE_BATCH",
+        "batch_id": batch["batch_id"], "base": batch["base"],
+        "head": batch["head"], "pr_number": batch["pr_number"],
+        "control_epoch": batch["control_epoch"], "master_sha": master_sha,
+    }
+    return "KNOWLEDGE_RETIREMENT_APPROVAL " + _canonical_bytes(payload).decode("utf-8")
+
+
 def validate_state(state: dict) -> KnowledgeState:
     """Validate the complete canonical state and all bounded per-record maps."""
     root_fields = {
@@ -484,8 +504,19 @@ def validate_state(state: dict) -> KnowledgeState:
             _require(value.get("status") == "RETIRED"
                      and value.get("batch_id") == ident
                      and isinstance(marker, dict)
-                     and set(marker) == {"master_sha", "pr_number", "head", "reason"}
-                     and marker.get("reason") == "owner_closed_unmerged_branch_deleted"
+                     and (
+                         (set(marker) == {"master_sha", "pr_number", "head", "reason"}
+                          and marker.get("reason") == "owner_closed_unmerged_branch_deleted")
+                         or (set(marker) == {
+                             "master_sha", "pr_number", "head", "reason",
+                             "approval_comment_id", "approval_sha256",
+                         } and marker.get("reason") == "owner_comment_closed_unmerged_branch_deleted"
+                            and type(marker.get("approval_comment_id")) is int
+                            and marker["approval_comment_id"] > 0
+                            and marker.get("approval_sha256") == hashlib.sha256(
+                                retirement_approval_text(value, marker["master_sha"]).encode("utf-8"),
+                            ).hexdigest())
+                     )
                      and type(marker.get("pr_number")) is int
                      and marker["pr_number"] > 0
                      and marker["pr_number"] == value.get("pr_number")
