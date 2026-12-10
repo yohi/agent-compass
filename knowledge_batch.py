@@ -1061,7 +1061,8 @@ def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
                                    endpoint: object, store: object) -> dict:
     """Retire only an owner-closed, branch-deleted, provably unmerged batch.
 
-    Caller supplies an owner-dispatched assisted runtime and fenced store.
+    Caller supplies an owner-bound assisted maintenance runtime and fenced
+    store. Scheduled execution still requires proof of owner abandonment.
     Never delete identities, reinterpret old receipts, or write PRs/refs.
     """
     held = {"status": "HOLD", "batch_id": batch_id}

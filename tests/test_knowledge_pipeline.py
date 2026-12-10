@@ -2470,6 +2470,12 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(len(endpoint.created), 1)
 
     def test_owner_retirement_of_stale_batch_reobserves_and_rebatches(self):
+        self._assert_abandoned_batch_reobserves_and_rebatches("workflow_dispatch")
+
+    def test_scheduled_retirement_of_owner_abandoned_batch_reobserves_and_rebatches(self):
+        self._assert_abandoned_batch_reobserves_and_rebatches("schedule")
+
+    def _assert_abandoned_batch_reobserves_and_rebatches(self, event):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         ident = candidate["candidate_id"]
         endpoint.runtime.update({"run_id": 301, "job_id": 302})
@@ -2483,7 +2489,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.control["commit_sha"] = "c" * 40
         endpoint.current_master = "c" * 40
         endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
-                                 "event": "workflow_dispatch", "actor": "yohi",
+                                 "event": event, "actor": "yohi",
                                  "triggering_actor": "yohi"})
         endpoint.snapshot["context"]["master_sha"] = "c" * 40
         endpoint.snapshot["sources"] = [
@@ -2524,6 +2530,29 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertNotEqual(resumed["batch_id"], old_id)
         self.assertEqual(store.load()[1]["batches"][old_id], retired)
         self.assertEqual(len(endpoint.created), 2)
+
+    def test_scheduled_stale_unproven_batch_is_held_not_retired(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        batch_id = first["batch_id"]
+        before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.current_master = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                                 "event": "schedule", "actor": "yohi", "triggering_actor": "yohi"})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        endpoint.closed_unmerged_batch = Mock(return_value=None)
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="maintenance")
+        self.assertEqual(result["batch_retirements"], [{
+            "status": "HOLD", "batch_id": batch_id,
+            "reason": "abandonment_unproven_or_batch_ineligible",
+        }])
+        self.assertEqual(store.load()[1]["batches"][batch_id], before)
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+        self.assertEqual(len(endpoint.created), 1)
 
     def test_retirement_denied_without_exact_closed_unmerged_proof(self):
         _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
@@ -2704,6 +2733,32 @@ class KnowledgePipelineTests(unittest.TestCase):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
         recovered = stale_recovered_under_dual_change(candidate, endpoint)
         self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_historical_maintenance_authentication_reuses_only_fresh_readback(self):
+        candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
+        with (
+            patch.object(endpoint, "get_comment", wraps=endpoint.get_comment) as comment,
+            patch.object(endpoint, "get_issue", wraps=endpoint.get_issue) as issue,
+            patch.object(endpoint, "get_run", wraps=endpoint.get_run) as run,
+            patch.object(endpoint, "get_attempt_jobs", wraps=endpoint.get_attempt_jobs) as jobs,
+            patch.object(endpoint, "get_step_log", wraps=endpoint.get_step_log) as log,
+        ):
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+            # Previous graph: two comment/issue reads, one run/jobs/log read.
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [1, 1, 1, 1, 1])
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER")
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [2, 2, 2, 2, 2])
+            target = next(key for key, row in endpoint.comments.items()
+                          if candidate["candidate_id"] in row["body"])
+            endpoint.comments[target]["updated_at"] = "2026-12-06T01:00:00Z"
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertNotIn(recovered["status"], {"AUTHENTICATED", "STALE_MASTER"})
+            self.assertEqual(comment.call_count, 3)
+            self.assertEqual(log.call_count, 2)
 
     def test_wrong_workflow_blob_in_old_receipt_is_not_certified_stale_master(self):
         candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()

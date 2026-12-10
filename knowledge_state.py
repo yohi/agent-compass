@@ -1681,17 +1681,10 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(sum(line == expected for line in lines) == 1, "receipt_attestation")
 
 
-def authenticate_receipt(
-    pointer: ReceiptPointer,
-    candidate: dict,
-    context: dict,
-    endpoint: object,
-    authority: dict,
-) -> DecisionReceipt | MaintenanceReceipt:
-    """Return a receipt only after API identity, run, step, log, and bindings pass."""
+def _read_bound_receipt(pointer, endpoint, authority):
+    """Fresh comment and issue readback bound to the exact receipt digest."""
     _validate_authority(authority)
     _validate_pointer(pointer)
-    _require(isinstance(context, dict), "receipt_context")
     issue_number = authority.get("issue_number") if isinstance(authority, dict) else None
     _require(pointer["issue_number"] == issue_number, "receipt_pointer_issue_binding")
     try:
@@ -1707,12 +1700,31 @@ def authenticate_receipt(
              and issue.get("url") == _authority_issue_url(authority, pointer["issue_number"]),
              "receipt_issue_binding")
     receipt = _parse_comment_body(comment.get("body"))
-    _validate_receipt(receipt, authority)
     digest = hashlib.sha256(_canonical_bytes(receipt)).hexdigest()
     _require(digest == pointer["receipt_sha256"], "receipt_pointer_digest_binding")
+    return receipt
+
+
+def _authenticate_readback(receipt, pointer, candidate, context, endpoint, authority):
+    """Verify all authority and attestation bindings on the fresh readback."""
+    _require(isinstance(context, dict), "receipt_context")
+    _validate_receipt(receipt, authority)
     _validate_bindings(receipt, candidate, context, authority)
     _authenticate_run(receipt, pointer["comment_id"], endpoint, authority)
     return deepcopy(receipt)
+
+
+def authenticate_receipt(
+    pointer: ReceiptPointer,
+    candidate: dict,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> DecisionReceipt | MaintenanceReceipt:
+    """Return a receipt only after API identity, run, step, log, and bindings pass."""
+    _require(isinstance(context, dict), "receipt_context")
+    receipt = _read_bound_receipt(pointer, endpoint, authority)
+    return _authenticate_readback(receipt, pointer, candidate, context, endpoint, authority)
 
 
 def _receipt_from_comment(comment):
@@ -2011,53 +2023,46 @@ def recover_maintenance_receipt_for_candidate(
                 "locator_digest": receipt.get("locator_digest"),
             })
             try:
-                trusted = authenticate_receipt(
-                    pointer, value, bound_context, endpoint, authority,
+                fresh = _read_bound_receipt(pointer, endpoint, authority)
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                unresolved_matches += 1
+                continue
+            # A different master cannot satisfy current authority. Choose
+            # historical authority only from this fresh digest-bound readback.
+            old_master = fresh.get("master_sha")
+            historical = isinstance(old_master, str) and old_master != authority["master_sha"]
+            selected_authority = authority
+            selected_context = bound_context
+            if historical:
+                real_blob = endpoint.committed_workflow_blob_sha(
+                    old_master, authority["workflow_path"],
+                )
+                selected_authority = {**authority, "master_sha": old_master,
+                                      "workflow_blob_sha": real_blob}
+                selected_context = {
+                    **bound_context, "master_sha": old_master,
+                    "workflow_blob_sha": real_blob,
+                    "context_digest": fresh.get("context_digest"),
+                    "policy_identity": fresh.get("policy_identity"),
+                }
+            try:
+                trusted = _authenticate_readback(
+                    fresh, pointer, value, selected_context, endpoint, selected_authority,
                 )
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
                 if str(exc) == "receipt_step_failed":
                     failed_steps += 1
-                    continue
-                if str(exc) == "receipt_run_pending":
+                elif str(exc) == "receipt_run_pending":
                     pending_matches += 1
-                    continue
-                old_master = receipt.get("master_sha")
-                if isinstance(old_master, str) and old_master != authority["master_sha"]:
-                    # The attested receipt alone is not independent evidence
-                    # for the workflow binding; cross-check the committed
-                    # workflow file at the receipt's master first.
-                    real_blob = endpoint.committed_workflow_blob_sha(
-                        old_master, authority["workflow_path"],
-                    )
-                    old_authority = deepcopy(authority)
-                    old_authority["master_sha"] = old_master
-                    old_authority["workflow_blob_sha"] = real_blob
-                    old_context = deepcopy(bound_context)
-                    old_context.update({
-                        "master_sha": old_master,
-                        "workflow_blob_sha": real_blob,
-                        "context_digest": receipt.get("context_digest"),
-                        "policy_identity": receipt.get("policy_identity"),
-                    })
-                    try:
-                        stale = authenticate_receipt(
-                            pointer, value, old_context, endpoint, old_authority,
-                        )
-                    except (ValueError, TypeError, KeyError) as stale_exc:
-                        if str(stale_exc).endswith("_unavailable"):
-                            return {"status": "UNAVAILABLE"}
-                        if str(stale_exc) == "receipt_step_failed":
-                            failed_steps += 1
-                        elif str(stale_exc) == "receipt_run_pending":
-                            pending_matches += 1
-                        else:
-                            unresolved_matches += 1
-                    else:
-                        stale_authenticated.append(stale)
                 else:
                     unresolved_matches += 1
+                continue
+            if historical:
+                stale_authenticated.append(trusted)
                 continue
             observation = {
                 "observation_id": trusted["observation_id"],

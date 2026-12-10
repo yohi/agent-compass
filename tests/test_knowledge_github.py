@@ -188,6 +188,52 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         self.assertEqual(api.calls, [("GET", url, None)])
 
+    def test_committed_workflow_binding_cache_is_exact_and_never_caches_failure(self):
+        path = ".github/workflows/knowledge-pipeline.yml"
+        prefix = f"repos/yohi/agent-compass/contents/{path}?ref="
+        old, newer = "a" * 40, "c" * 40
+        api = RecordingAPI({
+            prefix + old: {"type": "file", "path": path, "sha": "b" * 40},
+            prefix + newer: knowledge_github.GitHubAPIError(503),
+        })
+        endpoint = self.require_endpoint()(api=api, env={})
+        for _ in range(10):
+            self.assertEqual(endpoint.committed_workflow_blob_sha(old, path), "b" * 40)
+        self.assertEqual(len(api.calls), 1)  # old call graph: ten reads
+        with self.assertRaisesRegex(ValueError, "workflow_blob_unavailable"):
+            endpoint.committed_workflow_blob_sha(newer, path)
+        api.responses[prefix + newer] = {"type": "file", "path": path, "sha": "d" * 40}
+        self.assertEqual(endpoint.committed_workflow_blob_sha(newer, path), "d" * 40)
+        self.assertEqual(len(api.calls), 3)
+
+    def test_receipt_metrics_distinguish_list_detail_and_write(self):
+        endpoint = self.require_endpoint()(env={}, api=lambda *_: {})
+        prefix = "repos/yohi/agent-compass/issues/"
+        endpoint._request("GET", prefix + "27/comments?per_page=100&page=1")
+        endpoint._request("GET", prefix + "comments/99")
+        endpoint._request("POST", prefix + "27/comments", {"body": "secret"})
+        metrics = endpoint.api_metrics()
+        self.assertEqual(metrics["attempted"], 3)
+        self.assertEqual(set(metrics["categories"]), {
+            "receipt_comment_list_GET", "receipt_comment_detail_GET", "receipt_comment_POST",
+        })
+        self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_permanent_rate_limit_diagnostic_is_manual_owner_master_only(self):
+        workflow = (Path(knowledge_github.__file__).resolve().parent /
+                    ".github/workflows/github-api-rate-limit.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n", workflow)
+        for guard in ("github.repository == 'yohi/agent-compass'",
+                      "github.ref == 'refs/heads/master'",
+                      "github.event_name == 'workflow_dispatch'",
+                      "github.actor == github.repository_owner",
+                      "github.triggering_actor == github.repository_owner"):
+            self.assertIn(guard, workflow)
+        self.assertNotIn("push:", workflow)
+        self.assertNotIn("schedule:", workflow)
+        self.assertNotIn("actions/checkout", workflow)
+        self.assertEqual(workflow.count("gh api --method GET /rate_limit"), 1)
+
     def test_committed_workflow_blob_sha_fails_closed_for_wrong_shape_and_api_errors(self):
         master = "a" * 40
         path = ".github/workflows/knowledge-pipeline.yml"
