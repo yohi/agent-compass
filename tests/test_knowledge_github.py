@@ -2237,7 +2237,24 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         })
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
 
-        run["head_sha"] = "f" * 40
+        plan = {"batch_id": batch_id, "base": base, "control_epoch": 1}
+        for status, conclusion, reason in (
+            ("queued", None, "CI_WAIT"),
+            ("completed", "action_required", "CI_APPROVAL_REQUIRED"),
+            ("completed", "failure", "CI_FAILURE"),
+            ("completed", "cancelled", "CI_TERMINAL_NON_SUCCESS"),
+        ):
+            run.update(status=status, conclusion=conclusion)
+            api.responses[run_path] = {"total_count": 1, "workflow_runs": [run]}
+            api.responses[f"repos/yohi/agent-compass/actions/runs/{run_id}"] = run
+            self.assertIsNone(endpoint.validation_authority(plan))
+            self.assertEqual(endpoint._validation_denial_reason, reason)
+        api.responses[run_path] = {"total_count": 0, "workflow_runs": []}
+        self.assertIsNone(endpoint.validation_authority(plan))
+        self.assertEqual(endpoint._validation_denial_reason, "CI_NOT_OBSERVED")
+        run.update(status="completed", conclusion="success", head_sha="f" * 40)
+        api.responses[run_path] = {"total_count": 1, "workflow_runs": [run]}
+        api.responses[f"repos/yohi/agent-compass/actions/runs/{run_id}"] = run
         with mock.patch.object(
             endpoint, "receipt_authority", return_value=receipt_authority,
         ):
@@ -2659,6 +2676,41 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.read_batch.assert_not_called()
         endpoint.validation_snapshot.assert_not_called()
         self.assertEqual(endpoint._api.calls, [])
+
+    def test_owner_retirement_approval_requires_exact_fresh_owner_comment(self):
+        batch = {"batch_id": "d" * 64, "base": "a" * 40, "head": "b" * 40,
+                 "pr_number": 71, "control_epoch": 7}
+        master = "c" * 40
+        body = knowledge_state.retirement_approval_text(batch, master)
+        url = "https://api.github.com/repos/yohi/agent-compass/issues/71"
+        owner = {"login": "yohi", "id": 42, "type": "User"}
+        row = {"id": 19, "body": body, "issue_url": url, "user": owner,
+               "author_association": "OWNER", "performed_via_github_app": None,
+               "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T00:00:00Z"}
+        list_path = "repos/yohi/agent-compass/issues/71/comments?per_page=100&page=1"
+        detail_path = "repos/yohi/agent-compass/issues/comments/19"
+        responses = {"repos/yohi/agent-compass": {"full_name": "yohi/agent-compass", "owner": owner},
+                     list_path: [row], detail_path: row}
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint.owner_retirement_approval(batch, master),
+                         {"comment_id": 19, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+        for changed in (
+            {"user": {**owner, "id": 99}}, {"author_association": "MEMBER"},
+            {"performed_via_github_app": {"id": 1}}, {"updated_at": "2026-12-11T00:00:00Z"},
+            {"body": body + " extra"}, {"id": 20},
+        ):
+            api.responses[detail_path] = {**row, **changed}
+            self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        api.responses[detail_path] = row
+        api.responses[list_path] = [row, {**row, "id": 20}]
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        api.responses[list_path] = [row]
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, "e" * 40))
+        self.assertIsNone(endpoint.owner_retirement_approval({**batch, "control_epoch": 8}, master))
+        api.responses[list_path] = knowledge_github.GitHubAPIError(503)
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
 
     def test_closed_unmerged_batch_proof_requires_exact_pr_deleted_ref_and_ancestry(self):
         base, head, current = "a" * 40, "b" * 40, "c" * 40

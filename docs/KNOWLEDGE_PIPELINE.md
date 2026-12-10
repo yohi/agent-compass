@@ -226,9 +226,23 @@ an unresolved HOLD (abandonment_unproven_or_batch_ineligible) is not proof of
 abandonment. Owner intervention remains necessary for an open stale PR or
 unknown proof; unrelated safe scheduled work may continue. REPLAN /
 REASSESS_REQUIRED is not a substitute for abandonment evidence.
-Scheduled retirement with independently proven Owner authorization,
-automatic open-PR retirement and general semantic/mixed-batch replanning
-remain unresolved #42 requirements.
+Assisted mode still requires the explicit manual dispatch. A separately
+enabled autonomous schedule may retire an already closed, branch-deleted
+maintenance-only PREPARED batch only with an exact Owner comment on that PR.
+The approval body is the exact output of
+`knowledge_state.retirement_approval_text(batch, current_master_sha)`, binding
+schema, kind, batch ID, old base/head, PR number, current master and epoch.
+The adapter verifies the canonical repository Owner account ID, the comment's
+OWNER/User identity, no App delegation, no edit, a complete bounded listing
+(maximum ten pages), a unique exact match and fresh individual readback.
+The comment ID and body digest are persisted in the retirement marker and
+validated against its exact identity. Missing, duplicated, edited, stale or
+unavailable approval holds the operation. An Owner-bound workflow actor
+alone is not approval. Do not post approvals under implementation authority.
+Open-PR automatic closure/deletion, semantic/mixed retirement and general
+REPLAN / REASSESS_REQUIRED adapter support remain unresolved #42 requirements.
+The existing same-epoch condition is unchanged; settle older-epoch obligations
+before activation.
 
 ### Assisted settlement after an Owner merge
 
@@ -322,6 +336,53 @@ The permanent API diagnostic is owner-only manual dispatch on master, one
 GET /rate_limit, read-only, no checkout or retry. The temporary branch-push
 exception is not included; retire PR #43 after the integrated workflow is
 merged and the Owner approves cleanup.
+
+### Autonomous operations integration (#42, #51, #52)
+
+Code integration is not activation. Existing live Control, Epoch, mode,
+required CI, exact tree, receipt authentication and free-tier fences remain
+mandatory. No new workflow, provider route, privilege, quota or auto-merge
+setting is enabled by this change.
+
+- Before new autonomous curate work, reconcile MERGED and stale PREPARED
+  identities whose exact canonical merge is proven. A verified historical
+  push publication may settle through the existing exact artifact proof;
+  ambiguous historic dispatches or missing evidence hold, never re-dispatch
+  old master. Unsettled publication stops new adoption/inference for that
+  curate stage. Existing same-base active batch must recover in full with
+  the same batch ID before another batch can be prepared. Unmerged stale
+  active batches block new autonomous adoption, not unrelated maintenance.
+- Trusted successful PR CI is still the only validation authority. Fixed
+  CI_NOT_OBSERVED / CI_WAIT / CI_APPROVAL_REQUIRED / CI_FAILURE /
+  CI_TERMINAL_NON_SUCCESS / CI_EVIDENCE_UNAVAILABLE reasons distinguish
+  observations without granting authority. Do not replace required PR
+  checks with a dispatch on master, fabricate check results, auto-approve
+  untrusted workflows, or weaken branch protection. A trusted bot PR CI
+  initiation/approval path and its actual branch-protection/permission
+  behavior remain activation blockers; this PR does not add a token or App.
+- Publication recovery uses the durable existing intent and canonical
+  reconciliation. At most two dispatch attempts per merge identity are
+  permitted, and the second requires the existing terminal-proof contract.
+  Further verified reads may settle an already published result but never
+  issue a third POST. No automatic workflow rerun, polling loop or sleep
+  is introduced; the normal schedule is the bounded retry cadence.
+- `KNOWLEDGE_OPERATION_STATUS` is a separate fixed-code JSON diagnostic
+  (stderr) alongside existing metrics; no raw source/PR/log/exception content.
+  Normal operations and known failures use deterministic decisions.
+  `validate_operation_advice` is a strict offline interface for an optional
+  LLM advisory; it cannot create authority or invoke actions. Live LLM
+  operational inference is intentionally not connected to the semantic
+  curator quota/reservation ledger: a dedicated free-only bounded reservation
+  contract must be approved/implemented before that route can run.
+  Owner-required is an outstanding decision, not proof of Owner intervention.
+  No separate always-on service is introduced.
+
+Before separately approving autonomous activation, settle all outstanding
+batches/reservations, verify real trusted CI and branch protection, drain
+writers, confirm free-only routes and quota, and separately authorize the
+control epoch/mode/Variables change and live E2E test. Semantic adoption,
+autonomous merge/publication, approved scheduled retirement and actual LLM
+operational advice remain unproven in production. Keep #42/#51/#52 open.
 
 Offline verification:
 

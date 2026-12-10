@@ -2587,6 +2587,48 @@ class KnowledgePipelineTests(unittest.TestCase):
                 self.assertEqual(state["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
                 self.assertEqual(len(endpoint.created), 1)
 
+    def test_autonomous_scheduled_retirement_requires_independent_owner_approval(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.control = control_snapshot(mode="autonomous")
+        endpoint.runtime.update({"pipeline_mode": "autonomous", "run_id": 301, "job_id": 302})
+        endpoint.validation_authority = Mock(return_value=None)
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(first["status"], "VALIDATION_HELD", first)
+        batch_id = first["batch_id"]
+        row = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = endpoint.current_master = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 401, "job_id": 402,
+                                 "event": "schedule", "actor": "yohi", "triggering_actor": "yohi"})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        proof = {"master_sha": "c" * 40, "pr_number": row["pr_number"],
+                 "head": row["head"], "reason": "owner_closed_unmerged_branch_deleted"}
+        endpoint.closed_unmerged_batch = Mock(return_value=proof)
+        endpoint.owner_retirement_approval = Mock(return_value=None)
+        result = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="maintenance")
+        self.assertEqual(result["batch_retirements"][0]["status"], "HOLD")
+        self.assertEqual(store.load()[1]["batches"][batch_id], row)
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+        digest = hashlib.sha256(knowledge_state.retirement_approval_text(row, "c" * 40).encode()).hexdigest()
+        endpoint.owner_retirement_approval.return_value = {"comment_id": 19, "sha256": digest}
+        result = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="maintenance")
+        self.assertEqual(result["batch_retirements"], [{"status": "RETIRED", "batch_id": batch_id}])
+        retired = store.load()[1]["batches"][batch_id]
+        self.assertEqual(retired["status"], "RETIRED")
+        self.assertEqual(retired["retirement"], {
+            **proof, "reason": "owner_comment_closed_unmerged_branch_deleted",
+            "approval_comment_id": 19, "approval_sha256": digest,
+        })
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "RECOVERABLE")
+        before = store.load()
+        invalid = copy.deepcopy(before[1])
+        invalid["batches"][batch_id]["retirement"]["approval_sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            knowledge_state.validate_state(invalid)
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
     def test_retirement_denied_without_exact_closed_unmerged_proof(self):
         _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         endpoint.runtime.update({"run_id": 301, "job_id": 302})
@@ -3969,6 +4011,67 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
 
+    def test_autonomous_stale_prepared_batch_without_merge_is_held(self):
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=lambda value: setattr(value, "validation_authority", Mock(return_value=None)),
+        )
+        self.assertEqual(result["status"], "VALIDATION_HELD", result)
+        batch_id = result["batch_id"]
+        before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime["master_sha"] = "d" * 40
+        endpoint.snapshot["context"]["master_sha"] = "d" * 40
+        outcome = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(outcome["status"], "STALE_BATCH_HOLD", outcome)
+        self.assertEqual(store.load()[1]["batches"][batch_id], before)
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+
+    def test_autonomous_lost_merge_settles_prepared_before_new_work(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        endpoint.control = control_snapshot(mode="autonomous")
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime.update({"pipeline_mode": "autonomous", "master_sha": "d" * 40})
+        providers = {"curate": lambda *_: self.fail("unexpected inference"),
+                     "fetch_source": lambda *_: self.fail("unexpected fetch")}
+        result = knowledge_pipeline.run("autonomous", store, providers, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["publication_reconciliations"][0]["status"], "PUBLISHED", result)
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PUBLISHED")
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_operational_classification_and_typed_advice_never_grant_authority(self):
+        cases = (
+            ({"status": "PUBLISHED"}, "NORMAL", "NO_ACTION"),
+            ({"status": "WAIT_QUOTA"}, "PROVIDER_QUOTA", "WAIT_NEXT_SCHEDULE"),
+            ({"status": "DENIED"}, "AUTHORITY_UNPROVEN", "OWNER_REQUIRED"),
+            ({"status": "VALIDATION_HELD", "validation_reason": "CI_APPROVAL_REQUIRED"},
+             "CI_APPROVAL_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "VALIDATION_HELD", "validation_reason": "CI_FAILURE"},
+             "CI_NON_SUCCESS", "OWNER_REQUIRED"),
+            ({"status": "STALE_BATCH_HOLD"}, "STALE_BATCH", "OWNER_REQUIRED"),
+            ({"status": "MANIFEST_MISMATCH"}, "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "ADAPTER_UNAVAILABLE", "http_status": 503}, "TRANSIENT_API_EVIDENCE", "HOLD"),
+            ({"status": "arbitrary-secret"}, "UNKNOWN", "HOLD"),
+        )
+        for summary, classification, action in cases:
+            observation = knowledge_pipeline.operation_status({**summary, "body": "secret"})
+            self.assertEqual((observation["classification"], observation["action"]),
+                             (classification, action))
+            self.assertNotIn("secret", json.dumps(observation))
+            self.assertFalse(observation["effect_authorized"])
+            proposal = {"schema_version": 1, "classification": classification, "action": action}
+            self.assertFalse(knowledge_pipeline.validate_operation_advice(observation, proposal)["effect_authorized"])
+            for forbidden in ({**proposal, "action": "MERGE"}, {**proposal, "command": "secret"},
+                              {**proposal, "classification": "NORMAL"} if classification != "NORMAL"
+                              else {**proposal, "schema_version": True}):
+                with self.assertRaises(ValueError):
+                    knowledge_pipeline.validate_operation_advice(observation, forbidden)
+        rate = knowledge_pipeline.operation_status(
+            {"status": "ADAPTER_UNAVAILABLE"}, {"rate_limit": {"kind": "PRIMARY"}},
+        )
+        self.assertEqual(rate["action"], "WAIT_NEXT_SCHEDULE")
+
     def test_run_reconciles_existing_merged_publication_without_new_merge(self):
         _result, store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "lose_dispatch_response", True),
@@ -4108,6 +4211,13 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
             self.assertEqual(delayed["status"], "PUBLICATION_PENDING")
             self.assertEqual(endpoint.dispatch_calls, 2)
+        endpoint.publication_results = [{"status": "FAILED"}]
+        before = store.load()
+        capped = knowledge_pipeline.resume(before[1]["batches"][batch_id], endpoint, store)
+        self.assertEqual(capped["status"], "HOLD")
+        self.assertEqual(capped["reason"], "publication_attempt_limit")
+        self.assertEqual(endpoint.dispatch_calls, 2)
+        self.assertEqual(store.load(), before)
 
     def test_extra_dispatch_requires_manual_reconciliation_without_new_post(self):
         def setup(endpoint):

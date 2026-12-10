@@ -1076,6 +1076,7 @@ class GitHubPipelineEndpoint:
         self._pipeline_context = None
         self._curator_attestations = []
         self._validation_authorities = {}
+        self._validation_denial_reason = None
         self._pending_effect = None
         self._publication_manifests = {}
         # Immutable verified bytes from the last fully read state tree only.
@@ -2086,14 +2087,14 @@ class GitHubPipelineEndpoint:
         }
 
     @staticmethod
-    def _pull_run_matches(run, pull, workflow_id, branch, head):
+    def _pull_run_matches(run, pull, workflow_id, branch, head, *, require_success=True):
         if not isinstance(run, dict) or run.get("workflow_id") != workflow_id \
                 or run.get("path") != ".github/workflows/validate.yml" \
                 or run.get("event") != "pull_request" \
                 or run.get("head_branch") != branch \
                 or run.get("head_sha") != head \
-                or run.get("status") != "completed" \
-                or run.get("conclusion") != "success" \
+                or (require_success and (run.get("status") != "completed"
+                                         or run.get("conclusion") != "success")) \
                 or not isinstance(run.get("repository"), dict) \
                 or run["repository"].get("full_name") != REPOSITORY \
                 or not isinstance(run.get("head_repository"), dict) \
@@ -2123,6 +2124,7 @@ class GitHubPipelineEndpoint:
 
     def validation_authority(self, plan):
         """Bind validation to the exact successful PR workflow run and attempt."""
+        self._validation_denial_reason = "CI_EVIDENCE_UNAVAILABLE"
         if not isinstance(plan, dict):
             return None
         batch_id = plan.get("batch_id")
@@ -2177,11 +2179,14 @@ class GitHubPipelineEndpoint:
                 if isinstance(runs_page, dict) else None
             if not isinstance(runs, list) \
                     or type(runs_page.get("total_count")) is not int \
-                    or runs_page["total_count"] != len(runs) \
-                    or len(runs) != 1 \
-                    or not self._pull_run_matches(
-                        runs[0], pull, workflow_id, branch, head,
-                    ):
+                    or runs_page["total_count"] != len(runs):
+                return None
+            if not runs:
+                self._validation_denial_reason = "CI_NOT_OBSERVED"
+                return None
+            if len(runs) != 1 or not self._pull_run_matches(
+                runs[0], pull, workflow_id, branch, head, require_success=False,
+            ):
                 return None
             run_id = runs[0].get("id")
             run_attempt = runs[0].get("run_attempt")
@@ -2191,8 +2196,22 @@ class GitHubPipelineEndpoint:
             run = self.get_run(run_id)
             if run.get("run_attempt") != run_attempt \
                     or not self._pull_run_matches(
-                        run, pull, workflow_id, branch, head,
+                        run, pull, workflow_id, branch, head, require_success=False,
                     ):
+                return None
+            # Diagnostics do not authorize CI, approval, rerun or merge.
+            if not self._pull_run_matches(run, pull, workflow_id, branch, head):
+                status, conclusion = run.get("status"), run.get("conclusion")
+                if status == "action_required" or (status == "completed"
+                                                     and conclusion == "action_required"):
+                    self._validation_denial_reason = "CI_APPROVAL_REQUIRED"
+                elif status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+                    self._validation_denial_reason = "CI_WAIT"
+                elif status == "completed" and conclusion == "failure":
+                    self._validation_denial_reason = "CI_FAILURE"
+                elif status == "completed" and conclusion in {"cancelled", "timed_out", "stale",
+                                                              "skipped", "neutral"}:
+                    self._validation_denial_reason = "CI_TERMINAL_NON_SUCCESS"
                 return None
             jobs = self.get_attempt_jobs(run_id, run_attempt)
             selected_jobs = [
@@ -2244,6 +2263,7 @@ class GitHubPipelineEndpoint:
                 },
             }
             self._validation_authorities[batch_id] = deepcopy(authority)
+            self._validation_denial_reason = None
             return authority
         except (KeyError, TypeError, ValueError, GitHubAPIError):
             return None
@@ -2788,6 +2808,68 @@ class GitHubPipelineEndpoint:
             "master_sha": current_base, "pr_number": number, "head": head,
             "reason": "owner_closed_unmerged_branch_deleted",
         }
+
+    def owner_retirement_approval(self, batch, current_base):
+        """Read exact Owner approval from the abandoned PR's conversation.
+
+        An execution actor, PR author, closed state, or arbitrary text is
+        never approval. Full bounded listing and fresh individual readback
+        are required. This is a read-only operation.
+        """
+        try:
+            expected = knowledge_state.retirement_approval_text(batch, current_base)
+            issue = batch["pr_number"]
+            repository = self._request("GET", f"repos/{REPOSITORY}")
+            owner = repository.get("owner") if isinstance(repository, dict) else None
+            if not isinstance(repository, dict) or repository.get("full_name") != REPOSITORY \
+                    or not isinstance(owner, dict) or owner.get("login") != "yohi" \
+                    or owner.get("type") != "User" or type(owner.get("id")) is not int \
+                    or owner["id"] <= 0:
+                return None
+
+            def authentic(comment):
+                user = comment.get("user") if isinstance(comment, dict) else None
+                return (isinstance(comment, dict)
+                        and type(comment.get("id")) is int and comment["id"] > 0
+                        and comment.get("issue_url") == self._issue_api_url(issue)
+                        and comment.get("body") == expected
+                        and isinstance(user, dict) and type(user.get("id")) is int
+                        and user["id"] == owner["id"] and user.get("login") == owner["login"]
+                        and user.get("type") == "User"
+                        and comment.get("author_association") == "OWNER"
+                        and "performed_via_github_app" in comment
+                        and comment["performed_via_github_app"] is None
+                        and isinstance(comment.get("created_at"), str)
+                        and bool(comment["created_at"])
+                        and comment.get("updated_at") == comment["created_at"])
+
+            matches = []
+            for page in range(1, 11):
+                comments = self._request(
+                    "GET", f"repos/{REPOSITORY}/issues/{issue}/comments?per_page=100&page={page}",
+                )
+                if not isinstance(comments, list) or len(comments) > 100 or any(
+                    not isinstance(row, dict) or row.get("issue_url") != self._issue_api_url(issue)
+                    for row in comments
+                ):
+                    return None
+                matches.extend(row for row in comments if row.get("body") == expected)
+                if len(matches) > 1:
+                    return None
+                if len(comments) < 100:
+                    break
+            else:
+                return None
+            if len(matches) != 1 or not authentic(matches[0]):
+                return None
+            fresh = self.get_comment(issue, matches[0]["id"])
+            if not authentic(fresh) or fresh["id"] != matches[0]["id"] \
+                    or fresh["created_at"] != matches[0]["created_at"]:
+                return None
+            return {"comment_id": fresh["id"],
+                    "sha256": hashlib.sha256(expected.encode("utf-8")).hexdigest()}
+        except Exception:
+            return None
 
     def canonical_merge(self, batch_id):
         """Prove an exact merge in the current first-parent master history."""
@@ -4110,6 +4192,7 @@ def main(argv=None):
     endpoint = GitHubPipelineEndpoint(env=environment)
     operation = "initialize"
     result = None
+    diagnostic = None
     try:
         endpoint.stage = args.stage
         operation = "handoff_path"
@@ -4149,7 +4232,7 @@ def main(argv=None):
         if result.get("status") in {
             "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
             "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
-            "ASSISTED_RECONCILIATION_HOLD",
+            "ASSISTED_RECONCILIATION_HOLD", "AUTONOMOUS_RECONCILIATION_HOLD",
         }:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 1
@@ -4275,6 +4358,13 @@ def main(argv=None):
         return 1
     finally:
         metrics = endpoint.api_metrics()
+        observation = knowledge_pipeline.operation_status(
+            diagnostic if isinstance(diagnostic, dict) else result,
+            metrics, mode=mode,
+        )
+        print("KNOWLEDGE_OPERATION_STATUS " + json.dumps(
+            {"stage": args.stage, **observation}, sort_keys=True,
+        ), file=sys.stderr, flush=True)
         if isinstance(metrics, dict):
             print("KNOWLEDGE_GITHUB_API_METRICS " + json.dumps(
                 {"stage": args.stage, **metrics}, sort_keys=True,

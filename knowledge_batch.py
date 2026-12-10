@@ -11,6 +11,7 @@ import auto_adoption
 import knowledge_domains
 from knowledge_state import (
     authenticate_receipt, compatible_curator_receipt_context, validate_receipt_authority,
+    retirement_approval_text,
 )
 from knowledge_types import canonical, revision_digest, validate_candidate
 
@@ -1058,12 +1059,14 @@ def validate_batch(
 
 
 def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
-                                   endpoint: object, store: object) -> dict:
-    """Retire only an owner-closed, branch-deleted, provably unmerged batch.
+                                   endpoint: object, store: object, *,
+                                   require_approval: bool = False) -> dict:
+    """Retire only an exactly identified, provably unmerged abandoned batch.
 
-    Caller supplies an explicitly owner-dispatched assisted maintenance
-    runtime and fenced store. Scheduled execution is not authorized.
-    Never delete identities, reinterpret old receipts, or write PRs/refs.
+    Assisted retains explicit Owner dispatch. Separately enabled autonomous
+    scheduled maintenance requires an independently authenticated exact Owner
+    comment in addition to all the existing closure/deletion and CAS proofs.
+    Never close PRs, delete refs, or reinterpret old receipts.
     """
     held = {"status": "HOLD", "batch_id": batch_id}
     if (not isinstance(batch_id, str) or not _SHA256.fullmatch(batch_id)
@@ -1101,7 +1104,22 @@ def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
             "master_sha": current_base, "pr_number": row["pr_number"],
             "head": row["head"], "reason": "owner_closed_unmerged_branch_deleted",
         }
-        if proof != expected or endpoint.current_ref("master") != current_base:
+        if proof != expected:
+            return held
+        if require_approval:
+            approval = endpoint.owner_retirement_approval(copy.deepcopy(row), current_base)
+            digest = _sha256(retirement_approval_text(row, current_base).encode("utf-8"))
+            if not isinstance(approval, dict) or set(approval) != {
+                "comment_id", "sha256",
+            } or type(approval.get("comment_id")) is not int or approval["comment_id"] <= 0 \
+                    or approval.get("sha256") != digest:
+                return held
+            expected.update({
+                "reason": "owner_comment_closed_unmerged_branch_deleted",
+                "approval_comment_id": approval["comment_id"],
+                "approval_sha256": digest,
+            })
+        if endpoint.current_ref("master") != current_base:
             return held
     except Exception:
         return held
