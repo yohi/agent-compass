@@ -2470,12 +2470,6 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(len(endpoint.created), 1)
 
     def test_owner_retirement_of_stale_batch_reobserves_and_rebatches(self):
-        self._assert_abandoned_batch_reobserves_and_rebatches("workflow_dispatch")
-
-    def test_scheduled_retirement_of_owner_abandoned_batch_reobserves_and_rebatches(self):
-        self._assert_abandoned_batch_reobserves_and_rebatches("schedule")
-
-    def _assert_abandoned_batch_reobserves_and_rebatches(self, event):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         ident = candidate["candidate_id"]
         endpoint.runtime.update({"run_id": 301, "job_id": 302})
@@ -2489,7 +2483,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.control["commit_sha"] = "c" * 40
         endpoint.current_master = "c" * 40
         endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
-                                 "event": event, "actor": "yohi",
+                                 "event": "workflow_dispatch", "actor": "yohi",
                                  "triggering_actor": "yohi"})
         endpoint.snapshot["context"]["master_sha"] = "c" * 40
         endpoint.snapshot["sources"] = [
@@ -2531,28 +2525,67 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(store.load()[1]["batches"][old_id], retired)
         self.assertEqual(len(endpoint.created), 2)
 
-    def test_scheduled_stale_unproven_batch_is_held_not_retired(self):
-        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
-        endpoint.runtime.update({"run_id": 301, "job_id": 302})
-        endpoint.snapshot["context"]["candidate_contexts"] = {}
-        first = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
-        self.assertEqual(first["status"], "BATCH_PREPARED", first)
-        batch_id = first["batch_id"]
-        before = copy.deepcopy(store.load()[1]["batches"][batch_id])
-        endpoint.control["commit_sha"] = "c" * 40
-        endpoint.current_master = "c" * 40
-        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
-                                 "event": "schedule", "actor": "yohi", "triggering_actor": "yohi"})
-        endpoint.snapshot["context"]["master_sha"] = "c" * 40
-        endpoint.closed_unmerged_batch = Mock(return_value=None)
-        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="maintenance")
-        self.assertEqual(result["batch_retirements"], [{
-            "status": "HOLD", "batch_id": batch_id,
-            "reason": "abandonment_unproven_or_batch_ineligible",
-        }])
-        self.assertEqual(store.load()[1]["batches"][batch_id], before)
-        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
-        self.assertEqual(len(endpoint.created), 1)
+    def test_retirement_requires_explicit_owner_dispatch_even_with_valid_proof(self):
+        for event, actor, triggering_actor, valid_proof in (
+            ("schedule", "yohi", "yohi", True),
+            ("workflow_dispatch", "other", "other", True),
+            ("workflow_dispatch", "yohi", "other", True),
+            ("workflow_dispatch", "other", "yohi", True),
+            ("workflow_dispatch", "yohi", "yohi", False),
+        ):
+            with self.subTest(event=event, actor=actor,
+                              triggering_actor=triggering_actor, proof=valid_proof):
+                candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+                endpoint.runtime.update({"run_id": 301, "job_id": 302})
+                endpoint.snapshot["context"]["candidate_contexts"] = {}
+                first = knowledge_pipeline.run(
+                    "assisted", store, {}, endpoint, Clock(), stage="curate",
+                )
+                self.assertEqual(first["status"], "BATCH_PREPARED", first)
+                batch_id = first["batch_id"]
+                before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+                endpoint.control["commit_sha"] = "c" * 40
+                endpoint.current_master = "c" * 40
+                endpoint.runtime.update({
+                    "master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                    "event": event, "actor": actor, "triggering_actor": triggering_actor,
+                })
+                endpoint.snapshot["context"]["master_sha"] = "c" * 40
+                proof = {
+                    "master_sha": "c" * 40, "pr_number": before["pr_number"],
+                    "head": before["head"], "reason": "owner_closed_unmerged_branch_deleted",
+                }
+                endpoint.closed_unmerged_batch = Mock(
+                    return_value=proof if valid_proof else None,
+                )
+                discover = Mock(return_value=[])
+                result = knowledge_pipeline.run(
+                    "assisted", store, {"discover_candidates": discover},
+                    endpoint, Clock(), stage="maintenance",
+                )
+                if event == "schedule":
+                    # A valid proof is available, but schedule is not approval.
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    self.assertNotIn("batch_retirements", result)
+                    self.assertIn(result["status"], {
+                        "MAINTENANCE_COMPLETE", "MAINTENANCE_STAGED", "HELD",
+                    })
+                    discover.assert_called_once()
+                elif actor != "yohi" or triggering_actor != "yohi":
+                    self.assertEqual(result["status"], "DENIED", result)
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    discover.assert_not_called()
+                else:
+                    self.assertEqual(result["batch_retirements"], [{
+                        "status": "HOLD", "batch_id": batch_id,
+                        "reason": "abandonment_unproven_or_batch_ineligible",
+                    }])
+                    endpoint.closed_unmerged_batch.assert_called_once()
+                state = store.load()[1]
+                self.assertEqual(state["batches"][batch_id], before)
+                self.assertEqual(state["batches"][batch_id]["status"], "PREPARED")
+                self.assertEqual(state["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+                self.assertEqual(len(endpoint.created), 1)
 
     def test_retirement_denied_without_exact_closed_unmerged_proof(self):
         _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

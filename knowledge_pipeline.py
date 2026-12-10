@@ -1813,12 +1813,11 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 return _summary("STATE_UNAVAILABLE",
                                 assisted_reconciliations=assisted_reconciliations)
 
-    # The owner must still close the exact unmerged PR and delete its ref.
-    # Trusted scheduled maintenance may settle that proven abandonment under
-    # the same control fence; no automatic PR closure or branch deletion.
+    # Closure/deletion evidence alone does not establish Owner authorization.
+    # Require explicit Owner dispatch as well as the existing proof and fence.
     retired_batches = []
     if (mode == "assisted" and stage == "maintenance" and state is not None
-            and runtime.get("event") in {"workflow_dispatch", "schedule"}
+            and runtime.get("event") == "workflow_dispatch"
             and _owner_runtime(runtime)):
         for batch_id, row in sorted(state["batches"].items()):
             if row.get("status") != "PREPARED" or row.get("base") == control["master_sha"]:
