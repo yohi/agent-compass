@@ -255,6 +255,41 @@ publication read-only against the exact verified merge: report `PUBLISHED`
 only when the observed manifest matches the expected manifest of that merge,
 and never redispatch the older merge or write state against the new master.
 
+### GitHub API cost and rate-limit diagnostics (#50)
+
+Each live adapter stage emits one `KNOWLEDGE_GITHUB_API_METRICS` JSON line
+on stderr, including fixed operation/method categories, attempted calls,
+returned/failed calls, deferred calls, last observed numeric quota headers
+and rate-limit kind. This includes the REST entry requests for signed log
+and manifest downloads, not redirected storage traffic, git fetch or external
+source/provider HTTP. Counts represent adapter attempts, not a GitHub billing
+meter. Aggregate maintenance and curate separately. No paths, IDs, payloads,
+raw headers, tokens or provider data are emitted. The existing manual API
+diagnostic remains useful for the shared primary quota before/after a run;
+its interval delta cannot by itself attribute requests to the pipeline.
+
+The first optimization removes the redundant jobs page read within a single
+receipt authentication. The exact run, attempt, comment, issue, jobs and log
+are still read anew for each authentication; the attestation marker and
+bindings are unchanged. No cache of mutable receipt pages, negative search
+results, live refs, or control is introduced. The deterministic regression
+fixture replays ten identical authentications against the old and new call
+graphs (60 vs 50 adapter attempts, including log reads). This is a synthetic
+baseline, not a live workload reduction claim. Use the first Owner-approved
+normal run after merge to identify remaining high-cost categories before
+choosing further optimizations or a numerical production target.
+
+Known primary exhaustion, secondary-limit evidence or an unclassified
+rate-limit response defers further GitHub effects for the current adapter
+stage without automatic retry. Successful response headers are observed
+without extra requests. Retry-After and reset are diagnostic hints, not
+permission to replay a write. A confirmed rate-limit hold exits nonzero so
+the next stage is not launched; existing fence/reconciliation contracts
+remain in force. Unknown quota or ordinary API failure is not reported as
+exhaustion. Inspect fresh diagnostics before another Owner-approved run.
+Secondary remaining is not exposed. An interruption after a write still
+requires canonical readback; do not reset state or blindly retry.
+
 Offline verification:
 
 ```sh

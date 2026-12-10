@@ -595,6 +595,135 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             self.assertEqual(self.require_endpoint()._default_api("GET", path), {"ok": True})
             self.assertIn("--include", run.call_args.args[0])
 
+    def test_receipt_api_workload_reuses_only_this_authentication_jobs(self):
+        from test_knowledge_receipts import (
+            authority, context_for, publish_and_attest,
+        )
+        candidate = receipt_candidate()
+        receipt = decision_receipt(candidate)
+        fixture, pointer = publish_and_attest(receipt)
+        run_id, attempt, job_id = receipt["run_id"], receipt["run_attempt"], receipt["job_id"]
+        prefix = "repos/yohi/agent-compass"
+        issue_id = pointer["issue_number"]
+        comment_id = pointer["comment_id"]
+        jobs_path = f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
+        comment_path = f"{prefix}/issues/comments/{comment_id}"
+        run_path = f"{prefix}/actions/runs/{run_id}"
+        step = knowledge_state.DECISION_STEP
+        log = (
+            f"KNOWLEDGE_STEP_LOG_BEGIN {step}\n"
+            + fixture.get_step_log(run_id, attempt, job_id, step)
+            + f"KNOWLEDGE_STEP_LOG_END {step}\n"
+        )
+        def make_endpoint(legacy):
+            issue = fixture.get_issue(issue_id)
+            api = RecordingAPI({
+                comment_path: fixture.get_comment(issue_id, comment_id),
+                f"{prefix}/issues/{issue_id}": {
+                    **issue, "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+                },
+                run_path: fixture.get_run(run_id),
+                jobs_path: fixture.get_attempt_jobs(run_id, attempt),
+            })
+            endpoint = self.require_endpoint()(api=api, env={}, log_fetcher=lambda _: log)
+            if legacy:
+                # Replay the original call graph using the independent public
+                # log reader, not the new per-authentication snapshot path.
+                endpoint.get_receipt_step_log = None
+                endpoint.get_step_log = lambda r, a, j, name: (
+                    knowledge_github.GitHubPipelineEndpoint.get_receipt_step_log(
+                        endpoint, r, a, j, name, endpoint.get_attempt_jobs(r, a),
+                    )
+                )
+            return endpoint, api
+
+        outcomes = []
+        counts = []
+        for legacy in (True, False):
+            endpoint, api = make_endpoint(legacy)
+            for _ in range(10):
+                outcomes.append(knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                ))
+            counts.append(endpoint.api_metrics()["attempted"])
+            self.assertEqual(sum(path == run_path for _, path, _ in api.calls), 10)
+            self.assertEqual(sum(path == comment_path for _, path, _ in api.calls), 10)
+            self.assertEqual(endpoint.api_metrics()["categories"]["job_log_GET"]["attempted"], 10)
+            self.assertEqual(sum(path == jobs_path for _, path, _ in api.calls), 20 if legacy else 10)
+            # A subsequent authentication observes a changed attempt, a failed
+            # step, and an unavailable log instead of reusing trusted evidence.
+            api.responses[run_path]["run_attempt"] = attempt + 1
+            with self.assertRaisesRegex(ValueError, "receipt_run_attempt"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[run_path]["run_attempt"] = attempt
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+            with self.assertRaisesRegex(ValueError, "receipt_step"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "success"
+            endpoint._log_fetcher = mock.Mock(side_effect=knowledge_github.GitHubAPIError(503))
+            with self.assertRaisesRegex(ValueError, "receipt_log_unavailable"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+        self.assertEqual(outcomes, [receipt] * 20)
+        self.assertEqual(counts, [60, 50])
+
+    def test_api_rate_limit_metrics_and_stage_local_deferral(self):
+        prefix = "repos/yohi/agent-compass"
+        path = f"{prefix}/issues/77/comments?per_page=100&page=1"
+        for error, kind in (
+            (knowledge_github.GitHubAPIError(403, rate_limited=True,
+                 rate_limit_remaining=0, rate_limit_reset=1796900000), "PRIMARY"),
+            (knowledge_github.GitHubAPIError(429, rate_limited=True,
+                 rate_limit_remaining=4500, retry_after=30), "SECONDARY"),
+            (knowledge_github.GitHubAPIError(429), "RATE_LIMIT_UNKNOWN"),
+        ):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({path: error})
+                endpoint = self.require_endpoint()(api=api, env={})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("GET", path)
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("POST", f"{prefix}/issues/77/comments", {"body": "secret"})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._read_job_log(123)
+                self.assertEqual(len(api.calls), 1)
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 2)
+                self.assertEqual(metrics["rate_limit"]["kind"], kind)
+                self.assertNotIn("secret", json.dumps(metrics))
+                self.assertNotIn(path, json.dumps(metrics))
+        # Ordinary API unavailability is not proof of rate exhaustion.
+        api = RecordingAPI({path: knowledge_github.GitHubAPIError(503)})
+        endpoint = self.require_endpoint()(api=api, env={})
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            endpoint._request("GET", path)
+        self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+        api.responses[path] = []
+        self.assertEqual(endpoint._request("GET", path), [])
+        self.assertEqual(endpoint.api_metrics()["attempted"], 2)
+
+    def test_api_last_successful_quota_headers_are_observed_without_probe(self):
+        endpoint = self.require_endpoint()(env={})
+        success = subprocess.CompletedProcess(
+            ["gh"], 0, stdout="HTTP/2.0 200 OK\nX-RateLimit-Remaining: 0\n"
+            "X-RateLimit-Reset: 1796900000\n\n{\"ok\":true}", stderr="",
+        )
+        path = "repos/yohi/agent-compass/issues/77"
+        with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
+            self.assertEqual(endpoint._request("GET", path), {"ok": True})
+            with self.assertRaises(knowledge_github.GitHubAPIError):
+                endpoint._request("GET", path)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--include", run.call_args.args[0])
+        self.assertEqual(endpoint.api_metrics()["rate_limit"]["kind"], "PRIMARY")
+        self.assertEqual(endpoint.api_metrics()["deferred"], 1)
+
     def test_receipt_issue_and_comment_methods_normalize_github_rest_shapes(self):
         endpoint_type = self.require_endpoint()
         issue_number, comment_id = 42, 99
