@@ -210,15 +210,15 @@ A failed-CI PREPARED maintenance batch must not be edited, rebased, squash
 merged, or adopted against a changed master. If the Owner chooses to abandon
 it, close the exact PR **unmerged** and delete its dedicated
 `knowledge-batches/<batch-id>` branch. Never recreate that ref or reopen the
-retired PR. After the corrective master merge, explicitly dispatch Assisted
-mode as the repository Owner. This manual dispatch is required in addition
-to the abandonment evidence. Maintenance verifies canonical non-merge, divergent
+retired PR. In Assisted mode, after the corrective master merge, explicitly
+dispatch as the repository Owner. This manual dispatch is required in
+addition to the abandonment evidence. Maintenance verifies canonical non-merge, divergent
 ancestry from the exact old base, absence of the adoption receipt on current
 master, the closed unmerged PR's identity and the deleted branch. Only then
 does a fenced atomic state update preserve the old batch as `RETIRED` and
 return its maintenance candidates to `RECOVERABLE` for current observation.
-The old receipt is never current adoption authority. Scheduled runs cannot
-retire a batch, even if closure/deletion evidence is present. Open or merged
+The old receipt is never current adoption authority. Assisted scheduled runs
+cannot retire a batch, even if closure/deletion evidence is present. Open or merged
 PRs, incomplete BATCHED rows, unknown evidence, semantic/mixed batches and
 conflicting active batch links do not qualify. No automatic PR/ref closure,
 deletion or State reset is performed. Review the `batch_retirements` summary;
@@ -229,6 +229,7 @@ REASSESS_REQUIRED is not a substitute for abandonment evidence.
 Assisted mode still requires the explicit manual dispatch. A separately
 enabled autonomous schedule may retire an already closed, branch-deleted
 maintenance-only PREPARED batch only with an exact Owner comment on that PR.
+Autonomous manual dispatch does not authorize retirement.
 The approval body is the exact output of
 `knowledge_state.retirement_approval_text(batch, current_master_sha)`, binding
 schema, kind, batch ID, old base/head, PR number, current master and epoch.

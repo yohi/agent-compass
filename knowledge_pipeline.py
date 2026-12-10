@@ -1065,6 +1065,9 @@ def operation_status(summary, metrics=None, *, mode="assisted"):
         classification, action = "TRANSIENT_API_EVIDENCE", "HOLD"
     elif status == "BATCH_PREPARED":
         classification, action = "BATCH_PREPARED", "OWNER_REQUIRED" if mode == "assisted" else "WAIT_NEXT_SCHEDULE"
+    elif status in {"MAINTENANCE_COMPLETE", "MAINTENANCE_STAGED", "HELD"} \
+            and summary.get("quota_reconciliation_required") is True:
+        classification, action = "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"
     elif status in {"PUBLISHED", "MAINTENANCE_COMPLETE", "NO_ELIGIBLE_CANDIDATES",
                     "NO_ELIGIBLE_COMPONENTS", "OFFLINE", "DISABLED"}:
         classification, action = "NORMAL", "NO_ACTION"
@@ -2602,6 +2605,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["staged_candidate_ids"] = sorted(staged)
         result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
         result["status"] = (
+            "QUOTA_RECONCILIATION_REQUIRED" if quota_unknown else
             "MAINTENANCE_STAGED" if staged or result.get(
                 "attestation_pending_candidate_ids",
             ) or result["ready_candidate_ids"] or result["suppressed"]

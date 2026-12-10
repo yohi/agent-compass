@@ -941,6 +941,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(discovered, [])
         self.assertTrue(result["quota_reconciliation_required"])
+        self.assertEqual(result["status"], "QUOTA_RECONCILIATION_REQUIRED")
 
     def test_extractor_exception_refreshes_quota_reconciliation(self):
         row = source("fixture")
@@ -986,6 +987,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
 
         self.assertTrue(result["quota_reconciliation_required"])
+        self.assertEqual(result["status"], "QUOTA_RECONCILIATION_REQUIRED")
         self.assertGreater(len(load_calls), loads_at_failure[0])
 
     def test_pending_extraction_is_refetched_within_existing_revalidation_limit(self):
@@ -4041,9 +4043,43 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 0)
         self.assertEqual(endpoint.dispatch_calls, 0)
 
+    def test_maintenance_quota_reconciliation_status(self):
+        for budget in (None, "curator", "extractor"):
+            with self.subTest(budget=budget):
+                state = empty_state()
+                if budget is not None:
+                    state["budgets"][budget]["reconciliation_required"] = True
+                store = CountingStore(state)
+                calls = []
+                result = knowledge_pipeline.run(
+                    "assisted", store,
+                    {"discover_candidates": lambda *_: calls.append("discover") or []},
+                    PipelineEndpoint(sources=[]), Clock(), stage="maintenance",
+                )
+                self.assertEqual(result["quota_reconciliation_required"], budget is not None)
+                self.assertEqual(
+                    result["status"],
+                    "QUOTA_RECONCILIATION_REQUIRED" if budget else "MAINTENANCE_COMPLETE",
+                )
+                self.assertEqual(calls, [] if budget else ["discover"])
+
     def test_operational_classification_and_typed_advice_never_grant_authority(self):
         cases = (
             ({"status": "PUBLISHED"}, "NORMAL", "NO_ACTION"),
+            ({"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": False},
+             "NORMAL", "NO_ACTION"),
+            ({"status": "MAINTENANCE_STAGED", "quota_reconciliation_required": False},
+             "ATTESTATION_PENDING", "WAIT_NEXT_SCHEDULE"),
+            ({"status": "HELD", "quota_reconciliation_required": False},
+             "CANDIDATE_HELD", "HOLD"),
+            ({"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "MAINTENANCE_STAGED", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "HELD", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "QUOTA_RECONCILIATION_REQUIRED"},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
             ({"status": "WAIT_QUOTA"}, "PROVIDER_QUOTA", "WAIT_NEXT_SCHEDULE"),
             ({"status": "DENIED"}, "AUTHORITY_UNPROVEN", "OWNER_REQUIRED"),
             ({"status": "VALIDATION_HELD", "validation_reason": "CI_APPROVAL_REQUIRED"},
@@ -4072,6 +4108,12 @@ class KnowledgePipelineTests(unittest.TestCase):
             {"status": "ADAPTER_UNAVAILABLE"}, {"rate_limit": {"kind": "PRIMARY"}},
         )
         self.assertEqual(rate["action"], "WAIT_NEXT_SCHEDULE")
+        rate_with_quota_hold = knowledge_pipeline.operation_status(
+            {"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": True},
+            {"rate_limit": {"kind": "PRIMARY"}},
+        )
+        self.assertEqual(rate_with_quota_hold["classification"], "API_RATE_LIMIT")
+        self.assertEqual(rate_with_quota_hold["action"], "WAIT_NEXT_SCHEDULE")
 
     def test_run_reconciles_existing_merged_publication_without_new_merge(self):
         _result, store, endpoint = self._run_autonomous_flow(
