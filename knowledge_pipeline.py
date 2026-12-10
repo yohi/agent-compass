@@ -1669,6 +1669,69 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     return selected, deferred
 
 
+def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
+    """Settle an exact Owner merge without merging, inference or Pages dispatch."""
+    batch_id = batch["batch_id"]
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if batch.get("control_epoch") != control["epoch"] \
+            or runtime.get("master_sha") != control["master_sha"]:
+        return {**held, "reason": "settlement_control_changed"}
+    try:
+        proof = endpoint.canonical_merge(batch_id)
+        if isinstance(proof, dict) and proof.get("status") == "NOT_MERGED" \
+                and batch.get("status") == "PREPARED":
+            return {"status": "NOT_MERGED", "batch_id": batch_id}
+        if not isinstance(proof, dict) or proof.get("status") != "MERGED":
+            return {**held, "reason": "canonical_merge_unproven"}
+        # The runtime already belongs to current master. Unlike the autonomous
+        # in-run merge transition, do not rebase the fence to the historical SHA.
+        fenced = _FencedStore(store, endpoint, control["epoch"], runtime)
+        merged = knowledge_batch.reconcile_merge(batch, endpoint, fenced)
+        if merged.get("status") != "MERGED" \
+                or merged.get("merge_sha") != proof.get("merge_sha"):
+            return {**held, "reason": "merge_reconciliation_failed"}
+    except Exception:
+        return {**held, "reason": "merge_reconciliation_failed"}
+    pending = {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    # Assisted never creates or retries a publication dispatch. A historical
+    # push deployment can be proven by its archived exact-manifest health run.
+    if merged.get("publication_dispatch") is not None:
+        return {**held, "reason": "unexpected_publication_dispatch"}
+    try:
+        observed = endpoint.verify_assisted_publication(
+            batch_id, merged["merge_sha"],
+        )
+        if not isinstance(observed, dict) or set(observed) != {
+            "manifest_sha256", "build_date", "run_id", "run_attempt",
+        }:
+            return pending
+        digest = observed["manifest_sha256"]
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            return pending
+        knowledge_state._valid_day(observed["build_date"], "publication_build_date")
+        if any(type(observed[field]) is not int or observed[field] <= 0
+               for field in ("run_id", "run_attempt")):
+            return pending
+        if merged.get("publication_manifest_sha256") not in {None, digest}:
+            return pending
+        head, updated = store.load()
+        row = updated["batches"].get(batch_id)
+        if row != merged:
+            return {**held, "reason": "settlement_state_changed"}
+        row.update({
+            "status": "PUBLISHED",
+            "publication_manifest_sha256": digest,
+            "published_build_date": observed["build_date"],
+            "published_run_id": observed["run_id"],
+            "published_run_attempt": observed["run_attempt"],
+        })
+        fenced.commit(head, updated)
+    except Exception:
+        return pending
+    return {"status": "PUBLISHED", "batch_id": batch_id,
+            "source_commit": merged["merge_sha"], "manifest_sha256": digest}
+
+
 def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 
@@ -1719,6 +1782,36 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     else:
         state_head, state = "", None
         quota_unknown = False
+
+    # Settle already-merged batches before selecting any new work. Unmerged
+    # stale PREPARED batches retain the existing Owner retirement path.
+    assisted_reconciliations = []
+    if mode == "assisted" and state is not None:
+        for batch_id, batch in sorted(state["batches"].items()):
+            if batch.get("status") != "MERGED" and not (
+                batch.get("status") == "PREPARED"
+                and batch.get("base") != control["master_sha"]
+            ):
+                continue
+            settled = _reconcile_assisted_batch(
+                deepcopy(batch), endpoint, store, control, runtime,
+            )
+            if settled["status"] == "NOT_MERGED":
+                continue
+            assisted_reconciliations.append(settled)
+            if settled["status"] != "PUBLISHED":
+                return _summary(
+                    "ASSISTED_RECONCILIATION_HOLD",
+                    assisted_reconciliations=assisted_reconciliations,
+                    control_epoch=control["epoch"],
+                    source_commit=control["master_sha"],
+                )
+            try:
+                state_head, state = store.load()
+                knowledge_state.validate_state(state)
+            except Exception:
+                return _summary("STATE_UNAVAILABLE",
+                                assisted_reconciliations=assisted_reconciliations)
 
     # Retirement requires an explicit owner dispatch and independently
     # verified closure/deletion of the old PR/ref; never retire on schedule.
@@ -1812,6 +1905,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     )
     if retired_batches:
         result["batch_retirements"] = retired_batches
+    if assisted_reconciliations:
+        result["assisted_reconciliations"] = assisted_reconciliations
     if mode == "offline":
         return result
 
