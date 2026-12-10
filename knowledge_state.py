@@ -228,6 +228,49 @@ def _validate_budget(state):
              or extractor["reconciliation_required"], "extractor_missing_day")
 
 
+def _validate_operational_budget(row):
+    """Optional, separate free-only operational budget; old state stays readable."""
+    _require(isinstance(row, dict) and set(row) == {
+        "day_utc", "daily", "monthly", "run_id", "master_sha", "epoch", "status",
+    }, "operational_budget_shape")
+    _valid_day(row["day_utc"], "operational_budget_day")
+    _require(type(row["daily"]) is int and row["daily"] == 1
+             and type(row["monthly"]) is int and 1 <= row["monthly"] <= 10
+             and type(row["run_id"]) is int and row["run_id"] > 0
+             and type(row["epoch"]) is int and row["epoch"] > 0
+             and isinstance(row["status"], str) and row["status"] in {"RESERVED", "FINISHED"},
+             "operational_budget_values")
+    _git_sha(row["master_sha"], "operational_budget_master")
+
+
+def reserve_operational_advice(state, runtime, now):
+    """Charge one request before sending; never refund or replay an uncertain request."""
+    validate_state(state)
+    instant = _utc_datetime(now)
+    day = instant.date().isoformat()
+    old = state.get("operational_budget")
+    run_id = runtime.get("run_id")
+    _require(type(run_id) is int and run_id > 0, "operational_run_id")
+    if old is not None:
+        if old["status"] == "RESERVED":
+            return "RECONCILIATION_REQUIRED"
+        if run_id <= old["run_id"] or day <= old["day_utc"]:
+            return "WAIT_QUOTA"
+        monthly = old["monthly"] if day[:7] == old["day_utc"][:7] else 0
+        if monthly >= 10:
+            return "WAIT_QUOTA"
+    else:
+        monthly = 0
+    row = {
+        "day_utc": day, "daily": 1, "monthly": monthly + 1, "run_id": run_id,
+        "master_sha": runtime["master_sha"], "epoch": runtime["control_epoch"],
+        "status": "RESERVED",
+    }
+    _validate_operational_budget(row)
+    state["operational_budget"] = row
+    return "RESERVED"
+
+
 def _validate_blocked(value, code, *, extractor=False):
     _require(isinstance(value, list) and len(value) <= 71
              and all(isinstance(item, str) for item in value)
@@ -327,7 +370,8 @@ def validate_state(state: dict) -> KnowledgeState:
     root_fields = {
         "schema_version", "candidates", "attempts", "batches", "budgets", "migration",
     }
-    optional_fields = {"drain_obligations", "extraction_work", "extraction_progress"}
+    optional_fields = {"drain_obligations", "extraction_work", "extraction_progress",
+                       "operational_budget"}
     _require(isinstance(state, dict) and root_fields <= set(state)
              and set(state) <= root_fields | optional_fields, "state_shape")
     _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
@@ -590,6 +634,8 @@ def validate_state(state: dict) -> KnowledgeState:
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)
+    if "operational_budget" in state:
+        _validate_operational_budget(state["operational_budget"])
     if "drain_obligations" in state:
         _validate_drain_obligations(state["drain_obligations"])
     migration = state["migration"]
@@ -721,6 +767,8 @@ class GitStateBackend:
             "budgets": state["budgets"],
             "migration": state["migration"],
         }
+        if "operational_budget" in state:
+            meta["operational_budget"] = state["operational_budget"]
         if "drain_obligations" in state:
             meta["drain_obligations"] = state["drain_obligations"]
         if "extraction_progress" in state:
@@ -781,6 +829,7 @@ class GitStateBackend:
         _require(meta_fields <= set(meta)
                  and set(meta) <= meta_fields | {
                      "drain_obligations", "extraction_progress", "extraction_work_present",
+                     "operational_budget",
                  },
                  "state_meta_shape")
         if "extraction_work_present" in meta:
@@ -793,6 +842,8 @@ class GitStateBackend:
             "budgets": meta["budgets"],
             "migration": meta["migration"],
         }
+        if "operational_budget" in meta:
+            state["operational_budget"] = meta["operational_budget"]
         if "drain_obligations" in meta:
             state["drain_obligations"] = meta["drain_obligations"]
         if "extraction_progress" in meta:

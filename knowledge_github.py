@@ -1092,7 +1092,7 @@ class GitHubPipelineEndpoint:
         )
 
     @staticmethod
-    def _default_api(method, path, payload=None, *, observe_headers=None):
+    def _default_api(method, path, payload=None, *, observe_headers=None, token=None):
         # Collect response quota headers on all REST calls, without a separate
         # /rate_limit request. Do not expose arbitrary headers or response data.
         command = ["gh", "api", "--method", method, path, "--include"]
@@ -1100,6 +1100,10 @@ class GitHubPipelineEndpoint:
         if payload is not None:
             command.extend(["--input", "-"])
             input_data = json.dumps(payload, ensure_ascii=False)
+        options = {}
+        if token is not None:
+            options["env"] = {**os.environ, "GH_TOKEN": token}
+            options["env"].pop("KNOWLEDGE_BATCH_PR_TOKEN", None)
         try:
             result = subprocess.run(
                 command,
@@ -1109,6 +1113,7 @@ class GitHubPipelineEndpoint:
                 check=True,
                 timeout=60,
                 shell=False,
+                **options,
             )
         except subprocess.CalledProcessError as exc:
             match = re.search(r"\bHTTP\s+([0-9]{3})\b", exc.stderr or "")
@@ -1736,6 +1741,18 @@ class GitHubPipelineEndpoint:
             "error": None,
         }
 
+    def _batch_pull_token(self, effect_guard):
+        """Only the exact autonomous batch PR creation gets the scoped App token."""
+        if self.env.get("KNOWLEDGE_BATCH_APP_CI") != "true":
+            return None
+        runtime = self._runtime_context
+        if not isinstance(runtime, dict) or runtime.get("pipeline_mode") != "autonomous":
+            return None
+        token = self.env.get("KNOWLEDGE_BATCH_PR_TOKEN")
+        if not callable(effect_guard) or not isinstance(token, str) or not token:
+            raise ValueError("github_batch_app_token_unavailable")
+        return token
+
     def create_batch_fenced(self, batch_id, base, branch, files, expected_tree, *, effect_guard):
         return self.create_batch(
             batch_id, base, branch, files, expected_tree, _effect_guard=effect_guard,
@@ -1743,8 +1760,18 @@ class GitHubPipelineEndpoint:
 
     def create_batch(self, batch_id, base, branch, files, expected_tree, *, _effect_guard=None):
         """Create one immutable batch commit and its ordinary pull request."""
+        pr_token = self._batch_pull_token(_effect_guard)
+
         def post(path, payload):
-            effect = lambda: self._request("POST", path, payload)
+            if pr_token is not None and path == f"repos/{REPOSITORY}/pulls":
+                def effect():
+                    return self._counted_api("pull_request", "POST", lambda: self._default_api(
+                        "POST", path, payload, observe_headers=self._observe_api_headers,
+                        token=pr_token,
+                    ))
+            else:
+                def effect():
+                    return self._request("POST", path, payload)
             return _effect_guard(effect) if _effect_guard is not None else effect()
 
         if not isinstance(batch_id, str) \
@@ -2766,6 +2793,27 @@ class GitHubPipelineEndpoint:
                 or not _GIT_SHA.fullmatch(merge_sha):
             raise ValueError("github_merge_response")
         return {"merged": True, "merge_sha": merge_sha}
+
+    def replan_snapshot(self, batch_id, current_base):
+        """Read-only current context for stale recovery, never reuse stale receipts."""
+        self._checked_sha(current_base, "github_replan_master")
+        _, state = self.store.load()
+        knowledge_state.validate_state(state)
+        batch = state["batches"].get(batch_id)
+        if not isinstance(batch, dict) or batch.get("status") != "PREPARED" \
+                or batch.get("base") == current_base or self.current_ref("master") != current_base:
+            raise ValueError("github_replan_identity")
+        # Reuse the current stage's verified snapshot without replacing its
+        # observation/receipt context or re-reading the handoff.
+        context = self._pipeline_context
+        if not knowledge_batch.shared_context_complete(context) \
+                or context.get("master_sha") != current_base \
+                or self.current_ref("master") != current_base:
+            raise ValueError("github_replan_context")
+        # Old-base receipts cannot be current adoption evidence. This adapter
+        # does not claim a complete current authenticated candidate set.
+        return {"base": current_base, "control_epoch": context["control_epoch"],
+                "policy_identity": context["policy_identity"], "items": {}}
 
     def closed_unmerged_batch(self, batch, current_base):
         """Read-only proof for explicitly abandoned PREPARED maintenance batches."""
@@ -4326,6 +4374,13 @@ def main(argv=None):
         operation = "result"
         if _report_rate_limit_hold(endpoint, result):
             return 1
+        if args.stage == "curate" and mode == "autonomous":
+            result["operational_advice"] = knowledge_pipeline.operational_advisory(
+                result, endpoint.api_metrics(), endpoint, store,
+                {**runtime, "mode": mode}, environment, lambda: datetime.now(timezone.utc),
+            )
+            if _report_rate_limit_hold(endpoint, result):
+                return 1
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if args.stage == "curate":
             try:
@@ -4362,9 +4417,14 @@ def main(argv=None):
             diagnostic if isinstance(diagnostic, dict) else result,
             metrics, mode=mode,
         )
+        advice = result.get("operational_advice", {}) if isinstance(result, dict) else {}
+        owner_requested = observation["owner_required"] or advice.get("owner_required") is True
         print("KNOWLEDGE_OPERATION_STATUS " + json.dumps(
-            {"stage": args.stage, **observation}, sort_keys=True,
+            {"stage": args.stage, **observation, "owner_intervention_requested": owner_requested},
+            sort_keys=True,
         ), file=sys.stderr, flush=True)
+        if owner_requested:
+            print("::warning::Knowledge pipeline requires Owner attention", file=sys.stderr, flush=True)
         if isinstance(metrics, dict):
             print("KNOWLEDGE_GITHUB_API_METRICS " + json.dumps(
                 {"stage": args.stage, **metrics}, sort_keys=True,

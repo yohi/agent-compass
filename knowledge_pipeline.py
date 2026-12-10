@@ -948,6 +948,15 @@ def drain_writer_runs(
                 "runs": sorted(value["run_id"] for value in pending.values()),
                 "obligations": pending,
             }
+    try:
+        _, final_state = store.load()
+        knowledge_state.validate_state(final_state)
+        if final_state.get("operational_budget", {}).get("status") == "RESERVED":
+            return {"status": "RECONCILIATION_REQUIRED", "runs": reconciled,
+                    "obligations": pending}
+    except Exception:
+        return {"status": "RECONCILIATION_REQUIRED", "runs": reconciled,
+                "obligations": pending}
     return {"status": "DRAINED", "runs": reconciled, "obligations": pending}
 
 
@@ -1099,8 +1108,111 @@ def validate_operation_advice(observation, proposal):
             or observation.get("effect_authorized") is not False:
         raise ValueError("operation_advice_invalid")
     # The original Owner requirement remains visible even if advice is HOLD.
-    return {**proposal, "owner_required": observation.get("owner_required") is True,
-            "effect_authorized": False}
+    return {**proposal, "owner_required": observation.get("owner_required") is True
+            or proposal["action"] == "OWNER_REQUIRED", "effect_authorized": False}
+
+
+def operational_advisory(summary, metrics, endpoint, store, runtime, env, clock):
+    """One bounded free-only request for ambiguous HOLD, never effect authority.
+
+    Persist the reservation before sending and retain it on any uncertain
+    outcome. The regular pipeline owns all effects and its normal cadence.
+    """
+    import advisory
+
+    def outcome(status, owner=False):
+        return {"status": status, "owner_required": owner, "effect_authorized": False}
+
+    if runtime.get("mode") != "autonomous":
+        return outcome("DISABLED")
+    try:
+        head, state = store.load()
+        knowledge_state.validate_state(state)
+        if state.get("operational_budget", {}).get("status") == "RESERVED":
+            return outcome("RECONCILIATION_REQUIRED", True)
+    except Exception:
+        return outcome("STATE_UNAVAILABLE", True)
+    if env.get("KNOWLEDGE_OPERATION_ADVICE_ENABLED") != "true":
+        return outcome("DISABLED")
+    observation = operation_status(summary, metrics, mode="autonomous")
+    if observation["action"] != "HOLD" or observation["classification"] not in {
+        "UNKNOWN", "BATCH_UNSETTLED", "CI_EVIDENCE_UNPROVEN", "TRANSIENT_API_EVIDENCE",
+    }:
+        return outcome("NOT_NEEDED")
+    if state["budgets"]["curator"]["reconciliation_required"] \
+            or state["budgets"]["extractor"]["reconciliation_required"]:
+        return outcome("QUOTA_RECONCILIATION_REQUIRED", True)
+    key = env.get("KNOWLEDGE_OPERATION_OPENROUTER_KEY")
+    model = env.get("KNOWLEDGE_OPERATION_OPENROUTER_MODEL")
+    if env.get("KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED") != "true" \
+            or not isinstance(key, str) or not key \
+            or key == env.get("OPENROUTER_API_KEY") \
+            or not advisory.valid_model("openrouter", model):
+        return outcome("FREE_ROUTE_UNAVAILABLE", True)
+    try:
+        control = load_live_control(endpoint)
+        if control["master_sha"] != runtime.get("master_sha") \
+                or not authorize_mutation(control, runtime.get("control_epoch"), "inference", runtime):
+            return outcome("AUTHORITY_UNPROVEN", True)
+        # Catalog read cannot invoke inference; exact free variant, zero prices.
+        if not advisory.openrouter_free(model, key):
+            return outcome("FREE_ROUTE_UNAVAILABLE", True)
+        reservation = knowledge_state.reserve_operational_advice(state, runtime, _now_utc(clock))
+        if reservation != "RESERVED":
+            return outcome(reservation, reservation == "RECONCILIATION_REQUIRED")
+        reserved = deepcopy(state["operational_budget"])
+        fenced = _FencedStore(store, endpoint, control["epoch"], runtime, operation="reservation")
+        fenced.commit(head, state)
+        _, persisted = store.load()
+        if persisted.get("operational_budget") != reserved:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        # The only additional decision is whether an ambiguous hold needs
+        # Owner escalation. No log text, candidate text, tools or commands.
+        observation["allowed_actions"] = ["HOLD", "OWNER_REQUIRED"]
+        prompt = json.dumps(observation, sort_keys=True)
+        payload = {
+            "model": model, "stream": False, "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": "Choose HOLD or OWNER_REQUIRED for the fixed operational observation. Return only JSON with schema_version=1, the unchanged classification and action. No tools or commands."},
+                {"role": "user", "content": prompt},
+            ],
+            "provider": {"allow_fallbacks": False,
+                         "max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}},
+        }
+        exchange = advisory._prepare_http_json(
+            advisory.ENDPOINTS["openrouter"] + "/chat/completions", key, payload, limit=16384,
+        )
+        response = execute_fenced_effect(
+            endpoint, expected_epoch=control["epoch"], operation="inference",
+            runtime=runtime, effect=exchange,
+        )
+        if response.get("status") != "COMPLETED":
+            return outcome("RECONCILIATION_REQUIRED", True)
+        # Only a complete response on the requested route settles the charge.
+        data = response.get("value")
+        if not isinstance(data, dict) or data.get("model") != model:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        head, updated = store.load()
+        if updated.get("operational_budget") != reserved:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        updated["operational_budget"]["status"] = "FINISHED"
+        _FencedStore(store, endpoint, control["epoch"], runtime).commit(head, updated)
+        if store.load()[1].get("operational_budget") != updated["operational_budget"]:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        try:
+            choices = data["choices"]
+            choice = choices[0]
+            if len(choices) != 1 or choice["finish_reason"] != "stop" \
+                    or choice["message"].get("tool_calls"):
+                raise ValueError("operation_response")
+            proposal = advisory.parse_provider_content(choice["message"]["content"], limit=4096)
+            advice = validate_operation_advice(observation, proposal)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return outcome("INVALID_ADVICE", True)
+        return {"status": "ADVISED", **advice}
+    except Exception:
+        # Never replay a provider request or remove a potentially durable reservation.
+        return outcome("RECONCILIATION_REQUIRED", True)
 
 
 # Curator outcomes are diagnostics, never evidence or authorization. Only
@@ -2037,6 +2149,18 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if batch.get("status") == "PREPARED":
                     proof = endpoint.canonical_merge(batch_id)
                     if proof == {"status": "NOT_MERGED"}:
+                        # Read-only replan assessment. No retirement or new
+                        # receipt authority follows from this diagnosis.
+                        try:
+                            assessment = knowledge_batch._replan_after_base_change(
+                                batch, endpoint, control["master_sha"],
+                            )
+                            result.setdefault("stale_recovery", []).append(assessment)
+                        except Exception:
+                            result.setdefault("stale_recovery", []).append({
+                                "status": "HOLD", "batch_id": batch_id,
+                                "reason": "replan_evidence_unavailable",
+                            })
                         continue
                     if not isinstance(proof, dict) or proof.get("status") != "MERGED":
                         raise ValueError("canonical_merge_unproven")
