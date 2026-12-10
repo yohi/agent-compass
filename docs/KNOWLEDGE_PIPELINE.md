@@ -414,6 +414,21 @@ required CI, exact merge and publication fences remain authoritative.
   their existing credentials and checks. Missing enabled credentials fail
   closed; do not substitute a synthetic check or approve untrusted workflows.
   The real installation and required checks must be proven before activation.
+  Trusted CI reads the effective active master branch rules via
+  GET /repos/yohi/agent-compass/rules/branches/master (Metadata read; no
+  Administration grant). Before activation, the Owner must separately
+  configure the active master Ruleset to require pull requests and the
+  `test` status check from GitHub Actions (integration ID 15368); keep normal
+  merge commits allowed and no bypass actors. All applicable required
+  status checks are combined, preserving source integration IDs. Missing
+  or unbound trusted test, conflicting sources, incomplete/failed rule
+  reads, or unsuccessful required checks hold adoption. The ordinary PR
+  workflow/run/job and exact head/base/tree/receipt proofs remain mandatory;
+  rules and checks are freshly read before merge as well. Classic branch
+  protection is not the source of this adapter's Ruleset evidence; GitHub
+  still enforces its applicable server-side rules. No repository settings
+  change is performed by this code. Live read with the Workflow token and
+  ordinary App-created batch PR CI/merge remain separate acceptance gates.
 - For ambiguous operational HOLD, configure a dedicated free-only OpenRouter
   credential `KNOWLEDGE_OPERATION_OPENROUTER_KEY` (not the semantic curator key),
   an exact free model `KNOWLEDGE_OPERATION_OPENROUTER_MODEL`, explicit

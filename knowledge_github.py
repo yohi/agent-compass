@@ -1181,7 +1181,7 @@ class GitHubPipelineEndpoint:
             return "pull_request"
         if relative.startswith("contents/"):
             return "contents"
-        if relative.startswith(("commits/", "branches/", "rulesets")):
+        if relative.startswith(("commits/", "branches/", "rulesets", "rules/branches/")):
             return "validation"
         return "other"
 
@@ -2402,6 +2402,73 @@ class GitHubPipelineEndpoint:
         except (KeyError, TypeError, ValueError, GitHubAPIError):
             return None
 
+    def _effective_required_checks(self):
+        """Read active rules for master using Metadata read, not Administration.
+
+        Normalize status-check rules from every applicable ruleset into the
+        existing check evidence contract. Never substitute an observed CI run
+        for an enforced requirement.
+        """
+        required = {}
+        seen = set()
+        pull_request_required = False
+        for page in range(1, 11):
+            rows = self._request(
+                "GET", f"repos/{REPOSITORY}/rules/branches/master?per_page=100&page={page}",
+            )
+            if not isinstance(rows, list) or len(rows) > 100:
+                raise ValueError("github_branch_rules_shape")
+            for rule in rows:
+                if not isinstance(rule, dict) or not isinstance(rule.get("type"), str) \
+                        or not rule["type"] \
+                        or type(rule.get("ruleset_id")) is not int or rule["ruleset_id"] <= 0 \
+                        or rule.get("ruleset_source_type") not in ("Repository", "Organization", "Enterprise") \
+                        or not isinstance(rule.get("ruleset_source"), str) \
+                        or not rule["ruleset_source"]:
+                    raise ValueError("github_branch_rules_shape")
+                identity = (rule["ruleset_source_type"], rule["ruleset_source"],
+                            rule["ruleset_id"], rule["type"])
+                if identity in seen:
+                    raise ValueError("github_branch_rules_duplicate")
+                seen.add(identity)
+                if rule["type"] == "pull_request":
+                    pull_request_required = True
+                if rule["type"] != "required_status_checks":
+                    continue
+                parameters = rule.get("parameters")
+                checks = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+                if not isinstance(checks, list) or not checks or len(checks) > 100 \
+                        or type(parameters.get("strict_required_status_checks_policy")) is not bool:
+                    raise ValueError("github_branch_rules_checks")
+                for check in checks:
+                    if not isinstance(check, dict):
+                        raise ValueError("github_branch_rules_checks")
+                    name = check.get("context")
+                    app_id = check.get("integration_id")
+                    if not isinstance(name, str) or not name.strip() or name != name.strip() \
+                            or app_id is not None and (type(app_id) is not int or app_id <= 0):
+                        raise ValueError("github_branch_rules_checks")
+                    if name in required and required[name] != app_id:
+                        raise ValueError("github_required_checks_ambiguous")
+                    required[name] = app_id
+                    if len(required) > 100:
+                        raise ValueError("github_branch_rules_checks")
+            if len(rows) < 100:
+                break
+        else:
+            raise ValueError("github_branch_rules_incomplete")
+        if not pull_request_required:
+            raise ValueError("github_branch_rules_pull_request_required")
+        if not required:
+            raise ValueError("github_required_checks_empty")
+        if required.get("test") != _GITHUB_APP_ID:
+            raise ValueError("github_branch_rules_trusted_test_required")
+        return {"required_status_checks": {
+            "contexts": [],
+            "checks": [{"context": name, "app_id": app_id}
+                       for name, app_id in sorted(required.items())],
+        }}
+
     def _required_check_results(self, head, protection):
         required_status = protection.get("required_status_checks") \
             if isinstance(protection, dict) else None
@@ -2651,14 +2718,13 @@ class GitHubPipelineEndpoint:
                 or selected_jobs[0].get("conclusion") != "success":
             raise ValueError("github_validation_job_identity")
 
-        try:
-            protection = self._request(
-                "GET",
-                f"repos/{REPOSITORY}/branches/master/protection",
-            )
-        except Exception:
-            raise ValueError("github_validation_branch_protection") from None
+        protection = self._effective_required_checks()
         checks = self._required_check_results(head, protection)
+        # validation_snapshot is also re-read immediately before merge. A
+        # pending/failed required check on that fresh read must deny the write.
+        if any(checks["runs"][name]["conclusion"] != "success"
+               for name in checks["required"]):
+            raise ValueError("github_required_checks_pending")
         tree = knowledge_batch._checked_files(prepared["files"])
         if tree != prepared["files"]:
             raise ValueError("github_validation_tree")
