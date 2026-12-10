@@ -278,6 +278,86 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "head_sha": head, "conclusion": "success",
         })
 
+    def test_effective_branch_rules_merge_all_required_checks(self):
+        url = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1"
+        def rule(kind, ident, **parameters):
+            return {"type": kind, "ruleset_id": ident, "ruleset_source_type": "Repository",
+                    "ruleset_source": "yohi/agent-compass", "parameters": parameters}
+        def required(ident, *checks):
+            return rule("required_status_checks", ident,
+                        required_status_checks=list(checks), strict_required_status_checks_policy=True)
+
+        pr = rule("pull_request", 1)
+        trusted = required(1, {"context": "test", "integration_id": 15368})
+        additional = required(2, {"context": "external"}, {"context": "lint", "integration_id": 42})
+        api = RecordingAPI({url: [pr, trusted, additional]})
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint._effective_required_checks(), {"required_status_checks": {
+            "contexts": [], "checks": [
+                {"context": "external", "app_id": None},
+                {"context": "lint", "app_id": 42},
+                {"context": "test", "app_id": 15368},
+            ],
+        }})
+        self.assertEqual(api.calls, [("GET", url, None)])
+        for broken in (
+            [], [pr], [trusted], {"rules": [pr, trusted]},
+            [pr, required(1, {"context": "test"})],
+            [pr, required(1, {"context": "test", "integration_id": 42})],
+            [pr, trusted, required(2, {"context": "test", "integration_id": 42})],
+            [pr, trusted, required(2, {"context": "test"})],
+            [pr, trusted, trusted],
+            [pr, trusted, required(2, {"context": "lint", "integration_id": True})],
+            [pr, {**trusted, "parameters": {}}],
+            [pr, trusted, {"type": "required_status_checks"}],
+            knowledge_github.GitHubAPIError(403),
+        ):
+            with self.subTest(response=broken):
+                api.responses[url] = broken
+                with self.assertRaises((ValueError, knowledge_github.GitHubAPIError)):
+                    endpoint._effective_required_checks()
+
+    def test_effective_branch_rules_pagination_and_incomplete_reads(self):
+        prefix = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page="
+        def rule(kind, ident):
+            return {"type": kind, "ruleset_id": ident, "ruleset_source_type": "Repository",
+                    "ruleset_source": "yohi/agent-compass"}
+        first = [rule("pull_request", 1)] + [rule("deletion", n) for n in range(2, 101)]
+        last = {**rule("required_status_checks", 1), "parameters": {
+            "strict_required_status_checks_policy": True,
+            "required_status_checks": [{"context": "test", "integration_id": 15368}],
+        }}
+        api = RecordingAPI({prefix + "1": first, prefix + "2": [last]})
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint._effective_required_checks()["required_status_checks"]["checks"],
+                         [{"context": "test", "app_id": 15368}])
+        self.assertEqual([call[1] for call in api.calls], [prefix + "1", prefix + "2"])
+        api.responses[prefix + "2"] = first
+        with self.assertRaisesRegex(ValueError, "github_branch_rules_duplicate"):
+            endpoint._effective_required_checks()
+        api.responses[prefix + "2"] = knowledge_github.GitHubAPIError(503)
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            endpoint._effective_required_checks()
+
+    def test_bound_required_check_rejects_wrong_app_and_head(self):
+        head = "a" * 40
+        check_url = f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1"
+        status_url = f"repos/yohi/agent-compass/commits/{head}/status"
+        check = {"name": "test", "head_sha": head, "status": "completed",
+                 "conclusion": "success", "app": {"id": 15368}}
+        api = RecordingAPI({check_url: {"total_count": 1, "check_runs": [check]},
+                            status_url: {"sha": head, "total_count": 1,
+                                         "statuses": [{"context": "test", "state": "success"}]}})
+        endpoint = self.require_endpoint()(api=api, env={})
+        protection = {"required_status_checks": {"contexts": [],
+                      "checks": [{"context": "test", "app_id": 15368}]}}
+        self.assertEqual(endpoint._required_check_results(head, protection)["runs"]["test"]["conclusion"],
+                         "success")
+        for altered in ({**check, "app": {"id": 42}}, {**check, "head_sha": "b" * 40}):
+            api.responses[check_url] = {"total_count": 1, "check_runs": [altered]}
+            with self.assertRaisesRegex(ValueError, "github_required_check_missing"):
+                endpoint._required_check_results(head, protection)
+
     def test_pull_run_requires_matching_pull_number(self):
         head, base, branch = "a" * 40, "b" * 40, "knowledge-batches/test"
         pull = {"number": 71, "head": {"ref": branch, "sha": head},
@@ -2333,12 +2413,14 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 }],
             },
             "repos/yohi/agent-compass/pulls/71": pull,
-            "repos/yohi/agent-compass/branches/master/protection": {
-                "required_status_checks": {
-                    "contexts": ["test"],
-                    "checks": [],
-                },
-            },
+            "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1": [
+                {"type": "pull_request", "ruleset_id": 1,
+                 "ruleset_source_type": "Repository", "ruleset_source": "yohi/agent-compass"},
+                {"type": "required_status_checks", "ruleset_id": 1,
+                 "ruleset_source_type": "Repository", "ruleset_source": "yohi/agent-compass",
+                 "parameters": {"strict_required_status_checks_policy": True,
+                                "required_status_checks": [{"context": "test", "integration_id": 15368}]}},
+            ],
             f"repos/yohi/agent-compass/commits/{head}/check-runs"
             "?per_page=100&page=1": {
                 "total_count": 1,
@@ -2478,6 +2560,20 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             validated = knowledge_batch.validate_batch(plan, base, head, endpoint, authority)
         self.assertTrue(validated["valid"])
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+        rules_url = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1"
+        rules = api.responses[rules_url]
+        api.responses[rules_url] = rules[:1]
+        with self.assertRaisesRegex(ValueError, "github_required_checks_empty"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses[rules_url] = rules
+        checks_url = f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1"
+        original_checks = api.responses[checks_url]
+        for conclusion in ("failure", "cancelled", "skipped", None):
+            api.responses[checks_url] = {"total_count": 1, "check_runs": [
+                {**original_checks["check_runs"][0], "conclusion": conclusion}]}
+            with self.assertRaisesRegex(ValueError, "github_required_checks_pending"):
+                endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses[checks_url] = original_checks
         api.responses["repos/yohi/agent-compass/pulls/71"] = []
         with self.assertRaisesRegex(ValueError, "github_validation_pull_identity"):
             endpoint.validation_snapshot(batch_id, base, head, authority)
