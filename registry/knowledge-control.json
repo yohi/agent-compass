@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "epoch": 3,
-  "writer_authority": "stopped",
-  "pipeline_mode": "manual"
+  "epoch": 4,
+  "writer_authority": "pipeline",
+  "pipeline_mode": "autonomous"
 }
