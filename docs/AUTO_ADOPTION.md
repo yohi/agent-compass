@@ -97,20 +97,25 @@ build checks in trusted master checkout. Never execute candidate code.
 The receipt identifies the bot advisory, policy, exact proposal, decisions
 and model; it does not assert human semantic evidence review.
 
-Runs after successful master advisory, daily 05:57 UTC (14:57 JST), or
-Owner manual dispatch, subject to the live legacy control fence. At most one
+Controlled Auto Adoption is started only by the repository Owner's
+`workflow_dispatch` on `master`, subject to the live `legacy/manual` control
+fence and existing adoption-mode, evidence, and Owner-identity gates. It has
+no scheduled trigger and does not start after an Advisory run; the Owner must
+choose each workflow dispatch separately. The Knowledge Pipeline's scheduled
+operation is separate and does not invoke this legacy workflow. At most one
 preparation per run. Uses the shared `agent-compass-knowledge-writer`
-concurrency group. If registry changed since advice, leave for
-Owner; no automatic repeated LLM review. Only unmodified candidate drafts may be prepared.
+concurrency group. If the registry changed since advice, leave the candidate
+for Owner review; no automatic repeated LLM review. Only unmodified candidate
+drafts may be prepared.
 A previously prepared conservative-policy PR may resume without changing
 its commit, only if the complete tree, original candidate, policy receipt,
 advisory, source and unchanged registry base are reconstructed exactly.
-Resume existing preparations only on explicit Owner workflow_dispatch;
-scheduled/upstream runs skip them to avoid repeated CI/merge attempts.
-Assisted/owner-selected or modified preparations remain manual. Changing the
-mode Variable is not the control-plane stop and does not stop an executing run;
-for an operational stop, commit a higher-epoch `stopped/manual` control, cancel
-active and queued runs, and reconcile their effects as described above.
+Resume existing preparations only on explicit Owner `workflow_dispatch`;
+they are not resumed or retried automatically. Assisted, owner-selected, or
+modified preparations remain manual. Changing the mode Variable is not the
+control-plane stop and does not stop an executing run; for an operational
+stop, commit a higher-epoch `stopped/manual` control, cancel active and queued
+runs, and reconcile their effects as described above.
 
 ## Merge and publication
 

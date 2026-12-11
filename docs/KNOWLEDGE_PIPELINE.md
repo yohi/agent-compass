@@ -133,7 +133,10 @@ ledger transfer and reconciliation proof.
 
 The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
 Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).
-Pages and legacy schedules remain unchanged. The one-hour monitor interval
+The Knowledge Pipeline nightly schedule, Pages, and Portal Health schedules
+are unchanged. The maintenance, advisory and auto-adoption legacy workflows
+are Owner-dispatch only; their former schedules and the advisory-completion
+auto-adoption trigger are removed. The one-hour monitor interval
 and nightly window reduce development/master contention but do not prove
 monitor completion or eliminate stale batches. Existing shared writer
 serialization, CI/receipt/merge checks, event-triggered publication and
@@ -141,6 +144,42 @@ health checks, and next-run recovery remain authoritative. Check active
 batches, live writer state and possible old/new schedule overlap before
 merging; do not replay work or reset quota to compensate for a schedule
 change. CI and publication may still require a later scheduled run.
+
+### Manual legacy recovery order
+
+Removing the legacy schedules does not change the Knowledge Pipeline schedule
+or authorize legacy effects. Do not transition directly from
+`pipeline/assisted` or `pipeline/autonomous` to `legacy/manual`; treat that as
+a rollback and follow [Stop, drain, and reconcile](#stop-drain-and-reconcile)
+and [Separately authorized activation and rollback](#separately-authorized-activation-and-rollback).
+In brief, the Human Owner must explicitly authorize the stop, commit a higher
+epoch `stopped/manual` control, drain active and queued writer runs, wait for
+terminal status, and reconcile effects, reservations, quota, candidate and
+receipt state, merges, publication, and the existing legacy-ledger transfer
+proof. Unknown quota or ambiguous effects remain held, not presumed unused or
+safe to replay. Only after that reconciliation and a separate explicit Owner
+approval may a newer epoch commit `legacy/manual`. If the live control is
+already `legacy/manual` through this approved process, do not repeat the
+transition; still verify the live control and all workflow gates before use.
+Changing Actions Variables alone cannot grant Writer Authority.
+
+When an explicitly authorized recovery needs the legacy path, use the
+repository Owner's `workflow_dispatch` on `master` in this order, waiting for
+each run to finish and inspecting its summary before proceeding:
+
+1. **Maintain knowledge candidates** to refresh observations and prepare
+   candidate proposals.
+2. **Independent adoption advisory**, optionally naming the exact candidate
+   PR, to post advice only.
+3. **Controlled auto adoption** only if the Owner separately authorizes that
+   policy-bounded operation and its existing adoption-mode/evidence gates pass.
+   This step is optional; it is never launched automatically after advisory.
+
+The shared non-cancelling writer lock serializes these runs but does not drain
+writers, reconcile effects, or grant authority; it does not chain or authorize
+them. A failed or ambiguous run requires canonical state/effect reconciliation
+before any retry. Restore or activate another control mode only through a
+separately Owner-approved control transition.
 
 ## Evidence-bound practice extraction
 

@@ -1,7 +1,5 @@
 name: Independent adoption advisory
 on:
-  schedule:
-    - cron: "17 5 * * *"
   workflow_dispatch:
     inputs:
       proposal_pr:

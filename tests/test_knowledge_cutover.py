@@ -1177,6 +1177,24 @@ class KnowledgeCutoverTests(unittest.TestCase):
                 self.assertIn("KNOWLEDGE_CONTROL_ENABLED", text)
                 self.assertIn("GH_TOKEN: ${{ github.token }}", text)
 
+    def test_legacy_writer_workflows_keep_only_owner_dispatch_recovery(self):
+        for filename in ("maintenance.yml", "advisory.yml", "auto-adopt.yml"):
+            with self.subTest(workflow=filename):
+                text = (ROOT / ".github/workflows" / filename).read_text(
+                    encoding="utf-8",
+                )
+                triggers = re.search(
+                    r"(?ms)^on:\n(?P<body>.*?)(?=^permissions:)",
+                    text,
+                )
+                self.assertIsNotNone(triggers, filename)
+                self.assertRegex(triggers.group("body"), r"(?m)^  workflow_dispatch:")
+                self.assertNotRegex(triggers.group("body"), r"(?m)^  (?:schedule|workflow_run):")
+                self.assertIn(
+                    "KNOWLEDGE_CONTROL_TRIGGERING_ACTOR: ${{ github.triggering_actor }}",
+                    text,
+                )
+
     def test_auto_adopt_workflow_passes_upstream_run_identity_for_api_verification(self):
         text = (ROOT / ".github/workflows/auto-adopt.yml").read_text(
             encoding="utf-8",

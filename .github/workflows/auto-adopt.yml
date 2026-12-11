@@ -1,11 +1,5 @@
 name: Controlled auto adoption
 on:
-  workflow_run:
-    workflows: ["Independent adoption advisory"]
-    types: [completed]
-    branches: [master]
-  schedule:
-    - cron: "57 5 * * *"
   workflow_dispatch:
 permissions:
   contents: read

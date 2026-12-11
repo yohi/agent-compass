@@ -5,11 +5,11 @@
 The legacy maintenance workflow is one of several serialized knowledge
 writers. In addition to the free-tier/key checks below, each GitHub write and
 Gemini inference is fenced by the exact live `registry/knowledge-control.json`
-on master, with pre/post checks. The checked-in control is `stopped/manual`
-(epoch 1), so the current gated implementation denies maintenance effects.
+on master, with pre/post checks. The live autonomous pipeline authority does
+not authorize this legacy writer; legacy effects remain denied unless an
+Owner-approved control transition explicitly restores `legacy/manual`.
 Changing `GEMINI_FREE_TIER_CONFIRMED` or another Actions Variable alone cannot
-enable or restore a writer. Do not enable or activate live operations as part
-of Task 9. See [the cutover runbook](KNOWLEDGE_PIPELINE.md).
+enable or restore a writer. See [the cutover runbook](KNOWLEDGE_PIPELINE.md).
 
 ## Enablement (owner only)
 
@@ -23,8 +23,9 @@ of Task 9. See [the cutover runbook](KNOWLEDGE_PIPELINE.md).
    if acceptable. This setting also allows approvals at the GitHub level;
    the workflow never approves PRs. If policy disallows it, leave it disabled:
    archived candidates remain durable, PR creation is blocked.
-5. Run Maintain knowledge candidates manually on master. Scheduled runs use
-   03:47 UTC (12:47 JST); provider quotas use Pacific calendar days.
+5. Run Maintain knowledge candidates manually on master. The legacy workflow
+   has no scheduled trigger; use Owner dispatch only for an explicitly
+   authorized legacy recovery. Provider quotas use Pacific calendar days.
 
 ## Design
 

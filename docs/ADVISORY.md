@@ -23,15 +23,15 @@ intend to use. Never paste keys into issues or workflow inputs.
 
 | Secret | Required variable (true) | Scope |
 | --- | --- | --- |
-| OPENROUTER_API_KEY | OPENROUTER_FREE_TIER_CONFIRMED | Free model only, scheduled/manual |
-| GROQ_API_KEY | GROQ_FREE_TIER_CONFIRMED | Free-tier account only, scheduled/manual |
+| OPENROUTER_API_KEY | OPENROUTER_FREE_TIER_CONFIRMED | Free model only, Owner dispatch |
+| GROQ_API_KEY | GROQ_FREE_TIER_CONFIRMED | Free-tier account only, Owner dispatch |
 | NVIDIA_API_KEY | NVIDIA_FREE_TIER_CONFIRMED | Free prototype access, manual only |
 
 Set ADVISORY_ENABLED=true to enable the workflow. NVIDIA additionally
 requires NVIDIA_PROTOTYPE_USE_CONFIRMED=true, only for authorized development
 and testing. NVIDIA hosted free endpoints are for prototyping, not a
-production-service entitlement; unattended scheduled runs deliberately skip
-NVIDIA. Verify the actual account, terms, billing settings and endpoint
+production-service entitlement; its route remains manual-only. Verify the
+actual account, terms, billing settings and endpoint
 before enabling any provider. These flags are owner attestations, not
 provider billing attestation. Disable a provider if its terms or pricing
 change. Use dedicated unbilled/free-tier keys and do not attach paid fallback.
@@ -67,8 +67,10 @@ Official references (inspected 2026-11-27):
 
 Actions → Independent adoption advisory → Run workflow on master.
 Optionally specify a candidate PR number; blank scans eligible open drafts.
-Scheduled UTC 05:17 (JST 14:17) uses OpenRouter/Groq only. No API call or
-ledger write if disabled or no confirmed provider. Only untouched bot-owned
+The legacy workflow has no scheduled or advisory-completion trigger; use
+Owner dispatch only for an explicitly authorized legacy recovery. OpenRouter
+and Groq are the supported free routes. No API call or ledger write if disabled
+or no confirmed provider. Only untouched bot-owned
 candidate PRs are eligible. Never check out or execute PR-controlled code.
 
 The separate advisory issue holds a durable UTC daily/monthly reservation
