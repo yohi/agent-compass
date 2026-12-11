@@ -9,9 +9,55 @@ let changelogFilter = "all";
 let changelogEntries = [];
 let changelogStatus = "verifying";
 const CHANGELOG_TIMEZONE_KEY = "agent-compass-timezone";
+const CHANGELOG_THEME_KEY = "agent-compass-theme";
 let changelogTimezone = readChangelogTimezone();
+let changelogTheme = readChangelogTheme();
 
 const changelogText = (ja, en) => changelogLanguage === "ja" ? ja : en;
+function readChangelogTheme() {
+  try {
+    const value = localStorage.getItem(CHANGELOG_THEME_KEY);
+    return value === "light" || value === "dark" ? value : null;
+  } catch {
+    return null;
+  }
+}
+function systemChangelogTheme() {
+  try {
+    return matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  } catch {
+    return "light";
+  }
+}
+function activeChangelogTheme() {
+  return changelogTheme || systemChangelogTheme();
+}
+function applyChangelogTheme(theme) {
+  if (theme) document.documentElement.dataset.theme = theme;
+  else delete document.documentElement.dataset.theme;
+}
+function renderChangelogThemeControl() {
+  const dark = activeChangelogTheme() === "dark";
+  const button = changelogElement("theme-toggle");
+  button.type = "button";
+  button.textContent = changelogText(dark ? "ライト" : "ダーク", dark ? "Light" : "Dark");
+  button.setAttribute("aria-label", dark
+    ? changelogText("ライトモードに切り替え", "Switch to light mode")
+    : changelogText("ダークモードに切り替え", "Switch to dark mode"));
+}
+function watchSystemChangelogTheme() {
+  try {
+    const query = matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (!changelogTheme) renderChangelogThemeControl();
+    };
+    if (typeof query.addEventListener === "function") {
+      query.addEventListener("change", onChange);
+    }
+  } catch {
+    // System theme observation is optional; the explicit toggle remains available.
+  }
+}
 function readChangelogTimezone() {
   try {
     return localStorage.getItem(CHANGELOG_TIMEZONE_KEY) === "JST" ? "JST" : "UTC";
@@ -41,11 +87,9 @@ function formatKnowledgeDate(value) {
 function renderTimezoneControl() {
   const button = changelogElement("timezone-toggle");
   button.type = "button";
-  button.textContent = changelogTimezone;
-  button.setAttribute("aria-label", changelogTimezone === "UTC"
-    ? changelogText("JSTに切り替え", "Switch to JST")
-    : changelogText("UTCに切り替え", "Switch to UTC"));
-  button.setAttribute("aria-pressed", String(changelogTimezone === "JST"));
+  button.setAttribute("role", "switch");
+  button.setAttribute("aria-label", changelogText("JSTで表示", "Display in JST"));
+  button.setAttribute("aria-checked", String(changelogTimezone === "JST"));
 }
 
 const changelogEl = (tag, text, className) => {
@@ -252,6 +296,7 @@ function renderChangelog() {
   document.documentElement.lang = changelogLanguage;
   changelogElement("language").type = "button";
   changelogElement("language").textContent = changelogLanguage === "ja" ? "EN" : "日本語";
+  renderChangelogThemeControl();
   renderTimezoneControl();
   const status = changelogElement("changelog-status");
   const labels = {
@@ -307,6 +352,16 @@ changelogElement("language").addEventListener("click", () => {
   changelogLanguage = changelogLanguage === "ja" ? "en" : "ja";
   renderChangelog();
 });
+changelogElement("theme-toggle").addEventListener("click", () => {
+  changelogTheme = activeChangelogTheme() === "dark" ? "light" : "dark";
+  applyChangelogTheme(changelogTheme);
+  try {
+    localStorage.setItem(CHANGELOG_THEME_KEY, changelogTheme);
+  } catch {
+    // This page can still switch modes when browser storage is unavailable.
+  }
+  renderChangelogThemeControl();
+});
 changelogElement("timezone-toggle").addEventListener("click", () => {
   changelogTimezone = changelogTimezone === "UTC" ? "JST" : "UTC";
   try {
@@ -316,6 +371,8 @@ changelogElement("timezone-toggle").addEventListener("click", () => {
   }
   renderChangelog();
 });
+applyChangelogTheme(changelogTheme);
+watchSystemChangelogTheme();
 for (const [filter, id] of [
   ["all", "filter-all"],
   ["knowledge", "filter-knowledge"],

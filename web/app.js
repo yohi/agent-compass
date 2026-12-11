@@ -4,7 +4,45 @@ let data, lang="ja", bundle=null, serial=0;
 const tr=(ja,en)=>lang==="ja"?ja:en;
 const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;};
 const TIMEZONE_KEY="agent-compass-timezone";
+const THEME_KEY="agent-compass-theme";
 let timezone=readTimezone();
+let selectedTheme=readTheme();
+function readTheme(){
+  try{
+    const value=localStorage.getItem(THEME_KEY);
+    return value==="light"||value==="dark"?value:null;
+  }catch{return null;}
+}
+function systemTheme(){
+  try{return matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}
+  catch{return "light";}
+}
+function activeTheme(){return selectedTheme||systemTheme();}
+function applyTheme(theme){
+  if(theme)document.documentElement.dataset.theme=theme;
+  else delete document.documentElement.dataset.theme;
+}
+function renderThemeControl(){
+  const dark=activeTheme()==="dark",button=$("theme-toggle");
+  button.type="button";
+  button.textContent=tr(dark?"ライト":"ダーク",dark?"Light":"Dark");
+  button.setAttribute("aria-label",dark
+    ?tr("ライトモードに切り替え","Switch to light mode")
+    :tr("ダークモードに切り替え","Switch to dark mode"));
+}
+function watchSystemTheme(){
+  try{
+    const query=matchMedia("(prefers-color-scheme: dark)");
+    const onChange=()=>{if(!selectedTheme)renderThemeControl();};
+    if(typeof query.addEventListener==="function")query.addEventListener("change",onChange);
+  }catch{}
+}
+function toggleTheme(){
+  selectedTheme=activeTheme()==="dark"?"light":"dark";
+  applyTheme(selectedTheme);
+  try{localStorage.setItem(THEME_KEY,selectedTheme);}catch{}
+  renderThemeControl();
+}
 function readTimezone(){
   try{return localStorage.getItem(TIMEZONE_KEY)==="JST"?"JST":"UTC";}
   catch{return "UTC";}
@@ -23,11 +61,9 @@ function formatKnowledgeTimestamp(value){
 function renderTimezoneControl(){
   $("knowledge-updated-label").textContent=tr("ナレッジ更新","Knowledge updated")+" ("+timezone+")";
   const button=$("timezone-toggle");
-  button.textContent=timezone;
-  button.setAttribute("aria-label",timezone==="UTC"
-    ?tr("JSTに切り替え","Switch to JST")
-    :tr("UTCに切り替え","Switch to UTC"));
-  button.setAttribute("aria-pressed",String(timezone==="JST"));
+  button.setAttribute("role","switch");
+  button.setAttribute("aria-label",tr("JSTで表示","Display in JST"));
+  button.setAttribute("aria-checked",String(timezone==="JST"));
 }
 function renderKnowledgeTimestamp(){
   $("knowledge-updated").textContent=data.last_knowledge_update
@@ -58,12 +94,13 @@ const targetMap=()=>new Map(data.targets.map(t=>[t.id,t]));
 const sourceMap=()=>new Map(data.sources.map(s=>[s.id,s]));
 function card(p){
   const t=targetMap().get(p.target), s=sourceMap(), n=el("article",undefined,"practice");
-  const meta=el("div",undefined,"meta");meta.append(el("span",p.id),el("span",t.name,"tag"),el("span",p.category),el("span",p.status));n.append(meta);
+  const meta=el("div",undefined,"meta");meta.append(el("span",p.id),el("span",t.name,"tag tag-target"),el("span",p.category,"tag tag-category"),el("span",p.status,"tag tag-status"));n.append(meta);
   n.append(el("p",p[lang],"rule-text"));
   const scope=el("p",p.scope,"scope");scope.lang="en";n.append(scope);
   n.append(el("p",tr("確認日：","Reviewed: ")+p.reviewed,"scope"));
   const evaluation=el("p",tr("ローカル実測：","Local eval: "),"scope");
-  evaluation.append(el("span",p.local_eval,"tag"));n.append(evaluation);
+  const evaluationLabel=p.local_eval==="not_verified"&&lang==="ja"?"未検証":p.local_eval;
+  evaluation.append(el("span",evaluationLabel,"tag tag-evaluation"));n.append(evaluation);
   const evidence=el("div",undefined,"evidence");
   p.evidence.forEach(id=>evidence.append(link(s.get(id).publisher+" · "+id,s.get(id).url)));
   n.append(evidence);return n;
@@ -214,6 +251,7 @@ loadSelection().catch(()=>{
 function render(){
   document.documentElement.lang=lang;$("language").textContent=lang==="ja"?"EN":"日本語";
   for(const n of document.querySelectorAll("[data-ja][data-en]"))n.textContent=n.dataset[lang];
+  renderThemeControl();
   renderTimezoneControl();
   selectionOptions();renderSelectionState();
   if(!data)return;
@@ -235,6 +273,10 @@ function render(){
 }
 $("language").addEventListener("click",()=>{lang=lang==="ja"?"en":"ja";render();});
 $("timezone-toggle").addEventListener("click",toggleTimezone);
+applyTheme(selectedTheme);
+renderThemeControl();
+watchSystemTheme();
+$("theme-toggle").addEventListener("click",toggleTheme);
 renderTimezoneControl();
 $("query").addEventListener("input",()=>{if(data)list();});
 for(const id of ["kind","target","category","practice-status"])$(id).addEventListener("change",()=>{if(data){if(id==="kind")filters();list();}});

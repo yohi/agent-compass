@@ -9,6 +9,14 @@ const hasScript = fs.existsSync(scriptPath);
 test("the dedicated changelog client is present", () => {
   assert.ok(hasScript, "web/changelog.js must be built with the portal");
 });
+test("changelog theme control and shared stylesheet expose accessible light and dark modes", () => {
+  const html = fs.readFileSync(path.resolve(__dirname, "../web/changelog.html"), "utf8");
+  assert.match(html, /<button id="theme-toggle" type="button" aria-label="ダークモードに切り替え">ダーク<\/button>/);
+  assert.doesNotMatch(html, /<button id="theme-toggle"[^>]*aria-pressed/);
+  assert.match(html, /<button id="timezone-toggle"[^>]*role="switch"/);
+  assert.match(html, /<button id="timezone-toggle"[^>]*aria-label="JSTで表示"[^>]*aria-checked="false"/);
+  assert.match(html, /<link[^>]+href="\.\/style\.css"/);
+});
 
 if (hasScript) {
   const repo = "https://github.com/yohi/agent-compass";
@@ -146,14 +154,18 @@ if (hasScript) {
     defer = false,
     loadScript = null,
     storedTimezone = null,
+    storedTheme = null,
+    storageThrows = false,
+    systemDark = false,
   } = {}) {
     const nodes = new Map();
     for (const id of [
       "language", "filter-all", "filter-knowledge", "filter-software",
-      "changelog-status", "changelog-list", "timezone-toggle",
+      "changelog-status", "changelog-list", "timezone-toggle", "theme-toggle",
     ]) {
       nodes.set(id, new Element(
-        id.startsWith("filter-") || id === "language" || id === "timezone-toggle"
+        id.startsWith("filter-") || id === "language"
+          || id === "timezone-toggle" || id === "theme-toggle"
           ? "button"
           : "div",
       ));
@@ -173,7 +185,16 @@ if (hasScript) {
     };
     let deferred = null;
     const storage = new Map();
+    const mediaQuery = {matches: systemDark, handlers: {}};
+    mediaQuery.addEventListener = (event, handler) => {
+      mediaQuery.handlers[event] = handler;
+    };
+    const setSystemDark = value => {
+      mediaQuery.matches = value;
+      mediaQuery.handlers.change?.({matches: value});
+    };
     if (storedTimezone !== null) storage.set("agent-compass-timezone", storedTimezone);
+    if (storedTheme !== null) storage.set("agent-compass-theme", storedTheme);
     const previous = new Map();
     const appPath = scriptPath;
     const scriptLoader = loadScript ?? (() => require(appPath));
@@ -192,15 +213,22 @@ if (hasScript) {
         getElementById: id => nodes.get(id) || new Element(),
         createElement: tag => new Element(tag),
         createTextNode: textNode,
-        documentElement: {lang: "en"},
+        documentElement: {lang: "en", dataset: {}},
         querySelector: () => null,
         querySelectorAll: () => [],
       },
       fetch,
       crypto: webcrypto,
+      matchMedia: () => mediaQuery,
       localStorage: {
-        getItem: key => storage.get(key) ?? null,
-        setItem: (key, value) => storage.set(key, value),
+        getItem: key => {
+          if (storageThrows) throw new Error("storage unavailable");
+          return storage.get(key) ?? null;
+        },
+        setItem: (key, value) => {
+          if (storageThrows) throw new Error("storage unavailable");
+          storage.set(key, value);
+        },
       },
     };
     async function cleanup() {
@@ -239,6 +267,7 @@ if (hasScript) {
         nodes,
         storage,
         cleanup,
+        setSystemDark,
         ready: () => deferred !== null,
         resolve: () => deferred?.(binary(raw)),
       };
@@ -259,11 +288,19 @@ if (hasScript) {
       const list = h.nodes.get("changelog-list");
       await until(() => list.children.length === 3);
       assert.match(list.children[0].textContent, /2026-12-04 18:00 UTC/);
-      h.nodes.get("timezone-toggle").click();
+      const timezone = h.nodes.get("timezone-toggle");
+      assert.equal(timezone.getAttribute("role"), "switch");
+      assert.equal(timezone.getAttribute("aria-checked"), "false");
+      assert.equal(timezone.getAttribute("aria-label"), "Display in JST");
+      timezone.click();
       assert.equal(h.storage.get("agent-compass-timezone"), "JST");
+      assert.equal(timezone.getAttribute("aria-checked"), "true");
+      assert.equal(timezone.getAttribute("aria-label"), "Display in JST");
       assert.match(list.children[0].textContent, /2026-12-05 03:00 JST/);
       assert.match(list.children[1].textContent, /2026-12-03 21:00 JST/);
       assert.match(list.children[2].textContent, /Unreleased/);
+      h.nodes.get("language").click();
+      assert.equal(timezone.getAttribute("aria-label"), "JSTで表示");
     } finally {
       await h.cleanup();
     }
@@ -272,6 +309,7 @@ if (hasScript) {
     try {
       const list = saved.nodes.get("changelog-list");
       await until(() => list.children.length === 3);
+      assert.equal(saved.nodes.get("timezone-toggle").getAttribute("aria-checked"), "true");
       assert.match(list.children[0].textContent, /2026-12-05 03:00 JST/);
       assert.ok(list.children[0].textContent.includes("New practice"));
       assert.ok(list.children[1].textContent.includes("Source inspection"));
@@ -283,9 +321,80 @@ if (hasScript) {
     try {
       const list = invalid.nodes.get("changelog-list");
       await until(() => list.children.length === 3);
+      assert.equal(invalid.nodes.get("timezone-toggle").getAttribute("aria-checked"), "false");
       assert.match(list.children[0].textContent, /2026-12-04 18:00 UTC/);
     } finally {
       await invalid.cleanup();
+    }
+  });
+
+  test("changelog restores saved theme and toggles with storage fallback", async () => {
+    const dark = await harness({storedTheme: "dark"});
+    try {
+      const button = dark.nodes.get("theme-toggle");
+      assert.equal(globalThis.document.documentElement.dataset.theme, "dark");
+      assert.equal(button.type, "button");
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      assert.equal(button.getAttribute("aria-label"), "Switch to light mode");
+      assert.equal(button.textContent, "Light");
+      button.click();
+      assert.equal(globalThis.document.documentElement.dataset.theme, "light");
+      assert.equal(dark.storage.get("agent-compass-theme"), "light");
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      assert.equal(button.getAttribute("aria-label"), "Switch to dark mode");
+      dark.nodes.get("language").click();
+      assert.equal(button.getAttribute("aria-label"), "ダークモードに切り替え");
+    } finally {
+      await dark.cleanup();
+    }
+
+    const unavailable = await harness({storageThrows: true});
+    try {
+      assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
+      unavailable.nodes.get("theme-toggle").click();
+      assert.equal(globalThis.document.documentElement.dataset.theme, "dark");
+    } finally {
+      await unavailable.cleanup();
+    }
+
+    const invalid = await harness({storedTheme: "sepia"});
+    try {
+      assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
+      assert.equal(invalid.nodes.get("theme-toggle").getAttribute("aria-pressed"), null);
+      assert.equal(invalid.nodes.get("theme-toggle").getAttribute("aria-label"), "Switch to dark mode");
+    } finally {
+      await invalid.cleanup();
+    }
+
+    const systemDark = await harness({systemDark: true});
+    try {
+      assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
+      assert.equal(systemDark.nodes.get("theme-toggle").getAttribute("aria-pressed"), null);
+      assert.equal(
+        systemDark.nodes.get("theme-toggle").getAttribute("aria-label"),
+        "Switch to light mode",
+      );
+    } finally {
+      await systemDark.cleanup();
+    }
+  });
+
+  test("changelog theme control tracks live system changes until the user chooses a theme", async () => {
+    const h = await harness();
+    try {
+      const button = h.nodes.get("theme-toggle");
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      h.setSystemDark(true);
+      assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      assert.equal(button.getAttribute("aria-label"), "Switch to light mode");
+      button.click();
+      assert.equal(globalThis.document.documentElement.dataset.theme, "light");
+      h.setSystemDark(false);
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      assert.equal(button.getAttribute("aria-label"), "Switch to dark mode");
+    } finally {
+      await h.cleanup();
     }
   });
 

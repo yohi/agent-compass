@@ -15,6 +15,7 @@
   <a class="brand" href="./"><span class="mark" aria-hidden="true">✳</span> Agent Compass</a>
   <nav aria-label="Sections"><a href="#library" data-ja="ナレッジ" data-en="Library">ナレッジ</a><a href="#compare" data-ja="比較" data-en="Compare">比較</a><a href="#model-selection" data-ja="モデル選択" data-en="Model selection">モデル選択</a><a href="#generator">Generator</a><a href="#auditor">Auditor</a><a href="#sources" data-ja="根拠" data-en="Sources">根拠</a><a href="./changelog.html" data-ja="変更履歴" data-en="Changelog">変更履歴</a></nav>
   <button id="language" type="button" aria-label="Switch language">EN</button>
+  <button id="theme-toggle" type="button" aria-label="ダークモードに切り替え">ダーク</button>
 </div></header>
 <main class="shell">
   <section class="hero">
@@ -33,7 +34,7 @@
       <a href="./changelog.html" data-ja="変更履歴を見る" data-en="Read the changelog">変更履歴を見る</a>
     </div>
     <dl class="latest-meta">
-      <div><dt id="knowledge-updated-label">ナレッジ更新（UTC）</dt><dd><span id="knowledge-updated">—</span> <button id="timezone-toggle" type="button" aria-label="JSTに切り替え" aria-pressed="false">UTC</button></dd></div>
+      <div><dt id="knowledge-updated-label">ナレッジ更新（UTC）</dt><dd><span id="knowledge-updated">—</span> <button id="timezone-toggle" class="timezone-switch" type="button" role="switch" aria-label="JSTで表示" aria-checked="false"><span>UTC</span><span>JST</span></button></dd></div>
       <div><dt data-ja="ソフトウェア" data-en="Software">ソフトウェア</dt><dd id="software-version">—</dd></div>
     </dl>
     <details class="snapshot-details">

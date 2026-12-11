@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ class SiteTests(unittest.TestCase):
             encoding="utf-8",
         )
         light, dark = stylesheet.split(
-            "@media(prefers-color-scheme:dark){:root{",
+            '@media(prefers-color-scheme:dark){:root:not([data-theme]){',
             maxsplit=1,
         )
 
@@ -41,6 +42,36 @@ class SiteTests(unittest.TestCase):
         self.assertIn("--accent:#a51f35", light)
         self.assertIn("--bg:#12090b", dark)
         self.assertIn("--accent:#ff6b7a", dark)
+
+    def test_semantic_badge_roles_have_distinct_theme_aware_colors(self):
+        stylesheet = (build_site.ROOT / "web" / "style.css").read_text(
+            encoding="utf-8",
+        )
+        light_match = re.search(r":root\{([^{}]*)\}", stylesheet)
+        dark_match = re.search(r':root\[data-theme="dark"\]\{([^{}]*)\}', stylesheet)
+        self.assertIsNotNone(light_match)
+        self.assertIsNotNone(dark_match)
+        light = dict(re.findall(r"(--[\w-]+):([^;}]*)", light_match.group(1)))
+        dark = dict(re.findall(r"(--[\w-]+):([^;}]*)", dark_match.group(1)))
+        roles = ("target", "category", "status", "evaluation")
+        all_tokens_present = True
+
+        for role in roles:
+            with self.subTest(role=role):
+                self.assertIn(".tag-" + role + "{", stylesheet)
+                background = "--badge-" + role + "-bg"
+                foreground = "--badge-" + role + "-ink"
+                for token in (background, foreground):
+                    all_tokens_present &= token in light and token in dark
+                    self.assertIn(token, light)
+                    self.assertIn(token, dark)
+
+        if all_tokens_present:
+            for role in roles:
+                background = "--badge-" + role + "-bg"
+                self.assertNotEqual(light[background], dark[background])
+            light_backgrounds = [light["--badge-" + role + "-bg"] for role in roles]
+            self.assertEqual(len(set(light_backgrounds)), len(roles))
 
     def test_site_build_cli_honors_pinned_utc_date(self):
         with tempfile.TemporaryDirectory() as tmp:
