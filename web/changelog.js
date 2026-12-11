@@ -54,8 +54,6 @@ function watchSystemChangelogTheme() {
     };
     if (typeof query.addEventListener === "function") {
       query.addEventListener("change", onChange);
-    } else if (typeof query.addListener === "function") {
-      query.addListener(onChange);
     }
   } catch {
     // System theme observation is optional; the explicit toggle remains available.

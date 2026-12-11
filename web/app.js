@@ -36,7 +36,6 @@ function watchSystemTheme(){
     const query=matchMedia("(prefers-color-scheme: dark)");
     const onChange=()=>{if(!selectedTheme)renderThemeControl();};
     if(typeof query.addEventListener==="function")query.addEventListener("change",onChange);
-    else if(typeof query.addListener==="function")query.addListener(onChange);
   }catch{}
 }
 function toggleTheme(){

@@ -85,8 +85,8 @@ function harness(selectionPayload=selection, storedTimezone=null, registryPayloa
     matchMedia:()=>mediaQuery,
     fetch:url=>pending[url].promise,
     localStorage:{
-      getItem:key=>{if(storageThrows)throw Error("storage unavailable");return storage.get(key)??null;},
-      setItem:(key,value)=>{if(storageThrows)throw Error("storage unavailable");storage.set(key,value);},
+      getItem:key=>{if(storageThrows){throw new Error("storage unavailable");}return storage.get(key)??null;},
+      setItem:(key,value)=>{if(storageThrows){throw new Error("storage unavailable");}storage.set(key,value);},
     },
     crypto:webcrypto, Date:FixedDate};
   const previous=new Map();
@@ -202,7 +202,7 @@ test("portal theme control and stylesheet support explicit and system palettes",
   assert.match(css,/color-scheme:\s*light/);
   assert.match(css,/color-scheme:\s*dark/);
   for(const role of ["target","category","status","evaluation"]){
-    assert.match(css,new RegExp("\\.tag-"+role+"\\{"));
+    assert.match(css,new RegExp(String.raw`\.tag-${role}\{`));
     assert.match(css,new RegExp("--badge-"+role+"-bg"));
     assert.match(css,new RegExp("--badge-"+role+"-ink"));
   }
