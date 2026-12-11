@@ -1,7 +1,5 @@
 name: Maintain knowledge candidates
 on:
-  schedule:
-    - cron: "47 3 * * *"
   workflow_dispatch:
 permissions:
   contents: read

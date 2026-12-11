@@ -133,7 +133,10 @@ ledger transfer and reconciliation proof.
 
 The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
 Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).
-Pages and legacy schedules remain unchanged. The one-hour monitor interval
+The Knowledge Pipeline nightly schedule, Pages, and Portal Health schedules
+are unchanged. The maintenance, advisory and auto-adoption legacy workflows
+are Owner-dispatch only; their former schedules and the advisory-completion
+auto-adoption trigger are removed. The one-hour monitor interval
 and nightly window reduce development/master contention but do not prove
 monitor completion or eliminate stale batches. Existing shared writer
 serialization, CI/receipt/merge checks, event-triggered publication and
@@ -141,6 +144,32 @@ health checks, and next-run recovery remain authoritative. Check active
 batches, live writer state and possible old/new schedule overlap before
 merging; do not replay work or reset quota to compensate for a schedule
 change. CI and publication may still require a later scheduled run.
+
+### Manual legacy recovery order
+
+Removing the legacy schedules does not change the Knowledge Pipeline schedule
+or authorize legacy effects. A dispatch alone cannot restore legacy authority:
+the repository Owner must first approve and commit a new control epoch with
+`legacy/manual`, and each workflow's existing provider, evidence and mode
+gates must independently pass. Do not change Actions Variables as a substitute
+for that control transition.
+
+When an explicitly authorized recovery needs the legacy path, use the
+repository Owner's `workflow_dispatch` on `master` in this order, waiting for
+each run to finish and inspecting its summary before proceeding:
+
+1. **Maintain knowledge candidates** to refresh observations and prepare
+   candidate proposals.
+2. **Independent adoption advisory**, optionally naming the exact candidate
+   PR, to post advice only.
+3. **Controlled auto adoption** only if the Owner separately authorizes that
+   policy-bounded operation and its existing adoption-mode/evidence gates pass.
+   This step is optional; it is never launched automatically after advisory.
+
+The shared non-cancelling writer lock serializes these runs but does not chain
+or authorize them. A failed or ambiguous run requires canonical state/effect
+reconciliation before any retry. Restore or activate another control mode only
+through a separately Owner-approved control transition.
 
 ## Evidence-bound practice extraction
 
