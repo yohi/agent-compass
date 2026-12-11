@@ -44,7 +44,6 @@ function renderChangelogThemeControl() {
   button.setAttribute("aria-label", dark
     ? changelogText("ライトモードに切り替え", "Switch to light mode")
     : changelogText("ダークモードに切り替え", "Switch to dark mode"));
-  button.setAttribute("aria-pressed", String(dark));
 }
 function watchSystemChangelogTheme() {
   try {
@@ -89,7 +88,7 @@ function renderTimezoneControl() {
   const button = changelogElement("timezone-toggle");
   button.type = "button";
   button.setAttribute("role", "switch");
-  button.setAttribute("aria-label", changelogText("表示タイムゾーン", "Display time zone"));
+  button.setAttribute("aria-label", changelogText("JSTで表示", "Display in JST"));
   button.setAttribute("aria-checked", String(changelogTimezone === "JST"));
 }
 

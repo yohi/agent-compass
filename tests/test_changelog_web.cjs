@@ -11,8 +11,10 @@ test("the dedicated changelog client is present", () => {
 });
 test("changelog theme control and shared stylesheet expose accessible light and dark modes", () => {
   const html = fs.readFileSync(path.resolve(__dirname, "../web/changelog.html"), "utf8");
-  assert.match(html, /<button id="theme-toggle" type="button"/);
+  assert.match(html, /<button id="theme-toggle" type="button" aria-label="ダークモードに切り替え">ダーク<\/button>/);
+  assert.doesNotMatch(html, /<button id="theme-toggle"[^>]*aria-pressed/);
   assert.match(html, /<button id="timezone-toggle"[^>]*role="switch"/);
+  assert.match(html, /<button id="timezone-toggle"[^>]*aria-label="JSTで表示"[^>]*aria-checked="false"/);
   assert.match(html, /<link[^>]+href="\.\/style\.css"/);
 });
 
@@ -289,15 +291,16 @@ if (hasScript) {
       const timezone = h.nodes.get("timezone-toggle");
       assert.equal(timezone.getAttribute("role"), "switch");
       assert.equal(timezone.getAttribute("aria-checked"), "false");
-      assert.equal(timezone.getAttribute("aria-label"), "Display time zone");
+      assert.equal(timezone.getAttribute("aria-label"), "Display in JST");
       timezone.click();
       assert.equal(h.storage.get("agent-compass-timezone"), "JST");
       assert.equal(timezone.getAttribute("aria-checked"), "true");
+      assert.equal(timezone.getAttribute("aria-label"), "Display in JST");
       assert.match(list.children[0].textContent, /2026-12-05 03:00 JST/);
       assert.match(list.children[1].textContent, /2026-12-03 21:00 JST/);
       assert.match(list.children[2].textContent, /Unreleased/);
       h.nodes.get("language").click();
-      assert.equal(timezone.getAttribute("aria-label"), "表示タイムゾーン");
+      assert.equal(timezone.getAttribute("aria-label"), "JSTで表示");
     } finally {
       await h.cleanup();
     }
@@ -331,12 +334,16 @@ if (hasScript) {
       const button = dark.nodes.get("theme-toggle");
       assert.equal(globalThis.document.documentElement.dataset.theme, "dark");
       assert.equal(button.type, "button");
-      assert.equal(button.getAttribute("aria-pressed"), "true");
+      assert.equal(button.getAttribute("aria-pressed"), null);
       assert.equal(button.getAttribute("aria-label"), "Switch to light mode");
+      assert.equal(button.textContent, "Light");
       button.click();
       assert.equal(globalThis.document.documentElement.dataset.theme, "light");
       assert.equal(dark.storage.get("agent-compass-theme"), "light");
-      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.equal(button.getAttribute("aria-pressed"), null);
+      assert.equal(button.getAttribute("aria-label"), "Switch to dark mode");
+      dark.nodes.get("language").click();
+      assert.equal(button.getAttribute("aria-label"), "ダークモードに切り替え");
     } finally {
       await dark.cleanup();
     }
@@ -353,7 +360,8 @@ if (hasScript) {
     const invalid = await harness({storedTheme: "sepia"});
     try {
       assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
-      assert.equal(invalid.nodes.get("theme-toggle").getAttribute("aria-pressed"), "false");
+      assert.equal(invalid.nodes.get("theme-toggle").getAttribute("aria-pressed"), null);
+      assert.equal(invalid.nodes.get("theme-toggle").getAttribute("aria-label"), "Switch to dark mode");
     } finally {
       await invalid.cleanup();
     }
@@ -361,7 +369,7 @@ if (hasScript) {
     const systemDark = await harness({systemDark: true});
     try {
       assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
-      assert.equal(systemDark.nodes.get("theme-toggle").getAttribute("aria-pressed"), "true");
+      assert.equal(systemDark.nodes.get("theme-toggle").getAttribute("aria-pressed"), null);
       assert.equal(
         systemDark.nodes.get("theme-toggle").getAttribute("aria-label"),
         "Switch to light mode",
@@ -375,15 +383,15 @@ if (hasScript) {
     const h = await harness();
     try {
       const button = h.nodes.get("theme-toggle");
-      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.equal(button.getAttribute("aria-pressed"), null);
       h.setSystemDark(true);
       assert.equal(globalThis.document.documentElement.dataset.theme, undefined);
-      assert.equal(button.getAttribute("aria-pressed"), "true");
+      assert.equal(button.getAttribute("aria-pressed"), null);
       assert.equal(button.getAttribute("aria-label"), "Switch to light mode");
       button.click();
       assert.equal(globalThis.document.documentElement.dataset.theme, "light");
       h.setSystemDark(false);
-      assert.equal(button.getAttribute("aria-pressed"), "false");
+      assert.equal(button.getAttribute("aria-pressed"), null);
       assert.equal(button.getAttribute("aria-label"), "Switch to dark mode");
     } finally {
       await h.cleanup();

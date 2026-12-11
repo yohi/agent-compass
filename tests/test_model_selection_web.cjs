@@ -123,7 +123,7 @@ test("overview reflects saved timezone and theme before registry fetch completes
   try{
     assert.equal(h.get("timezone-toggle").getAttribute("role"),"switch");
     assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"true");
-    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"表示タイムゾーン");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"JSTで表示");
     assert.equal(h.get("knowledge-updated-label").textContent,"ナレッジ更新 (JST)");
     assert.equal(h.get("knowledge-updated").textContent,"—");
   }finally{
@@ -133,8 +133,11 @@ test("overview reflects saved timezone and theme before registry fetch completes
   try{
     assert.equal(globalThis.document.documentElement.dataset.theme,"dark");
     assert.equal(dark.get("theme-toggle").type,"button");
-    assert.equal(dark.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    assert.equal(dark.get("theme-toggle").getAttribute("aria-pressed"),null);
     assert.equal(dark.get("theme-toggle").getAttribute("aria-label"),"ライトモードに切り替え");
+    assert.equal(dark.get("theme-toggle").textContent,"ライト");
+    dark.get("language").fire("click");
+    assert.equal(dark.get("theme-toggle").getAttribute("aria-label"),"Switch to light mode");
   }finally{
     dark.cleanup();
   }
@@ -146,10 +149,14 @@ test("overview theme toggle persists explicit choice and tolerates unavailable s
     h.get("theme-toggle").fire("click");
     assert.equal(globalThis.document.documentElement.dataset.theme,"dark");
     assert.equal(h.storage.get("agent-compass-theme"),"dark");
-    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),null);
+    assert.equal(h.get("theme-toggle").getAttribute("aria-label"),"ライトモードに切り替え");
     h.get("theme-toggle").fire("click");
     assert.equal(globalThis.document.documentElement.dataset.theme,"light");
     assert.equal(h.storage.get("agent-compass-theme"),"light");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-label"),"ダークモードに切り替え");
+    h.get("language").fire("click");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-label"),"Switch to dark mode");
   }finally{
     h.cleanup();
   }
@@ -166,7 +173,7 @@ test("portal theme control reflects system dark mode without storing an override
   const h=harness(selection,null,normal,{systemDark:true});
   try{
     assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
-    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),"true");
+    assert.equal(h.get("theme-toggle").getAttribute("aria-pressed"),null);
     assert.equal(h.get("theme-toggle").getAttribute("aria-label"),"ライトモードに切り替え");
   }finally{
     h.cleanup();
@@ -176,15 +183,15 @@ test("portal theme control tracks live system changes until the user chooses a t
   const h=harness();
   try{
     const button=h.get("theme-toggle");
-    assert.equal(button.getAttribute("aria-pressed"),"false");
+    assert.equal(button.getAttribute("aria-pressed"),null);
     h.setSystemDark(true);
     assert.equal(globalThis.document.documentElement.dataset.theme,undefined);
-    assert.equal(button.getAttribute("aria-pressed"),"true");
+    assert.equal(button.getAttribute("aria-pressed"),null);
     assert.equal(button.getAttribute("aria-label"),"ライトモードに切り替え");
     button.fire("click");
     assert.equal(globalThis.document.documentElement.dataset.theme,"light");
     h.setSystemDark(false);
-    assert.equal(button.getAttribute("aria-pressed"),"false");
+    assert.equal(button.getAttribute("aria-pressed"),null);
     assert.equal(button.getAttribute("aria-label"),"ダークモードに切り替え");
   }finally{
     h.cleanup();
@@ -194,8 +201,10 @@ test("portal theme control and stylesheet support explicit and system palettes",
   const fs=require("node:fs");
   const html=fs.readFileSync("web/index.html","utf8");
   const css=fs.readFileSync("web/style.css","utf8");
-  assert.match(html,/<button id="theme-toggle" type="button"/);
+  assert.match(html,/<button id="theme-toggle" type="button" aria-label="ダークモードに切り替え">ダーク<\/button>/);
+  assert.doesNotMatch(html,/<button id="theme-toggle"[^>]*aria-pressed/);
   assert.match(html,/<button id="timezone-toggle"[^>]*role="switch"/);
+  assert.match(html,/<button id="timezone-toggle"[^>]*aria-label="JSTで表示"[^>]*aria-checked="false"/);
   assert.match(css,/\[data-theme="light"\]/);
   assert.match(css,/\[data-theme="dark"\]/);
   assert.match(css,/@media\(prefers-color-scheme:dark\)/);
@@ -214,13 +223,14 @@ test("overview timezone defaults to UTC and toggle saves JST",async()=>{
     assert.match(h.get("knowledge-updated").textContent,/2026-12-04 18:00 UTC/);
     assert.equal(h.get("timezone-toggle").getAttribute("role"),"switch");
     assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"false");
-    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"表示タイムゾーン");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"JSTで表示");
     h.get("gen-output").hidden=false;
     h.get("gen-status").textContent="Draft generated";
     h.get("audit-output").append(new Element());
     h.get("timezone-toggle").fire("click");
     assert.match(h.get("knowledge-updated").textContent,/2026-12-05 03:00 JST/);
     assert.equal(h.get("timezone-toggle").getAttribute("aria-checked"),"true");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"JSTで表示");
     assert.equal(h.storage.get("agent-compass-timezone"),"JST");
     assert.equal(h.get("gen-output").hidden,false);
     assert.equal(h.get("gen-status").textContent,"Draft generated");
@@ -278,7 +288,7 @@ test("practice cards localize not_verified and apply role-specific badges",async
     const visitEnglish=node=>{englishNodes.push(node);for(const child of node.children)visitEnglish(child);};
     visitEnglish(englishCard);
     assert.equal(englishNodes.find(node=>(node.className||"").includes("tag-evaluation")).textContent,"not_verified");
-    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"Display time zone");
+    assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"Display in JST");
   }finally{
     h.cleanup();
   }

@@ -29,7 +29,6 @@ function renderThemeControl(){
   button.setAttribute("aria-label",dark
     ?tr("ライトモードに切り替え","Switch to light mode")
     :tr("ダークモードに切り替え","Switch to dark mode"));
-  button.setAttribute("aria-pressed",String(dark));
 }
 function watchSystemTheme(){
   try{
@@ -63,7 +62,7 @@ function renderTimezoneControl(){
   $("knowledge-updated-label").textContent=tr("ナレッジ更新","Knowledge updated")+" ("+timezone+")";
   const button=$("timezone-toggle");
   button.setAttribute("role","switch");
-  button.setAttribute("aria-label",tr("表示タイムゾーン","Display time zone"));
+  button.setAttribute("aria-label",tr("JSTで表示","Display in JST"));
   button.setAttribute("aria-checked",String(timezone==="JST"));
 }
 function renderKnowledgeTimestamp(){
