@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 0,
+  "identity": "bd10dce6014d074c3b920b962ef1ecbd0d71bfcd5998c30f63de9985541c589a",
+  "model": "gemini-3.8-flash",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 8036,
+        "chunk_normalized_line": 230,
+        "quote_length": 55,
+        "quote_sha256": "c0b91acf53e21add699625f62d9d0d07e1333f9d34693044bf191077663fe954"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "integration",
+        "en": "Configure `compatibility.cacheFormat` to `\"anthropic\"` when accessing Claude models via OpenAI-compatible proxies so prompt caching breakpoints are properly emitted.",
+        "evidence": [
+          "opencode-models"
+        ],
+        "ja": "LiteLLMなどのOpenAI互換プロキシ経由でClaudeモデルを利用する際は、プロンプトキャッシュのブレークポイントを適切に付与するために`compatibility.cacheFormat`を`\"anthropic\"`に設定します。",
+        "local_eval": "not_verified",
+        "reason": "OpenCode cannot infer Anthropic cache_control requirements across OpenAI-compatible proxies unless the cache format is explicitly declared.",
+        "scope": "opencode.jsonc > providers > [provider] > models > [model] > compatibility",
+        "status": "candidate",
+        "target": "opencode"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 339,
+        "chunk_normalized_line": 10,
+        "quote_length": 74,
+        "quote_sha256": "f87bb371143e95b38a87ad71cc778e2a38782cfa3e8def9edda1ef04821ffb1f"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Choose models via `/models` in interactive sessions rather than guessing IDs to ensure provider availability and credentials for the current project.",
+        "evidence": [
+          "opencode-models"
+        ],
+        "ja": "対話セッションではモデルIDを手動で推測せず、現在のプロジェクトでプロバイダーが有効化されている`/models`の選択肢から選択します。",
+        "local_eval": "not_verified",
+        "reason": "Model availability depends on project-specific provider configurations, and selecting through the picker avoids resolution errors.",
+        "scope": "interactive session model selection",
+        "status": "candidate",
+        "target": "opencode"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 7413,
+        "chunk_normalized_line": 224,
+        "quote_length": 74,
+        "quote_sha256": "df0fc2b1a0f88fb32bad036cd4f4b410a89daab28e10473d8b6d889369669203"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "reasoning",
+        "en": "Specify `compatibility.reasoningField` when connecting OpenAI-compatible models that stream thinking through custom assistant message fields.",
+        "evidence": [
+          "opencode-models"
+        ],
+        "ja": "独自のアシスタントメッセージフィールドで推論をストリーミングするOpenAI互換モデルを使用する場合は、`compatibility.reasoningField`を設定します。",
+        "local_eval": "not_verified",
+        "reason": "Setting the reasoning field enables OpenCode to read streamed reasoning tokens and re-send reasoning context back to the model during multi-turn chats.",
+        "scope": "opencode.jsonc > providers > [provider] > models > [model] > compatibility > reasoningField",
+        "status": "candidate",
+        "target": "opencode"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "faa89ad219008625580e8a7b3db7554763dbc4136550a9ae54f99591060e86dc",
+  "source_id": "opencode-models",
+  "source_sha256": "968334123ef259d4469a53ef6e4124c48f4f904e3b4d315f0dbfc277e8a39405",
+  "source_url": "https://opencode.ai/docs/models/"
+}
