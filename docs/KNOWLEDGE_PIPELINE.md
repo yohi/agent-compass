@@ -96,6 +96,52 @@ Other historical verdicts, ambiguous effects and partial operations remain
 held for owner disposition. Historical context is attested, not reconstructed
 as current evidence. No stale decision authorizes a batch.
 
+## Curator runtime quota and nightly schedule (#64)
+
+The live pipeline resolves repository Variables
+`KNOWLEDGE_CURATOR_DAILY_LIMIT` and `KNOWLEDGE_CURATOR_MONTHLY_LIMIT`
+from the trusted job environment. Missing/empty values (GitHub expands
+unset Variables to empty strings) use 10 and 300 respectively. Nonempty
+values must be canonical positive ASCII decimal integers: daily 1–30,
+monthly 1–300, daily no greater than monthly. Invalid configuration stops
+the live invocation before building providers or issuing inference. Each
+stage logs the effective limits as `KNOWLEDGE_CURATOR_QUOTA`, without
+credentials. The job environment supplies the same limits to both stages;
+changes affect subsequent jobs, not existing reservations.
+
+These are shared UTC-day/month reservation ceilings across Curator routes,
+including retries and evidence/confirmation calls. Lowering a limit does
+not invalidate existing durable counters: new reservations stop at the
+configured limit while the State reader accepts counters up to the separate
+structural ceilings 30/300. The existing 15-second spacing, per-candidate
+four-attempt cap, blocked routes, reconciliation flags, no refunds/replay,
+Control fence and free-only provider requirements remain unchanged.
+The legacy advisory registry and migration input bounds remain 10/300;
+Operational Advisory has its own independent limits.
+
+No higher quota is enabled by merging this implementation. The Owner must
+separately confirm actual free provider limits and shared account usage
+before setting a higher daily limit (pilot candidate 30/300). Variables
+do not authorize paid routes. Never downgrade to a reader enforcing the
+old structural daily ceiling of 10 while saved counters exceed it, even
+if the Variable is reduced to 10. Stop and drain, preserve all reservations,
+and verify old-reader compatibility of the complete State at the actual
+rollback boundary. A verified natural UTC rollover using the compatible
+reader may bring counters within the old bound; no direct State edits,
+forced rollover or reset. Legacy restoration requires its existing
+ledger transfer and reconciliation proof.
+
+The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
+Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).
+Pages and legacy schedules remain unchanged. The one-hour monitor interval
+and nightly window reduce development/master contention but do not prove
+monitor completion or eliminate stale batches. Existing shared writer
+serialization, CI/receipt/merge checks, event-triggered publication and
+health checks, and next-run recovery remain authoritative. Check active
+batches, live writer state and possible old/new schedule overlap before
+merging; do not replay work or reset quota to compensate for a schedule
+change. CI and publication may still require a later scheduled run.
+
 ## Evidence-bound practice extraction
 
 The maintenance stage can use the existing Gemini free-tier configuration to

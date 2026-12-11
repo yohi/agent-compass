@@ -1270,7 +1270,15 @@ class KnowledgeCutoverTests(unittest.TestCase):
         text = (ROOT / ".github/workflows/knowledge-pipeline.yml").read_text(
             encoding="utf-8",
         )
-        self.assertIn('cron: "47 3 * * *"', text)
+        self.assertIn('cron: "47 18 * * *"', text)
+        for variable in ("KNOWLEDGE_CURATOR_DAILY_LIMIT", "KNOWLEDGE_CURATOR_MONTHLY_LIMIT"):
+            self.assertIn(f"      {variable}: ${{{{ vars.{variable} }}}}", text)
+        monitor = (ROOT / ".github/workflows/monitor.yml").read_text(encoding="utf-8")
+        health = (ROOT / ".github/workflows/portal-health.yml").read_text(encoding="utf-8")
+        self.assertIn('cron: "47 17 * * *"', monitor)
+        self.assertIn('cron: "23 20 * * *"', health)
+        self.assertIn("workflow_run:", health)
+        self.assertIn("workflow_dispatch:", monitor)
         self.assertIn("workflow_dispatch:", text)
         self.assertIn(WRITER_GROUP, text)
         self.assertIn("cancel-in-progress: false", text)

@@ -557,6 +557,83 @@ class KnowledgeStateTests(unittest.TestCase):
             reserve(self.state, "a" * 64, route, self.now + timedelta(seconds=15))
         self.assertEqual(self.state, before)
 
+    def test_curator_runtime_quota_strict_configuration(self):
+        parse = knowledge_state.curator_quota_from_environment
+        daily, monthly = "KNOWLEDGE_CURATOR_DAILY_LIMIT", "KNOWLEDGE_CURATOR_MONTHLY_LIMIT"
+        self.assertEqual(parse({}), (10, 300))
+        self.assertEqual(parse({daily: "", monthly: ""}), (10, 300))
+        self.assertEqual(parse({daily: "30"}), (30, 300))
+        self.assertEqual(parse({daily: "5", monthly: "20"}), (5, 20))
+        for env in (
+            {daily: "0"}, {daily: "31"}, {daily: "030"}, {daily: " 10"},
+            {daily: "10.0"}, {daily: "+10"}, {daily: True}, {daily: None},
+            {daily: "９"}, {monthly: "301"}, {monthly: "9"}, {monthly: "1" * 100},
+        ):
+            with self.subTest(env=env), self.assertRaisesRegex(ValueError, "^curator_quota$"):
+                parse(env)
+
+    def test_curator_runtime_increase_and_decrease_preserve_charged_state(self):
+        state = self.state
+        budget = state["budgets"]["curator"]
+        budget.update(day_utc="2026-12-04", month_utc="2026-12", daily=10, monthly=51)
+        route = {"kind": "curator", "provider": "groq", "model": "openai/gpt-oss-120b"}
+        before = copy.deepcopy(state)
+        self.assertEqual(reserve(state, "a" * 64, route, self.now)["reason"],
+                         "curator_daily_limit")
+        self.assertEqual(state, before)
+        charged = reserve(state, "a" * 64, route, self.now, curator_quota=(30, 300))
+        self.assertEqual(charged["status"], "RESERVED")
+        self.assertEqual((budget["daily"], budget["monthly"]), (11, 52))
+        validate_state(state)
+        before = copy.deepcopy(state)
+        # A lower operating limit must not invalidate durable counters or refund.
+        self.assertEqual(reserve(state, "a" * 64, route, self.now + timedelta(seconds=15),
+                                 curator_quota=(10, 300))["reason"], "curator_daily_limit")
+        self.assertEqual(state, before)
+        self.assertEqual(reserve(state, "a" * 64, route, self.now + timedelta(seconds=15),
+                                 curator_quota=(30, 40))["reason"], "curator_monthly_limit")
+        self.assertEqual(state, before)
+        self.assertEqual(state["attempts"][charged["reservation_id"]]["status"], "RESERVED")
+
+    def test_curator_runtime_limits_share_budget_across_routes_and_keep_spacing(self):
+        state = self.state
+        budget = state["budgets"]["curator"]
+        budget.update(day_utc="2026-12-04", month_utc="2026-12", daily=28, monthly=298)
+        route = {"kind": "curator", "provider": "groq", "model": "openai/gpt-oss-120b"}
+        self.assertEqual(reserve(state, "a" * 64, route, self.now,
+                                 curator_quota=(30, 300))["status"], "RESERVED")
+        other = {"kind": "curator", "provider": "openrouter",
+                 "model": "nvidia/nemotron-3-ultra-550b-a55b:free", "purpose": "technical"}
+        self.assertEqual(reserve(state, "a" * 64, other, self.now + timedelta(seconds=14),
+                                 curator_quota=(30, 300))["reason"], "curator_minimum_interval")
+        self.assertEqual(reserve(state, "a" * 64, other, self.now + timedelta(seconds=15),
+                                 curator_quota=(30, 300))["status"], "RESERVED")
+        self.assertEqual((budget["daily"], budget["monthly"]), (30, 300))
+        self.assertEqual(reserve(state, "a" * 64, route, self.now + timedelta(seconds=30),
+                                 curator_quota=(30, 300))["reason"], "curator_daily_limit")
+        next_day = self.now + timedelta(days=1)
+        self.assertEqual(reserve(state, "a" * 64, route, next_day,
+                                 curator_quota=(30, 300))["reason"], "curator_monthly_limit")
+        next_month = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        self.assertEqual(reserve(state, "a" * 64, route, next_month,
+                                 curator_quota=(30, 300))["status"], "RESERVED")
+        self.assertEqual((budget["daily"], budget["monthly"]), (1, 1))
+        self.assertEqual(len(state["attempts"]), 3)
+
+    def test_curator_runtime_quota_rejects_invalid_and_structural_overflow(self):
+        route = {"kind": "curator", "provider": "groq", "model": "openai/gpt-oss-120b"}
+        before = copy.deepcopy(self.state)
+        for limits in ((31, 300), (10, 301), (20, 10), (True, 300), [10, 300]):
+            with self.subTest(limits=limits), self.assertRaisesRegex(ValueError, "^curator_quota$"):
+                reserve(self.state, "a" * 64, route, self.now, curator_quota=limits)
+            self.assertEqual(self.state, before)
+        for daily, monthly in ((31, 51), (1, 301)):
+            state = copy.deepcopy(before)
+            state["budgets"]["curator"].update(day_utc="2026-12-04",
+                                              month_utc="2026-12", daily=daily, monthly=monthly)
+            with self.assertRaisesRegex(ValueError, "^curator_counters$"):
+                validate_state(state)
+
     def test_curator_candidate_reservation_limit_is_global_across_purposes(self):
         route = {
             "kind": "curator",
