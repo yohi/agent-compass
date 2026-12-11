@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 13201,
+  "identity": "2074c4af683c5afdbd4097e262df54a20e3df44f29abdc315b9086809d4880e7",
+  "model": "gemini-3.8-flash",
+  "origin": "initial",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 30,
+        "chunk_normalized_line": 1,
+        "quote_length": 102,
+        "quote_sha256": "6c707ee1b0265d5569163df810a6e58dfff2a6d85417372e154b4cffeff5d25a"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "migration",
+        "en": "Omit unsupported parameters such as temperature, top_p, and logprobs when migrating requests to GPT-6.2.",
+        "evidence": [
+          "gpt62-guide"
+        ],
+        "ja": "GPT-6.2へのリクエスト移行時は、temperature、top_p、logprobsなどの非対応パラメータを除外する。",
+        "local_eval": "not_verified",
+        "reason": "The guide specifies that temperature, top_p, logprobs, and top_logprobs are unsupported and must be omitted during request migration.",
+        "scope": "Migration guidance for Chat Completions and Responses requests on GPT-6.2.",
+        "status": "candidate",
+        "target": "gpt-6.2-astra"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 285,
+        "chunk_normalized_line": 2,
+        "quote_length": 68,
+        "quote_sha256": "49b0cb3969dabe66ee2e6b60e25e477ed9f74ba7bdc9f00426b446eaa3192bd4"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "persistent-instructions",
+        "en": "Place stable instructions into a developer message at the start of input to enable prompt caching.",
+        "evidence": [
+          "gpt62-guide"
+        ],
+        "ja": "プロンプトキャッシュを有効にするため、固定の指示はinput先頭のdeveloperメッセージに配置する。",
+        "local_eval": "not_verified",
+        "reason": "The documentation specifies placing stable instructions into a developer message at the beginning of input to enable prompt caching.",
+        "scope": "Prompt caching optimization for GPT-6.2 API requests.",
+        "status": "candidate",
+        "target": "gpt-6.2-astra"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 1048,
+        "chunk_normalized_line": 3,
+        "quote_length": 100,
+        "quote_sha256": "732116727d7b4cf06ded8133b243a93b82e08c5c25ee7ade2bee43416bc820f4"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "reasoning",
+        "en": "Include encrypted reasoning items in order when passing prior output items back for multi-turn requests with Zero Data Retention.",
+        "evidence": [
+          "gpt62-guide"
+        ],
+        "ja": "Zero Data Retention環境でのマルチターン対話では、暗号化された推論項目を含む以前の出力項目を順序通りに渡す。",
+        "local_eval": "not_verified",
+        "reason": "When Zero Data Retention is active, previous output items including encrypted reasoning items must be returned in order for multi-turn interactions.",
+        "scope": "Multi-turn request handling under Zero Data Retention (ZDR).",
+        "status": "candidate",
+        "target": "gpt-6.2-astra"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "c5b3c8c1dffc2dcb34a819a7df6cc9abde286ec2203781b71b68a25fad5c59c4",
+  "source_id": "gpt62-guide",
+  "source_sha256": "35eed35e2cdc1b66ca9e5933c107227774efff31c14aa0b033d6d1af76ca2045",
+  "source_url": "https://developers.openai.com/api/docs/guides/latest-model"
+}
