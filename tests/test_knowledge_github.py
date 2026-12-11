@@ -1,5 +1,5 @@
 import base64
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, redirect_stderr
 import io
 import unittest
 import hashlib
@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 from unittest import mock
+import zipfile
+from urllib.error import HTTPError
 
 import knowledge_github
 import knowledge_batch
@@ -186,6 +188,52 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         self.assertEqual(api.calls, [("GET", url, None)])
 
+    def test_committed_workflow_binding_cache_is_exact_and_never_caches_failure(self):
+        path = ".github/workflows/knowledge-pipeline.yml"
+        prefix = f"repos/yohi/agent-compass/contents/{path}?ref="
+        old, newer = "a" * 40, "c" * 40
+        api = RecordingAPI({
+            prefix + old: {"type": "file", "path": path, "sha": "b" * 40},
+            prefix + newer: knowledge_github.GitHubAPIError(503),
+        })
+        endpoint = self.require_endpoint()(api=api, env={})
+        for _ in range(10):
+            self.assertEqual(endpoint.committed_workflow_blob_sha(old, path), "b" * 40)
+        self.assertEqual(len(api.calls), 1)  # old call graph: ten reads
+        with self.assertRaisesRegex(ValueError, "workflow_blob_unavailable"):
+            endpoint.committed_workflow_blob_sha(newer, path)
+        api.responses[prefix + newer] = {"type": "file", "path": path, "sha": "d" * 40}
+        self.assertEqual(endpoint.committed_workflow_blob_sha(newer, path), "d" * 40)
+        self.assertEqual(len(api.calls), 3)
+
+    def test_receipt_metrics_distinguish_list_detail_and_write(self):
+        endpoint = self.require_endpoint()(env={}, api=lambda *_: {})
+        prefix = "repos/yohi/agent-compass/issues/"
+        endpoint._request("GET", prefix + "27/comments?per_page=100&page=1")
+        endpoint._request("GET", prefix + "comments/99")
+        endpoint._request("POST", prefix + "27/comments", {"body": "secret"})
+        metrics = endpoint.api_metrics()
+        self.assertEqual(metrics["attempted"], 3)
+        self.assertEqual(set(metrics["categories"]), {
+            "receipt_comment_list_GET", "receipt_comment_detail_GET", "receipt_comment_POST",
+        })
+        self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_permanent_rate_limit_diagnostic_is_manual_owner_master_only(self):
+        workflow = (Path(knowledge_github.__file__).resolve().parent /
+                    ".github/workflows/github-api-rate-limit.yml").read_text(encoding="utf-8")
+        self.assertIn("on:\n  workflow_dispatch:\n\npermissions:\n  contents: read\n", workflow)
+        for guard in ("github.repository == 'yohi/agent-compass'",
+                      "github.ref == 'refs/heads/master'",
+                      "github.event_name == 'workflow_dispatch'",
+                      "github.actor == github.repository_owner",
+                      "github.triggering_actor == github.repository_owner"):
+            self.assertIn(guard, workflow)
+        self.assertNotIn("push:", workflow)
+        self.assertNotIn("schedule:", workflow)
+        self.assertNotIn("actions/checkout", workflow)
+        self.assertEqual(workflow.count("gh api --method GET /rate_limit"), 1)
+
     def test_committed_workflow_blob_sha_fails_closed_for_wrong_shape_and_api_errors(self):
         master = "a" * 40
         path = ".github/workflows/knowledge-pipeline.yml"
@@ -229,6 +277,86 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(result["runs"]["external"], {
             "head_sha": head, "conclusion": "success",
         })
+
+    def test_effective_branch_rules_merge_all_required_checks(self):
+        url = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1"
+        def rule(kind, ident, **parameters):
+            return {"type": kind, "ruleset_id": ident, "ruleset_source_type": "Repository",
+                    "ruleset_source": "yohi/agent-compass", "parameters": parameters}
+        def required(ident, *checks):
+            return rule("required_status_checks", ident,
+                        required_status_checks=list(checks), strict_required_status_checks_policy=True)
+
+        pr = rule("pull_request", 1)
+        trusted = required(1, {"context": "test", "integration_id": 15368})
+        additional = required(2, {"context": "external"}, {"context": "lint", "integration_id": 42})
+        api = RecordingAPI({url: [pr, trusted, additional]})
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint._effective_required_checks(), {"required_status_checks": {
+            "contexts": [], "checks": [
+                {"context": "external", "app_id": None},
+                {"context": "lint", "app_id": 42},
+                {"context": "test", "app_id": 15368},
+            ],
+        }})
+        self.assertEqual(api.calls, [("GET", url, None)])
+        for broken in (
+            [], [pr], [trusted], {"rules": [pr, trusted]},
+            [pr, required(1, {"context": "test"})],
+            [pr, required(1, {"context": "test", "integration_id": 42})],
+            [pr, trusted, required(2, {"context": "test", "integration_id": 42})],
+            [pr, trusted, required(2, {"context": "test"})],
+            [pr, trusted, trusted],
+            [pr, trusted, required(2, {"context": "lint", "integration_id": True})],
+            [pr, {**trusted, "parameters": {}}],
+            [pr, trusted, {"type": "required_status_checks"}],
+            knowledge_github.GitHubAPIError(403),
+        ):
+            with self.subTest(response=broken):
+                api.responses[url] = broken
+                with self.assertRaises((ValueError, knowledge_github.GitHubAPIError)):
+                    endpoint._effective_required_checks()
+
+    def test_effective_branch_rules_pagination_and_incomplete_reads(self):
+        prefix = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page="
+        def rule(kind, ident):
+            return {"type": kind, "ruleset_id": ident, "ruleset_source_type": "Repository",
+                    "ruleset_source": "yohi/agent-compass"}
+        first = [rule("pull_request", 1)] + [rule("deletion", n) for n in range(2, 101)]
+        last = {**rule("required_status_checks", 1), "parameters": {
+            "strict_required_status_checks_policy": True,
+            "required_status_checks": [{"context": "test", "integration_id": 15368}],
+        }}
+        api = RecordingAPI({prefix + "1": first, prefix + "2": [last]})
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint._effective_required_checks()["required_status_checks"]["checks"],
+                         [{"context": "test", "app_id": 15368}])
+        self.assertEqual([call[1] for call in api.calls], [prefix + "1", prefix + "2"])
+        api.responses[prefix + "2"] = first
+        with self.assertRaisesRegex(ValueError, "github_branch_rules_duplicate"):
+            endpoint._effective_required_checks()
+        api.responses[prefix + "2"] = knowledge_github.GitHubAPIError(503)
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            endpoint._effective_required_checks()
+
+    def test_bound_required_check_rejects_wrong_app_and_head(self):
+        head = "a" * 40
+        check_url = f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1"
+        status_url = f"repos/yohi/agent-compass/commits/{head}/status"
+        check = {"name": "test", "head_sha": head, "status": "completed",
+                 "conclusion": "success", "app": {"id": 15368}}
+        api = RecordingAPI({check_url: {"total_count": 1, "check_runs": [check]},
+                            status_url: {"sha": head, "total_count": 1,
+                                         "statuses": [{"context": "test", "state": "success"}]}})
+        endpoint = self.require_endpoint()(api=api, env={})
+        protection = {"required_status_checks": {"contexts": [],
+                      "checks": [{"context": "test", "app_id": 15368}]}}
+        self.assertEqual(endpoint._required_check_results(head, protection)["runs"]["test"]["conclusion"],
+                         "success")
+        for altered in ({**check, "app": {"id": 42}}, {**check, "head_sha": "b" * 40}):
+            api.responses[check_url] = {"total_count": 1, "check_runs": [altered]}
+            with self.assertRaisesRegex(ValueError, "github_required_check_missing"):
+                endpoint._required_check_results(head, protection)
 
     def test_pull_run_requires_matching_pull_number(self):
         head, base, branch = "a" * 40, "b" * 40, "knowledge-batches/test"
@@ -593,6 +721,273 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
             self.assertEqual(self.require_endpoint()._default_api("GET", path), {"ok": True})
             self.assertIn("--include", run.call_args.args[0])
+
+    def test_receipt_api_workload_reuses_only_this_authentication_jobs(self):
+        from test_knowledge_receipts import (
+            authority, context_for, publish_and_attest,
+        )
+        candidate = receipt_candidate()
+        receipt = decision_receipt(candidate)
+        fixture, pointer = publish_and_attest(receipt)
+        run_id, attempt, job_id = receipt["run_id"], receipt["run_attempt"], receipt["job_id"]
+        prefix = "repos/yohi/agent-compass"
+        issue_id = pointer["issue_number"]
+        comment_id = pointer["comment_id"]
+        jobs_path = f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100&page=1"
+        comment_path = f"{prefix}/issues/comments/{comment_id}"
+        run_path = f"{prefix}/actions/runs/{run_id}"
+        step = knowledge_state.DECISION_STEP
+        log = (
+            f"KNOWLEDGE_STEP_LOG_BEGIN {step}\n"
+            + fixture.get_step_log(run_id, attempt, job_id, step)
+            + f"KNOWLEDGE_STEP_LOG_END {step}\n"
+        )
+        def make_endpoint(legacy):
+            issue = fixture.get_issue(issue_id)
+            api = RecordingAPI({
+                comment_path: fixture.get_comment(issue_id, comment_id),
+                f"{prefix}/issues/{issue_id}": {
+                    **issue, "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+                },
+                run_path: fixture.get_run(run_id),
+                jobs_path: fixture.get_attempt_jobs(run_id, attempt),
+            })
+            endpoint = self.require_endpoint()(api=api, env={}, log_fetcher=lambda _: log)
+            if legacy:
+                # Replay the original call graph using the independent public
+                # log reader, not the new per-authentication snapshot path.
+                endpoint.get_receipt_step_log = None
+                endpoint.get_step_log = lambda r, a, j, name: (
+                    knowledge_github.GitHubPipelineEndpoint.get_receipt_step_log(
+                        endpoint, r, a, j, name, endpoint.get_attempt_jobs(r, a),
+                    )
+                )
+            return endpoint, api
+
+        outcomes = []
+        counts = []
+        for legacy in (True, False):
+            endpoint, api = make_endpoint(legacy)
+            for _ in range(10):
+                outcomes.append(knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                ))
+            counts.append(endpoint.api_metrics()["attempted"])
+            self.assertEqual(sum(path == run_path for _, path, _ in api.calls), 10)
+            self.assertEqual(sum(path == comment_path for _, path, _ in api.calls), 10)
+            self.assertEqual(endpoint.api_metrics()["categories"]["job_log_GET"]["attempted"], 10)
+            self.assertEqual(sum(path == jobs_path for _, path, _ in api.calls), 20 if legacy else 10)
+            # A subsequent authentication observes a changed attempt, a failed
+            # step, and an unavailable log instead of reusing trusted evidence.
+            api.responses[run_path]["run_attempt"] = attempt + 1
+            with self.assertRaisesRegex(ValueError, "receipt_run_attempt"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[run_path]["run_attempt"] = attempt
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "failure"
+            with self.assertRaisesRegex(ValueError, "receipt_step"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+            api.responses[jobs_path]["jobs"][0]["steps"][0]["conclusion"] = "success"
+            endpoint._log_fetcher = mock.Mock(side_effect=knowledge_github.GitHubAPIError(503))
+            with self.assertRaisesRegex(ValueError, "receipt_log_unavailable"):
+                knowledge_state.authenticate_receipt(
+                    pointer, candidate, context_for(candidate), endpoint, authority(),
+                )
+        self.assertEqual(outcomes, [receipt] * 20)
+        self.assertEqual(counts, [60, 50])
+
+    def test_api_rate_limit_metrics_and_stage_local_deferral(self):
+        prefix = "repos/yohi/agent-compass"
+        path = f"{prefix}/issues/77/comments?per_page=100&page=1"
+        for error, kind in (
+            (knowledge_github.GitHubAPIError(403, rate_limited=True,
+                 rate_limit_remaining=0, rate_limit_reset=1796900000), "PRIMARY"),
+            (knowledge_github.GitHubAPIError(429, rate_limited=True,
+                 rate_limit_remaining=4500, retry_after=30), "SECONDARY"),
+            (knowledge_github.GitHubAPIError(429), "RATE_LIMIT_UNKNOWN"),
+        ):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({path: error})
+                endpoint = self.require_endpoint()(api=api, env={})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("GET", path)
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._request("POST", f"{prefix}/issues/77/comments", {"body": "secret"})
+                with self.assertRaises(knowledge_github.GitHubAPIError):
+                    endpoint._read_job_log(123)
+                self.assertEqual(len(api.calls), 1)
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 2)
+                self.assertEqual(metrics["rate_limit"]["kind"], kind)
+                self.assertNotIn("secret", json.dumps(metrics))
+                self.assertNotIn(path, json.dumps(metrics))
+        # Ordinary API unavailability is not proof of rate exhaustion.
+        api = RecordingAPI({path: knowledge_github.GitHubAPIError(503)})
+        endpoint = self.require_endpoint()(api=api, env={})
+        with self.assertRaises(knowledge_github.GitHubAPIError):
+            endpoint._request("GET", path)
+        self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+        api.responses[path] = []
+        self.assertEqual(endpoint._request("GET", path), [])
+        self.assertEqual(endpoint.api_metrics()["attempted"], 2)
+
+    def test_api_last_successful_quota_headers_are_observed_without_probe(self):
+        endpoint = self.require_endpoint()(env={})
+        success = subprocess.CompletedProcess(
+            ["gh"], 0, stdout="HTTP/2.0 200 OK\nX-RateLimit-Remaining: 0\n"
+            "X-RateLimit-Reset: 1796900000\n\n{\"ok\":true}", stderr="",
+        )
+        path = "repos/yohi/agent-compass/issues/77"
+        with mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as run:
+            self.assertEqual(endpoint._request("GET", path), {"ok": True})
+            with self.assertRaises(knowledge_github.GitHubAPIError):
+                endpoint._request("GET", path)
+            self.assertEqual(run.call_count, 1)
+            self.assertIn("--include", run.call_args.args[0])
+        self.assertEqual(endpoint.api_metrics()["rate_limit"]["kind"], "PRIMARY")
+        self.assertEqual(endpoint.api_metrics()["deferred"], 1)
+
+    def _binary_request(self, endpoint, kind):
+        if kind == "job_log":
+            return endpoint._read_job_log(123)
+        return endpoint._counted_api(
+            "manifest_archive", "GET", lambda: endpoint._download_manifest_archive(456),
+        )
+
+    def test_binary_direct_success_observes_quota_and_defers_next_operation(self):
+        for kind in ("job_log", "manifest_archive"):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({})
+                endpoint = self.require_endpoint()(api=api, env={"GH_TOKEN": "secret-token"})
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.headers = {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796900000",
+                                    "X-Other": "secret-header"}
+                response.read.return_value = b"valid"
+                opener = mock.Mock()
+                opener.open.return_value = response
+                with mock.patch.object(knowledge_github, "build_opener", return_value=opener) as build:
+                    self.assertEqual(self._binary_request(endpoint, kind),
+                                     "valid" if kind == "job_log" else b"valid")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        endpoint._request("GET", "repos/yohi/agent-compass/issues/77")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        self._binary_request(endpoint, kind)
+                self.assertEqual(build.call_count, 1)
+                self.assertEqual(opener.open.call_count, 1)
+                self.assertEqual(response.read.call_args.args,
+                                 (1024 * 1024 + 1 if kind == "job_log" else 16 * 1024 * 1024 + 1,))
+                self.assertEqual(api.calls, [])
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 2)
+                self.assertEqual(metrics["rate_limit"], {
+                    "kind": "PRIMARY", "rate_limit_remaining": 0,
+                    "rate_limit_reset": 1796900000,
+                })
+                self.assertEqual(metrics["categories"][kind + "_GET"]["returned"], 1)
+                self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_binary_redirect_observes_api_only_and_strips_token(self):
+        for kind in ("job_log", "manifest_archive"):
+            with self.subTest(kind=kind):
+                api = RecordingAPI({})
+                endpoint = self.require_endpoint()(api=api, env={"GH_TOKEN": "secret-token"})
+                signed = "https://storage.example/opaque?signature=secret-signature"
+                response = mock.MagicMock()
+                response.__enter__.return_value = response
+                response.headers = {"X-RateLimit-Remaining": "4999", "X-RateLimit-Reset": "999"}
+                response.read.return_value = b"valid"
+                def build(redirect):
+                    opener = mock.Mock()
+                    def open_request(request, timeout):
+                        self.assertEqual(request.get_header("Authorization"), "Bearer secret-token")
+                        redirected = redirect.redirect_request(
+                            request, None, 302, "Found",
+                            {"X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1796900000"},
+                            signed,
+                        )
+                        self.assertEqual(redirected.full_url, signed)
+                        self.assertIsNone(redirected.get_header("Authorization"))
+                        self.assertNotIn("secret-token", str(redirected.header_items()))
+                        return response
+                    opener.open.side_effect = open_request
+                    return opener
+                with mock.patch.object(knowledge_github, "build_opener", side_effect=build) as opened:
+                    self.assertEqual(self._binary_request(endpoint, kind),
+                                     "valid" if kind == "job_log" else b"valid")
+                    with self.assertRaises(knowledge_github.GitHubAPIError):
+                        self._binary_request(endpoint, kind)
+                self.assertEqual(opened.call_count, 1)
+                self.assertEqual(api.calls, [])
+                metrics = endpoint.api_metrics()
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["deferred"], 1)
+                self.assertEqual(metrics["last_primary_headers"], {
+                    "rate_limit_remaining": 0, "rate_limit_reset": 1796900000,
+                })
+                self.assertEqual(metrics["rate_limit"]["kind"], "PRIMARY")
+                self.assertNotIn("secret", json.dumps(metrics))
+
+    def test_binary_http_errors_classify_only_api_rate_limit_evidence(self):
+        api_url = "https://api.github.com/repos/yohi/agent-compass/actions/jobs/123/logs"
+        signed = "https://storage.example/opaque?signature=secret-signature"
+        cases = (
+            (403, {"X-RateLimit-Remaining": "0"}, b"secret-body", "PRIMARY"),
+            (403, {"X-RateLimit-Remaining": "4990", "Retry-After": "30"}, b"secret-body", "SECONDARY"),
+            (403, {"X-RateLimit-Remaining": "4990"}, b'{"message":"You have exceeded a secondary rate limit. secret-body"}', "SECONDARY"),
+            (403, {}, b'{"message":"API rate limit exceeded. secret-body"}', "RATE_LIMIT_UNKNOWN"),
+            (429, {}, b"secret-body", "RATE_LIMIT_UNKNOWN"),
+            (403, {"X-RateLimit-Remaining": "4990"}, b'{"message":"Resource not accessible. secret-body"}', None),
+            (403, {}, b'{"message":"API rate limit exceeded"}' + b" " * 8193, None),
+            (503, {}, b"secret-body", None),
+        )
+        for code, headers, body, expected in cases:
+            for kind in ("job_log", "manifest_archive"):
+                with self.subTest(code=code, expected=expected, kind=kind):
+                    endpoint = self.require_endpoint()(api=RecordingAPI({}), env={"GH_TOKEN": "secret-token"})
+                    stream = io.BytesIO(body)
+                    error = HTTPError(api_url, code, "secret-reason", headers, stream)
+                    opener = mock.Mock()
+                    opener.open.side_effect = error
+                    with mock.patch.object(knowledge_github, "build_opener", return_value=opener) as opened:
+                        with self.assertRaises(knowledge_github.GitHubAPIError) as raised:
+                            self._binary_request(endpoint, kind)
+                    self.assertEqual(opened.call_count, 1)
+                    self.assertEqual(opener.open.call_count, 1)
+                    self.assertLessEqual(stream.tell(), 8193)
+                    metrics = endpoint.api_metrics()
+                    self.assertEqual(metrics["attempted"], 1)
+                    self.assertEqual((metrics["rate_limit"] or {}).get("kind"), expected)
+                    self.assertEqual(metrics["categories"][kind + "_GET"]["failed"], 1)
+                    self.assertNotIn("secret", json.dumps(metrics))
+                    self.assertNotIn("secret", json.dumps(raised.exception.diagnostic()))
+                    self.assertNotIn("secret", str(raised.exception))
+        # A signed-storage error (even 429/403) is not GitHub quota evidence.
+        for code in (403, 429):
+            endpoint = self.require_endpoint()(api=RecordingAPI({}), env={"GH_TOKEN": "secret-token"})
+            def build(redirect):
+                opener = mock.Mock()
+                def open_request(request, timeout):
+                    redirect.redirect_request(request, None, 302, "Found",
+                                              {"X-RateLimit-Remaining": "4990"}, signed)
+                    raise HTTPError(signed, code, "secret-reason",
+                                    {"X-RateLimit-Remaining": "0", "Retry-After": "30"},
+                                    io.BytesIO(b'{"message":"API rate limit exceeded"}'))
+                opener.open.side_effect = open_request
+                return opener
+            with mock.patch.object(knowledge_github, "build_opener", side_effect=build) as opened:
+                with self.assertRaises(knowledge_github.GitHubAPIError) as raised:
+                    self._binary_request(endpoint, "manifest_archive")
+            self.assertEqual(opened.call_count, 1)
+            self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+            self.assertEqual(endpoint.api_metrics()["last_primary_headers"], {"rate_limit_remaining": 4990})
+            self.assertNotIn("secret", str(raised.exception))
+            self.assertNotIn("secret", json.dumps(endpoint.api_metrics()))
 
     def test_receipt_issue_and_comment_methods_normalize_github_rest_shapes(self):
         endpoint_type = self.require_endpoint()
@@ -1421,6 +1816,76 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             self.assertNotEqual(result, 0)
             self.assertEqual(handoff.read_text(encoding="utf-8"), "pending")
 
+    def test_cli_maintenance_last_state_read_zero_quota_holds_before_handoff(self):
+        # Exercise the real REST response-header observer and stage boundary,
+        # using the final State load's API read rather than setting a flag.
+        for remaining in (0, 10):
+            with self.subTest(remaining=remaining), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                checkout = root / "checkout"
+                runner_temp = root / "runner-temp"
+                checkout.mkdir()
+                runner_temp.mkdir()
+                environment = {"KNOWLEDGE_PIPELINE_MODE": "assisted", "GITHUB_RUN_ID": "101",
+                               "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": str(runner_temp)}
+                context = make_shared_context()
+                endpoint = self.require_endpoint()(root=checkout, env=environment)
+                endpoint.runtime_context = mock.Mock(return_value={"run_id": 101, "run_attempt": 2})
+                endpoint._pipeline_context = context
+                state = knowledge_state.empty_state()
+                path = "repos/yohi/agent-compass/git/trees/" + "a" * 40 + "?recursive=1"
+                store = mock.Mock()
+                def load():
+                    endpoint._request("GET", path)
+                    return "b" * 40, state
+                store.load.side_effect = load
+                pipeline = {"status": "MAINTENANCE_STAGED", "fetches": 1}
+                def run_pipeline(*args, **kwargs):
+                    self.assertIsNone(endpoint.api_metrics()["rate_limit"])
+                    return dict(pipeline)
+                success = subprocess.CompletedProcess(
+                    ["gh"], 0, stdout=f"HTTP/2.0 200 OK\nX-RateLimit-Remaining: {remaining}\n"
+                    "X-RateLimit-Reset: 1796900000\n\n{\"tree\":[]}", stderr="",
+                )
+                output, metrics_output = io.StringIO(), io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, environment),
+                    mock.patch.object(knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint),
+                    mock.patch.object(knowledge_github.knowledge_state, "GitStateBackend", return_value=store),
+                    mock.patch.object(knowledge_github, "build_providers", return_value={}),
+                    mock.patch.object(knowledge_github.knowledge_pipeline, "run", side_effect=run_pipeline),
+                    mock.patch.object(knowledge_github.subprocess, "run", return_value=success) as api,
+                    mock.patch.object(knowledge_github, "_fit_handoff_payload",
+                                      wraps=knowledge_github._fit_handoff_payload) as fit,
+                    mock.patch.object(knowledge_github, "_write_candidate_handoff",
+                                      wraps=knowledge_github._write_candidate_handoff) as write,
+                    redirect_stdout(output), redirect_stderr(metrics_output),
+                ):
+                    result = knowledge_github.main(["--stage", "maintenance"])
+                observed = json.loads(output.getvalue())
+                self.assertEqual(api.call_count, 1)
+                store.load.assert_called_once_with()
+                self.assertEqual(observed["fetches"], 1)
+                self.assertEqual(metrics_output.getvalue().count("KNOWLEDGE_GITHUB_API_METRICS "), 1)
+                metrics = json.loads(metrics_output.getvalue().split("KNOWLEDGE_GITHUB_API_METRICS ", 1)[1])
+                self.assertEqual(metrics["attempted"], 1)
+                self.assertEqual(metrics["categories"]["git_tree_GET"]["returned"], 1)
+                if remaining == 0:
+                    self.assertEqual(result, 1)
+                    self.assertEqual(observed["status"], "GITHUB_API_RATE_LIMIT_HOLD")
+                    self.assertEqual(observed["pipeline_status"], "MAINTENANCE_STAGED")
+                    fit.assert_not_called()
+                    write.assert_not_called()
+                    self.assertFalse(endpoint.candidate_handoff_path.exists())
+                    self.assertEqual(metrics["rate_limit"]["kind"], "PRIMARY")
+                else:
+                    self.assertEqual(result, 0, output.getvalue())
+                    self.assertEqual(observed, pipeline)
+                    fit.assert_called_once()
+                    write.assert_called_once()
+                    self.assertTrue(endpoint.candidate_handoff_path.is_file())
+                    self.assertIsNone(metrics["rate_limit"])
+
     def test_cli_maintenance_stage_writes_candidate_context_handoff(self):
         candidate = make_candidate()
         base_context = make_shared_context()
@@ -1852,7 +2317,24 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         })
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
 
-        run["head_sha"] = "f" * 40
+        plan = {"batch_id": batch_id, "base": base, "control_epoch": 1}
+        for status, conclusion, reason in (
+            ("queued", None, "CI_WAIT"),
+            ("completed", "action_required", "CI_APPROVAL_REQUIRED"),
+            ("completed", "failure", "CI_FAILURE"),
+            ("completed", "cancelled", "CI_TERMINAL_NON_SUCCESS"),
+        ):
+            run.update(status=status, conclusion=conclusion)
+            api.responses[run_path] = {"total_count": 1, "workflow_runs": [run]}
+            api.responses[f"repos/yohi/agent-compass/actions/runs/{run_id}"] = run
+            self.assertIsNone(endpoint.validation_authority(plan))
+            self.assertEqual(endpoint._validation_denial_reason, reason)
+        api.responses[run_path] = {"total_count": 0, "workflow_runs": []}
+        self.assertIsNone(endpoint.validation_authority(plan))
+        self.assertEqual(endpoint._validation_denial_reason, "CI_NOT_OBSERVED")
+        run.update(status="completed", conclusion="success", head_sha="f" * 40)
+        api.responses[run_path] = {"total_count": 1, "workflow_runs": [run]}
+        api.responses[f"repos/yohi/agent-compass/actions/runs/{run_id}"] = run
         with mock.patch.object(
             endpoint, "receipt_authority", return_value=receipt_authority,
         ):
@@ -1931,12 +2413,14 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 }],
             },
             "repos/yohi/agent-compass/pulls/71": pull,
-            "repos/yohi/agent-compass/branches/master/protection": {
-                "required_status_checks": {
-                    "contexts": ["test"],
-                    "checks": [],
-                },
-            },
+            "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1": [
+                {"type": "pull_request", "ruleset_id": 1,
+                 "ruleset_source_type": "Repository", "ruleset_source": "yohi/agent-compass"},
+                {"type": "required_status_checks", "ruleset_id": 1,
+                 "ruleset_source_type": "Repository", "ruleset_source": "yohi/agent-compass",
+                 "parameters": {"strict_required_status_checks_policy": True,
+                                "required_status_checks": [{"context": "test", "integration_id": 15368}]}},
+            ],
             f"repos/yohi/agent-compass/commits/{head}/check-runs"
             "?per_page=100&page=1": {
                 "total_count": 1,
@@ -2076,6 +2560,20 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             validated = knowledge_batch.validate_batch(plan, base, head, endpoint, authority)
         self.assertTrue(validated["valid"])
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+        rules_url = "repos/yohi/agent-compass/rules/branches/master?per_page=100&page=1"
+        rules = api.responses[rules_url]
+        api.responses[rules_url] = rules[:1]
+        with self.assertRaisesRegex(ValueError, "github_required_checks_empty"):
+            endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses[rules_url] = rules
+        checks_url = f"repos/yohi/agent-compass/commits/{head}/check-runs?per_page=100&page=1"
+        original_checks = api.responses[checks_url]
+        for conclusion in ("failure", "cancelled", "skipped", None):
+            api.responses[checks_url] = {"total_count": 1, "check_runs": [
+                {**original_checks["check_runs"][0], "conclusion": conclusion}]}
+            with self.assertRaisesRegex(ValueError, "github_required_checks_pending"):
+                endpoint.validation_snapshot(batch_id, base, head, authority)
+        api.responses[checks_url] = original_checks
         api.responses["repos/yohi/agent-compass/pulls/71"] = []
         with self.assertRaisesRegex(ValueError, "github_validation_pull_identity"):
             endpoint.validation_snapshot(batch_id, base, head, authority)
@@ -2275,6 +2773,78 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.validation_snapshot.assert_not_called()
         self.assertEqual(endpoint._api.calls, [])
 
+    def test_owner_retirement_approval_requires_exact_fresh_owner_comment(self):
+        batch = {"batch_id": "d" * 64, "base": "a" * 40, "head": "b" * 40,
+                 "pr_number": 71, "control_epoch": 7}
+        master = "c" * 40
+        body = knowledge_state.retirement_approval_text(batch, master)
+        url = "https://api.github.com/repos/yohi/agent-compass/issues/71"
+        owner = {"login": "yohi", "id": 42, "type": "User"}
+        row = {"id": 19, "body": body, "issue_url": url, "user": owner,
+               "author_association": "OWNER", "performed_via_github_app": None,
+               "created_at": "2026-12-10T00:00:00Z", "updated_at": "2026-12-10T00:00:00Z"}
+        list_path = "repos/yohi/agent-compass/issues/71/comments?per_page=100&page=1"
+        detail_path = "repos/yohi/agent-compass/issues/comments/19"
+        responses = {"repos/yohi/agent-compass": {"full_name": "yohi/agent-compass", "owner": owner},
+                     list_path: [row], detail_path: row}
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={})
+        self.assertEqual(endpoint.owner_retirement_approval(batch, master),
+                         {"comment_id": 19, "sha256": hashlib.sha256(body.encode()).hexdigest()})
+        for changed in (
+            {"user": {**owner, "id": 99}}, {"author_association": "MEMBER"},
+            {"performed_via_github_app": {"id": 1}}, {"updated_at": "2026-12-11T00:00:00Z"},
+            {"body": body + " extra"}, {"id": 20},
+        ):
+            api.responses[detail_path] = {**row, **changed}
+            self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        api.responses[detail_path] = row
+        api.responses[list_path] = [row, {**row, "id": 20}]
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        api.responses[list_path] = [row]
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, "e" * 40))
+        self.assertIsNone(endpoint.owner_retirement_approval({**batch, "control_epoch": 8}, master))
+        api.responses[list_path] = knowledge_github.GitHubAPIError(503)
+        self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+
+    def test_closed_unmerged_batch_proof_requires_exact_pr_deleted_ref_and_ancestry(self):
+        base, head, current = "a" * 40, "b" * 40, "c" * 40
+        batch_id = "d" * 64
+        branch = f"knowledge-batches/{batch_id}"
+        row = {"batch_id": batch_id, "base": base, "head": head, "pr_number": 71}
+        pull = {
+            "number": 71, "state": "closed", "merged": False, "merged_at": None,
+            "head": {"ref": branch, "sha": head, "repo": {"full_name": "yohi/agent-compass"}},
+            "base": {"ref": "master", "repo": {"full_name": "yohi/agent-compass"}},
+        }
+        responses = {
+            f"repos/yohi/agent-compass/compare/{head}...{current}": {
+                "status": "diverged", "merge_base_commit": {"sha": base},
+            },
+            "repos/yohi/agent-compass/pulls/71": pull,
+        }
+        endpoint = self.require_endpoint()(api=RecordingAPI(responses), env={})
+        endpoint.canonical_merge = mock.Mock(return_value={"status": "NOT_MERGED"})
+        endpoint._git_tree_entries = mock.Mock(return_value={})
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else None)
+        self.assertEqual(endpoint.closed_unmerged_batch(row, current), {
+            "master_sha": current, "pr_number": 71, "head": head,
+            "reason": "owner_closed_unmerged_branch_deleted",
+        })
+        for change in ({"state": "open"}, {"merged": True}, {"merged_at": "2026-12-09T00:00:00Z"}):
+            responses["repos/yohi/agent-compass/pulls/71"] = {**pull, **change}
+            self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        responses["repos/yohi/agent-compass/pulls/71"] = pull
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else head)
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        endpoint.current_ref = mock.Mock(side_effect=lambda ref: current if ref == "master" else None)
+        endpoint.canonical_merge.return_value = {"status": "RACE"}
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+        endpoint.canonical_merge.return_value = {"status": "NOT_MERGED"}
+        endpoint._git_tree_entries.return_value = {f"adoptions/{batch_id}.json": ("100644", "blob", head)}
+        self.assertIsNone(endpoint.closed_unmerged_batch(row, current))
+
     def test_canonical_merge_proves_exact_first_parent_batch_tree(self):
         endpoint_type = self.require_endpoint()
         base, head, merge_sha = "a" * 40, "b" * 40, "c" * 40
@@ -2343,6 +2913,97 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             [method for method, _path, _payload in api.calls],
             ["GET"],
         )
+
+    def test_assisted_historical_publication_requires_exact_verified_artifact(self):
+        import check_portal
+
+        merge_sha, master = "c" * 40, "d" * 40
+        batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
+        manifest = json.dumps({
+            "schema_version": 1,
+            "base_url": "https://yohi.github.io/agent-compass/",
+            "registry_sha256": "9" * 64, "files": {"api/v1/sources.json": "8" * 64},
+        }).encode()
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("manifest.json", manifest)
+        raw = buffer.getvalue()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        name = "pages-manifest-91-1"
+        repo = {"id": 17, "full_name": knowledge_github.REPOSITORY}
+        run = {"id": 91, "created_at": "2026-12-05T10:00:00Z",
+               "updated_at": "2026-12-05T10:01:00Z", "event": "push",
+               "head_sha": merge_sha, "run_attempt": 1, "status": "completed",
+               "conclusion": "success", "repository": repo}
+        health_path = ".github/workflows/portal-health.yml"
+        health = {"id": 92, "workflow_id": 51, "path": health_path,
+                  "event": "workflow_run", "head_branch": "master", "head_sha": merge_sha,
+                  "run_attempt": 1, "status": "completed", "conclusion": "success",
+                  "repository": repo, "head_repository": repo}
+        artifact = {"id": 93, "name": name, "size_in_bytes": len(raw), "digest": digest,
+                    "expired": False, "workflow_run": {"id": 91, "head_sha": merge_sha,
+                        "head_branch": "master", "repository_id": 17, "head_repository_id": 17}}
+        prefix = "repos/" + knowledge_github.REPOSITORY
+        responses = {
+            f"{prefix}/actions/runs/91/artifacts?per_page=100": {
+                "total_count": 1, "artifacts": [artifact],
+            },
+            f"{prefix}/actions/workflows/portal-health.yml": {"id": 51, "path": health_path},
+            f"{prefix}/actions/workflows/51/runs?branch=master&head_sha={merge_sha}"
+            "&event=workflow_run&per_page=100": {"total_count": 1, "workflow_runs": [health]},
+        }
+        for path in (".github/workflows/pages.yml", health_path, "check_portal.py"):
+            for ref in (merge_sha, master):
+                responses[f"{prefix}/contents/{path}?ref={ref}"] = {
+                    "type": "file", "path": path, "sha": "e" * 40,
+                }
+        api = RecordingAPI(responses)
+        endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("f" * 40, {"batches": {batch_id: row}})
+        endpoint.canonical_merge = mock.Mock(return_value=proof)
+        endpoint.current_ref = mock.Mock(return_value=master)
+        endpoint._pages_run_status = mock.Mock(return_value={
+            "status": "SUCCESS", "run_id": 91, "run_attempt": 1,
+        })
+        endpoint.get_run = mock.Mock(side_effect={91: run, 92: health}.__getitem__)
+        endpoint._download_manifest_archive = mock.Mock(return_value=raw)
+        endpoint.get_attempt_jobs = mock.Mock(return_value={"jobs": [{
+            "id": 94, "name": "health", "status": "completed", "conclusion": "success",
+            "steps": [{"name": step, "status": "completed", "conclusion": "success"}
+                      for step in (
+                          "Download manifest from the completed Pages run attempt",
+                          "Verify published exact snapshot (deployment runs) and endpoint bytes",
+                      )],
+        }]})
+        log = "\n".join((
+            f"name: {name}", "run-id: 91",
+            f"- {name} (ID: 93, Size: {len(raw)}, Expected Digest: {digest})",
+            f"Published portal manifest and {len(check_portal.ENDPOINTS)} agent endpoints verified: "
+            + "9" * 64,
+        ))
+        endpoint._log_fetcher = mock.Mock(return_value=log)
+        self.assertEqual(endpoint.verify_assisted_publication(batch_id, merge_sha), {
+            "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
+            "build_date": "2026-12-05", "run_id": 91, "run_attempt": 1,
+        })
+        # A successful health job for a different upstream attempt proves nothing.
+        endpoint._log_fetcher.return_value = log.replace("run-id: 91", "run-id: 90")
+        self.assertEqual(endpoint.verify_assisted_publication(batch_id, merge_sha),
+                         {"status": "PUBLICATION_PENDING"})
+        endpoint._log_fetcher.return_value = log
+        endpoint._download_manifest_archive.return_value = raw + b"!"
+        with self.assertRaisesRegex(ValueError, "github_manifest_archive_digest"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        endpoint._download_manifest_archive.return_value = raw
+        artifact["expired"] = True
+        with self.assertRaisesRegex(ValueError, "github_manifest_artifact_identity"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        artifact["expired"] = False
+        responses[f"{prefix}/contents/{health_path}?ref={master}"]["sha"] = "0" * 40
+        with self.assertRaisesRegex(ValueError, "github_publication_verifier_changed"):
+            endpoint.verify_assisted_publication(batch_id, merge_sha)
+        self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
 
     def test_expected_publication_manifest_uses_pinned_date_across_utc_midnight(self):
         endpoint_type = self.require_endpoint()

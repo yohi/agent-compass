@@ -1391,6 +1391,68 @@ def _apply_selection_add(registry, candidate):
         )
 
 
+def materialize_source_updates(group: list[dict], context: dict) -> dict[str, bytes]:
+    """Materialize authenticated updates to ordinary monitored-source records.
+
+    Never alter guidance or the separate model-selection evidence registry.
+    Scoped evidence is usable only against the exact live source record.
+    """
+    ordered = _ordered_group(group)
+    sources = context.get("sources")
+    selection = context.get("selection_registry")
+    if not isinstance(sources, dict) or not isinstance(selection, dict) \
+            or not isinstance(selection.get("sources"), list):
+        raise ValueError("source_update_context")
+    selection_ids = {row["id"] for row in selection["sources"]}
+    working = copy.deepcopy(sources)
+    receipts = context.get("receipts", {})
+    seen = set()
+    for candidate in ordered:
+        ident = candidate["source_id"]
+        if candidate["type"] != "SOURCE_UPDATE" or ident in seen \
+                or ident in selection_ids:
+            raise ValueError("source_update_domain_conflict")
+        seen.add(ident)
+        row = working.get(ident)
+        if not isinstance(row, dict) or row.get("id") != ident \
+                or row.get("target") != candidate["target"] \
+                or candidate["expected_record_digest"] != hashlib.sha256(canonical(row)).hexdigest():
+            raise ValueError("source_update_record_changed")
+        scoped = _candidate_context(context, candidate["candidate_id"])
+        if not isinstance(scoped.get("sources"), dict) \
+                or scoped["sources"].get(ident) != row:
+            raise ValueError("source_update_record_changed")
+        scoped["sources"] = copy.deepcopy(working)
+        assessment = assess(candidate, receipts.get(candidate["candidate_id"]), scoped)
+        if assessment["disposition"] != "READY":
+            raise ValueError("source_update_not_ready")
+        proposed = candidate["proposed"]
+        operation = candidate["operation_kind"]
+        if operation == "SEMANTIC":
+            # An independently adopted changed fingerprint is not a successful
+            # unchanged refresh. Keep the old review/inspection dates.
+            changes = {
+                "content_sha256": proposed["content_sha256"],
+                "verification_state": "STALE",
+                "last_error": "verified_changed",
+            }
+        elif operation == "SUPPRESS":
+            if not set(proposed) <= {"verification_state", "last_attempt_at", "last_error"}:
+                raise ValueError("source_update_maintenance_fields")
+            changes = proposed
+        elif operation in {"REFRESH", "RESTORE"}:
+            if not set(proposed) <= {
+                "checked", "content_sha256", "expires", "inspected",
+                "last_attempt_at", "last_error", "verification_state",
+            }:
+                raise ValueError("source_update_maintenance_fields")
+            changes = proposed
+        else:
+            raise ValueError("source_update_operation")
+        row.update(copy.deepcopy(changes))
+    return {"registry/sources.json": _encode(list(working.values()))}
+
+
 def plan_selection(candidate: dict, context: dict) -> dict[str, bytes]:
     """Materialize one authenticated selection admission or maintenance candidate."""
     try:

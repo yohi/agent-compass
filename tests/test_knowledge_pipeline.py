@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import auto_adoption
 import knowledge_pipeline
@@ -857,43 +857,49 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(observed[0][0]["id"], "fixture")
         self.assertEqual(observed[0][1], content)
 
-    def test_suppressed_source_is_not_selected_for_extraction(self):
-        row = source("suppressed")
-        row["verification_state"] = "SUPPRESSED"
-        endpoint = PipelineEndpoint(sources=[row])
-        endpoint.snapshot["context"]["sources"] = {"suppressed": row}
-        content = "Previously suppressed source content."
-        selected = []
+    def test_extraction_eligibility_respects_source_verification_state(self):
+        # Explicit scenario inputs, not the live registry's state.
+        for verification_state, expected in (
+            ("UNVERIFIED", ["fixture"]),
+            ("ACTIVE", ["fixture"]),
+            ("STALE", []),
+            ("UNAVAILABLE", []),
+            ("SUPPRESSED", []),
+        ):
+            with self.subTest(verification_state=verification_state):
+                row = source("fixture")
+                row["verification_state"] = verification_state
+                endpoint = PipelineEndpoint(sources=[row])
+                endpoint.snapshot["context"]["sources"] = {"fixture": row}
+                content = "Synthetic verified source content."
+                selected = []
 
-        def fetch(source_row, _):
-            return {
-                "complete": True,
-                "normalized_content": content,
-                "final_url": source_row["url"],
-                "sha256": hashlib.sha256(content.encode()).hexdigest(),
-            }
+                def fetch(source_row, _):
+                    return {
+                        "complete": True,
+                        "normalized_content": content,
+                        "final_url": source_row["url"],
+                        "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                    }
 
-        with patch.object(
-            knowledge_domains, "select_revalidation",
-            return_value=[{
-                "source_id": "suppressed", "priority": "DUE",
-                "reason": "restore_probe",
-            }],
-        ), patch.object(knowledge_domains, "observe_source", return_value=[]):
-            knowledge_pipeline.run(
-                "assisted",
-                CountingStore(),
-                {
-                    "fetch_source": fetch,
-                    "extract": lambda source_row, *_: selected.append(source_row["id"])
-                    or {"status": "CONTINUE", "candidates": []},
-                },
-                endpoint,
-                Clock(),
-                stage="maintenance",
-            )
+                with patch.object(
+                    knowledge_domains, "select_revalidation",
+                    return_value=[{
+                        "source_id": "fixture", "priority": "DUE",
+                        "reason": "restore_probe",
+                    }],
+                ), patch.object(knowledge_domains, "observe_source", return_value=[]):
+                    knowledge_pipeline.run(
+                        "assisted", CountingStore(),
+                        {
+                            "fetch_source": fetch,
+                            "extract": lambda source_row, *_: selected.append(source_row["id"])
+                            or {"status": "CONTINUE", "candidates": []},
+                        },
+                        endpoint, Clock(), stage="maintenance",
+                    )
 
-        self.assertEqual(selected, [])
+                self.assertEqual(selected, expected)
 
     def test_extractor_quota_reconciliation_blocks_discovery(self):
         row = source("fixture")
@@ -935,6 +941,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(discovered, [])
         self.assertTrue(result["quota_reconciliation_required"])
+        self.assertEqual(result["status"], "QUOTA_RECONCILIATION_REQUIRED")
 
     def test_extractor_exception_refreshes_quota_reconciliation(self):
         row = source("fixture")
@@ -980,6 +987,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
 
         self.assertTrue(result["quota_reconciliation_required"])
+        self.assertEqual(result["status"], "QUOTA_RECONCILIATION_REQUIRED")
         self.assertGreater(len(load_calls), loads_at_failure[0])
 
     def test_pending_extraction_is_refetched_within_existing_revalidation_limit(self):
@@ -2354,7 +2362,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         calls = {"maintain": 0, "curate": 0}
         captured = []
 
-        def prepare(ready, curated, context, *_args):
+        def prepare(ready, curated, context, *_args, expected_batch_id=None):
+            self.assertIsNone(expected_batch_id)  # assisted path remains unchanged
             captured.append((
                 copy.deepcopy(ready), copy.deepcopy(curated), copy.deepcopy(context),
             ))
@@ -2430,6 +2439,216 @@ class KnowledgePipelineTests(unittest.TestCase):
                              ["AUTHENTICATED"])
             self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"], "READY")
             self.assertTrue(prepare.called)
+
+    def test_ordinary_maintenance_receipt_prepares_and_recovers_same_batch(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        ident = candidate["candidate_id"]
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        providers = {
+            "fetch_source": lambda *_: self.fail("curate must not fetch"),
+            "maintain": lambda *_: self.fail("receipt recovery must not reissue"),
+            "curate": lambda *_: self.fail("maintenance must not invoke curator"),
+        }
+        result = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(result["status"], "BATCH_PREPARED", result)
+        batch_id = result["batch_id"]
+        before = store.load()[1]
+        self.assertEqual(before["candidates"][ident]["state"], "BATCHED")
+        self.assertEqual(before["batches"][batch_id]["status"], "PREPARED")
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertIn("registry/sources.json", endpoint.created[batch_id]["files"])
+        endpoint.runtime.update({"run_id": 401, "job_id": 402})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        endpoint.snapshot["context"]["receipts"] = {}
+        with patch.object(endpoint, "create_batch", side_effect=AssertionError("duplicate batch")):
+            resumed = knowledge_pipeline.run(
+                "assisted", store, providers, endpoint, Clock(), stage="curate",
+            )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertEqual(resumed["batch_id"], batch_id)
+        self.assertEqual(store.load()[1], before)
+        self.assertEqual(len(endpoint.created), 1)
+
+    def test_owner_retirement_of_stale_batch_reobserves_and_rebatches(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        ident = candidate["candidate_id"]
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        old_id = first["batch_id"]
+        old_row = copy.deepcopy(store.load()[1]["batches"][old_id])
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.current_master = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                                 "event": "workflow_dispatch", "actor": "yohi",
+                                 "triggering_actor": "yohi"})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        endpoint.snapshot["sources"] = [
+            endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        ]
+        receipts = []
+
+        def maintain(value, obs, context, _store, fenced, _clock, authority):
+            receipt = knowledge_domains.maintenance_receipt(value, obs, context, authority)
+            pointer = knowledge_state.publish_receipt(receipt, fenced, authority)
+            receipts.append(receipt)
+            return {"candidate": value, "pointer": pointer}
+
+        proof = {"master_sha": "c" * 40, "pr_number": old_row["pr_number"],
+                 "head": old_row["head"], "reason": "owner_closed_unmerged_branch_deleted"}
+        endpoint.closed_unmerged_batch = lambda *_: proof
+        with patch.object(knowledge_domains, "select_revalidation",
+                          return_value=[{"source_id": candidate["source_id"]}]):
+            staged = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda *_: {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+                 "maintain": maintain},
+                endpoint, Clock(), stage="maintenance",
+            )
+        self.assertEqual(staged["batch_retirements"], [{"status": "RETIRED", "batch_id": old_id}])
+        self.assertEqual(staged.get("attestation_pending_candidate_ids"), [ident], staged)
+        retired = store.load()[1]["batches"][old_id]
+        self.assertEqual(retired, {**old_row, "status": "RETIRED", "retirement": proof})
+        self.assertEqual(store.load()[1]["candidates"][ident]["state"], "RECOVERABLE")
+        self.assertEqual(len(receipts), 1)
+        endpoint.attest(receipts[0])
+        endpoint.runtime.update({"run_id": 401, "job_id": 402})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        resumed = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
+        self.assertNotEqual(resumed["batch_id"], old_id)
+        self.assertEqual(store.load()[1]["batches"][old_id], retired)
+        self.assertEqual(len(endpoint.created), 2)
+
+    def test_retirement_requires_explicit_owner_dispatch_even_with_valid_proof(self):
+        for event, actor, triggering_actor, valid_proof in (
+            ("schedule", "yohi", "yohi", True),
+            ("workflow_dispatch", "other", "other", True),
+            ("workflow_dispatch", "yohi", "other", True),
+            ("workflow_dispatch", "other", "yohi", True),
+            ("workflow_dispatch", "yohi", "yohi", False),
+        ):
+            with self.subTest(event=event, actor=actor,
+                              triggering_actor=triggering_actor, proof=valid_proof):
+                candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+                endpoint.runtime.update({"run_id": 301, "job_id": 302})
+                endpoint.snapshot["context"]["candidate_contexts"] = {}
+                first = knowledge_pipeline.run(
+                    "assisted", store, {}, endpoint, Clock(), stage="curate",
+                )
+                self.assertEqual(first["status"], "BATCH_PREPARED", first)
+                batch_id = first["batch_id"]
+                before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+                endpoint.control["commit_sha"] = "c" * 40
+                endpoint.current_master = "c" * 40
+                endpoint.runtime.update({
+                    "master_sha": "c" * 40, "run_id": 103, "job_id": 104,
+                    "event": event, "actor": actor, "triggering_actor": triggering_actor,
+                })
+                endpoint.snapshot["context"]["master_sha"] = "c" * 40
+                proof = {
+                    "master_sha": "c" * 40, "pr_number": before["pr_number"],
+                    "head": before["head"], "reason": "owner_closed_unmerged_branch_deleted",
+                }
+                endpoint.closed_unmerged_batch = Mock(
+                    return_value=proof if valid_proof else None,
+                )
+                discover = Mock(return_value=[])
+                result = knowledge_pipeline.run(
+                    "assisted", store, {"discover_candidates": discover},
+                    endpoint, Clock(), stage="maintenance",
+                )
+                if event == "schedule":
+                    # A valid proof is available, but schedule is not approval.
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    self.assertNotIn("batch_retirements", result)
+                    self.assertIn(result["status"], {
+                        "MAINTENANCE_COMPLETE", "MAINTENANCE_STAGED", "HELD",
+                    })
+                    discover.assert_called_once()
+                elif actor != "yohi" or triggering_actor != "yohi":
+                    self.assertEqual(result["status"], "DENIED", result)
+                    endpoint.closed_unmerged_batch.assert_not_called()
+                    discover.assert_not_called()
+                else:
+                    self.assertEqual(result["batch_retirements"], [{
+                        "status": "HOLD", "batch_id": batch_id,
+                        "reason": "abandonment_unproven_or_batch_ineligible",
+                    }])
+                    endpoint.closed_unmerged_batch.assert_called_once()
+                state = store.load()[1]
+                self.assertEqual(state["batches"][batch_id], before)
+                self.assertEqual(state["batches"][batch_id]["status"], "PREPARED")
+                self.assertEqual(state["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+                self.assertEqual(len(endpoint.created), 1)
+
+    def test_autonomous_scheduled_retirement_requires_independent_owner_approval(self):
+        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.control = control_snapshot(mode="autonomous")
+        endpoint.runtime.update({"pipeline_mode": "autonomous", "run_id": 301, "job_id": 302})
+        endpoint.validation_authority = Mock(return_value=None)
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(first["status"], "VALIDATION_HELD", first)
+        batch_id = first["batch_id"]
+        row = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = endpoint.current_master = "c" * 40
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 401, "job_id": 402,
+                                 "event": "schedule", "actor": "yohi", "triggering_actor": "yohi"})
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        proof = {"master_sha": "c" * 40, "pr_number": row["pr_number"],
+                 "head": row["head"], "reason": "owner_closed_unmerged_branch_deleted"}
+        endpoint.closed_unmerged_batch = Mock(return_value=proof)
+        endpoint.owner_retirement_approval = Mock(return_value=None)
+        result = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="maintenance")
+        self.assertEqual(result["batch_retirements"][0]["status"], "HOLD")
+        self.assertEqual(store.load()[1]["batches"][batch_id], row)
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "BATCHED")
+        digest = hashlib.sha256(knowledge_state.retirement_approval_text(row, "c" * 40).encode()).hexdigest()
+        endpoint.owner_retirement_approval.return_value = {"comment_id": 19, "sha256": digest}
+        result = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="maintenance")
+        self.assertEqual(result["batch_retirements"], [{"status": "RETIRED", "batch_id": batch_id}])
+        retired = store.load()[1]["batches"][batch_id]
+        self.assertEqual(retired["status"], "RETIRED")
+        self.assertEqual(retired["retirement"], {
+            **proof, "reason": "owner_comment_closed_unmerged_branch_deleted",
+            "approval_comment_id": 19, "approval_sha256": digest,
+        })
+        self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"], "RECOVERABLE")
+        before = store.load()
+        invalid = copy.deepcopy(before[1])
+        invalid["batches"][batch_id]["retirement"]["approval_sha256"] = "0" * 64
+        with self.assertRaises(ValueError):
+            knowledge_state.validate_state(invalid)
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_retirement_denied_without_exact_closed_unmerged_proof(self):
+        _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run(
+            "assisted", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(first["status"], "BATCH_PREPARED", first)
+        before = store.load()
+        endpoint.current_master = "c" * 40
+        for proof in (None, {"status": "MERGED"}, {"status": "RACE"}):
+            endpoint.closed_unmerged_batch = lambda *_: proof
+            result = knowledge_batch.retire_stale_maintenance_batch(
+                first["batch_id"], "c" * 40, 7, endpoint, store,
+            )
+            self.assertEqual(result["status"], "HOLD")
+            self.assertEqual(store.load(), before)
 
     def test_maintenance_stage_reports_recovered_ready_candidate(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
@@ -2564,10 +2783,60 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(recovered["status"], "AUTHENTICATED")
         self.assertEqual(recovered["receipt"]["master_sha"], "c" * 40)
 
+    def test_distinct_historical_maintenance_receipts_do_not_conflict(self):
+        candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
+        context = copy.deepcopy(endpoint.snapshot["context"])
+        endpoint.runtime.update({"master_sha": "c" * 40, "run_id": 103, "job_id": 104})
+        context["master_sha"] = "c" * 40
+        binding = knowledge_pipeline._maintenance_candidate_context(
+            context, candidate, observation, context["sources"][candidate["source_id"]],
+            None, "2026-12-05",
+        )
+        authority = pipeline_authority(endpoint)
+        receipt = knowledge_domains.maintenance_receipt(candidate, observation, binding, authority)
+        knowledge_state.publish_receipt(receipt, endpoint, authority)
+        endpoint.attest(receipt)
+        # Historical authentication independently resolves the committed blob.
+        endpoint.committed_workflow_blobs["c" * 40] = {
+            authority["workflow_path"]: authority["workflow_blob_sha"],
+        }
+        endpoint.runtime.update({"master_sha": "d" * 40, "run_id": 105, "job_id": 106})
+        binding["master_sha"] = "d" * 40
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, binding, endpoint, pipeline_authority(endpoint),
+        )
+        self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
     def test_changed_master_and_workflow_receipt_certified_stale_master(self):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
         recovered = stale_recovered_under_dual_change(candidate, endpoint)
         self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_historical_maintenance_authentication_reuses_only_fresh_readback(self):
+        candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
+        with (
+            patch.object(endpoint, "get_comment", wraps=endpoint.get_comment) as comment,
+            patch.object(endpoint, "get_issue", wraps=endpoint.get_issue) as issue,
+            patch.object(endpoint, "get_run", wraps=endpoint.get_run) as run,
+            patch.object(endpoint, "get_attempt_jobs", wraps=endpoint.get_attempt_jobs) as jobs,
+            patch.object(endpoint, "get_step_log", wraps=endpoint.get_step_log) as log,
+        ):
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+            # Previous graph: two comment/issue reads, one run/jobs/log read.
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [1, 1, 1, 1, 1])
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertEqual(recovered["status"], "STALE_MASTER")
+            self.assertEqual([comment.call_count, issue.call_count, run.call_count,
+                              jobs.call_count, log.call_count], [2, 2, 2, 2, 2])
+            target = next(key for key, row in endpoint.comments.items()
+                          if candidate["candidate_id"] in row["body"])
+            endpoint.comments[target]["updated_at"] = "2026-12-06T01:00:00Z"
+            recovered = stale_recovered_under_dual_change(candidate, endpoint)
+            self.assertNotIn(recovered["status"], {"AUTHENTICATED", "STALE_MASTER"})
+            self.assertEqual(comment.call_count, 3)
+            self.assertEqual(log.call_count, 2)
 
     def test_wrong_workflow_blob_in_old_receipt_is_not_certified_stale_master(self):
         candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
@@ -3642,6 +3911,86 @@ class KnowledgePipelineTests(unittest.TestCase):
         batch = store.load()[1]["batches"][endpoint.plan["batch_id"]]
         self.assertEqual(batch["status"], "PREPARED")
 
+    def _assisted_merged_fixture(self):
+        result, store, endpoint = self._run_autonomous_flow(mode="assisted")
+        self.assertEqual(result["status"], "BATCH_PREPARED")
+        batch_id = result["batch_id"]
+        batch = store.load()[1]["batches"][batch_id]
+        # Model the Owner's external merge, not a pipeline merge request.
+        endpoint.canonical_merge_result = {
+            "status": "MERGED", "ancestor": True, "base": batch["base"],
+            "batch_id": batch_id, "tree_digest": batch["expected_tree"],
+            "receipt_digest": batch["file_digests"][batch["receipt_path"]],
+            "record_digests": batch["record_digests"], "merge_sha": "c" * 40,
+        }
+        # The corrective code merge has already advanced master past adoption.
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime["master_sha"] = "d" * 40
+        endpoint.snapshot["context"]["master_sha"] = "d" * 40
+        endpoint.snapshot["sources"] = []
+        endpoint.verify_assisted_publication = Mock(return_value={
+            "manifest_sha256": "8" * 64, "build_date": "2026-12-05",
+            "run_id": 901, "run_attempt": 1,
+        })
+        return batch_id, store, endpoint
+
+    def test_assisted_settles_historical_owner_merge_and_replay_is_idempotent(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        providers = {
+            "curate": lambda *_: self.fail("settled candidate invoked inference"),
+            "fetch_source": lambda *_: self.fail("unexpected source fetch"),
+            "discover_candidates": lambda *_: [],
+        }
+        result = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(result["assisted_reconciliations"][0]["status"], "PUBLISHED", result)
+        state = store.load()[1]
+        batch = state["batches"][batch_id]
+        self.assertEqual(batch["status"], "PUBLISHED")
+        self.assertEqual(batch["merge_sha"], "c" * 40)
+        self.assertEqual(batch["published_run_id"], 901)
+        self.assertEqual(batch["publication_manifest_sha256"], "8" * 64)
+        self.assertTrue(all(state["candidates"][item["candidate_id"]]["state"] == "MERGED"
+                            for item in batch["items"]))
+        before = store.load()
+        endpoint.verify_assisted_publication.reset_mock()
+        again = knowledge_pipeline.run(
+            "assisted", store, providers, endpoint, Clock(), stage="curate",
+        )
+        self.assertNotIn("assisted_reconciliations", again)
+        self.assertEqual(store.load(), before)
+        endpoint.verify_assisted_publication.assert_not_called()
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_assisted_unverified_publication_holds_then_retries_without_dispatch(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        success = endpoint.verify_assisted_publication.return_value
+        endpoint.verify_assisted_publication.return_value = {"status": "PUBLICATION_PENDING"}
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["status"], "ASSISTED_RECONCILIATION_HOLD")
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "MERGED")
+        self.assertNotIn("publication_manifest_sha256", store.load()[1]["batches"][batch_id])
+        endpoint.verify_assisted_publication.return_value = success
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["assisted_reconciliations"][0]["status"], "PUBLISHED", result)
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_assisted_unknown_merge_never_settles_or_dispatches(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        endpoint.canonical_merge_result = {"status": "RACE"}
+        before = store.load()
+        result = knowledge_pipeline.run("assisted", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["status"], "ASSISTED_RECONCILIATION_HOLD")
+        self.assertEqual(store.load(), before)
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PREPARED")
+        endpoint.verify_assisted_publication.assert_not_called()
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
     def test_lost_merge_response_reconciles_without_repeating_merge(self):
         result, _store, endpoint = self._run_autonomous_flow(
             endpoint_setup=lambda value: setattr(value, "lose_merge_response", True),
@@ -3664,6 +4013,107 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(resumed["status"], "PUBLISHED")
         self.assertEqual(endpoint.merge_calls, 1)
         self.assertEqual(endpoint.dispatch_calls, 1)
+
+    def test_autonomous_stale_prepared_batch_without_merge_is_held(self):
+        result, store, endpoint = self._run_autonomous_flow(
+            endpoint_setup=lambda value: setattr(value, "validation_authority", Mock(return_value=None)),
+        )
+        self.assertEqual(result["status"], "VALIDATION_HELD", result)
+        batch_id = result["batch_id"]
+        before = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime["master_sha"] = "d" * 40
+        endpoint.snapshot["context"]["master_sha"] = "d" * 40
+        outcome = knowledge_pipeline.run("autonomous", store, {}, endpoint, Clock(), stage="curate")
+        self.assertEqual(outcome["status"], "STALE_BATCH_HOLD", outcome)
+        self.assertEqual(store.load()[1]["batches"][batch_id], before)
+        self.assertEqual(len(endpoint.created), 1)
+        self.assertEqual(endpoint.merge_calls, 0)
+
+    def test_autonomous_lost_merge_settles_prepared_before_new_work(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        endpoint.control = control_snapshot(mode="autonomous")
+        endpoint.control["commit_sha"] = endpoint.current_master = "d" * 40
+        endpoint.runtime.update({"pipeline_mode": "autonomous", "master_sha": "d" * 40})
+        providers = {"curate": lambda *_: self.fail("unexpected inference"),
+                     "fetch_source": lambda *_: self.fail("unexpected fetch")}
+        result = knowledge_pipeline.run("autonomous", store, providers, endpoint, Clock(), stage="curate")
+        self.assertEqual(result["publication_reconciliations"][0]["status"], "PUBLISHED", result)
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PUBLISHED")
+        self.assertEqual(endpoint.merge_calls, 0)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_maintenance_quota_reconciliation_status(self):
+        for budget in (None, "curator", "extractor"):
+            with self.subTest(budget=budget):
+                state = empty_state()
+                if budget is not None:
+                    state["budgets"][budget]["reconciliation_required"] = True
+                store = CountingStore(state)
+                calls = []
+                result = knowledge_pipeline.run(
+                    "assisted", store,
+                    {"discover_candidates": lambda *_: calls.append("discover") or []},
+                    PipelineEndpoint(sources=[]), Clock(), stage="maintenance",
+                )
+                self.assertEqual(result["quota_reconciliation_required"], budget is not None)
+                self.assertEqual(
+                    result["status"],
+                    "QUOTA_RECONCILIATION_REQUIRED" if budget else "MAINTENANCE_COMPLETE",
+                )
+                self.assertEqual(calls, [] if budget else ["discover"])
+
+    def test_operational_classification_and_typed_advice_never_grant_authority(self):
+        cases = (
+            ({"status": "PUBLISHED"}, "NORMAL", "NO_ACTION"),
+            ({"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": False},
+             "NORMAL", "NO_ACTION"),
+            ({"status": "MAINTENANCE_STAGED", "quota_reconciliation_required": False},
+             "ATTESTATION_PENDING", "WAIT_NEXT_SCHEDULE"),
+            ({"status": "HELD", "quota_reconciliation_required": False},
+             "CANDIDATE_HELD", "HOLD"),
+            ({"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "MAINTENANCE_STAGED", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "HELD", "quota_reconciliation_required": True},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "QUOTA_RECONCILIATION_REQUIRED"},
+             "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "WAIT_QUOTA"}, "PROVIDER_QUOTA", "WAIT_NEXT_SCHEDULE"),
+            ({"status": "DENIED"}, "AUTHORITY_UNPROVEN", "OWNER_REQUIRED"),
+            ({"status": "VALIDATION_HELD", "validation_reason": "CI_APPROVAL_REQUIRED"},
+             "CI_APPROVAL_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "VALIDATION_HELD", "validation_reason": "CI_FAILURE"},
+             "CI_NON_SUCCESS", "OWNER_REQUIRED"),
+            ({"status": "STALE_BATCH_HOLD"}, "STALE_BATCH", "OWNER_REQUIRED"),
+            ({"status": "MANIFEST_MISMATCH"}, "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"),
+            ({"status": "ADAPTER_UNAVAILABLE", "http_status": 503}, "TRANSIENT_API_EVIDENCE", "HOLD"),
+            ({"status": "arbitrary-secret"}, "UNKNOWN", "HOLD"),
+        )
+        for summary, classification, action in cases:
+            observation = knowledge_pipeline.operation_status({**summary, "body": "secret"})
+            self.assertEqual((observation["classification"], observation["action"]),
+                             (classification, action))
+            self.assertNotIn("secret", json.dumps(observation))
+            self.assertFalse(observation["effect_authorized"])
+            proposal = {"schema_version": 1, "classification": classification, "action": action}
+            self.assertFalse(knowledge_pipeline.validate_operation_advice(observation, proposal)["effect_authorized"])
+            for forbidden in ({**proposal, "action": "MERGE"}, {**proposal, "command": "secret"},
+                              {**proposal, "classification": "NORMAL"} if classification != "NORMAL"
+                              else {**proposal, "schema_version": True}):
+                with self.assertRaises(ValueError):
+                    knowledge_pipeline.validate_operation_advice(observation, forbidden)
+        rate = knowledge_pipeline.operation_status(
+            {"status": "ADAPTER_UNAVAILABLE"}, {"rate_limit": {"kind": "PRIMARY"}},
+        )
+        self.assertEqual(rate["action"], "WAIT_NEXT_SCHEDULE")
+        rate_with_quota_hold = knowledge_pipeline.operation_status(
+            {"status": "MAINTENANCE_COMPLETE", "quota_reconciliation_required": True},
+            {"rate_limit": {"kind": "PRIMARY"}},
+        )
+        self.assertEqual(rate_with_quota_hold["classification"], "API_RATE_LIMIT")
+        self.assertEqual(rate_with_quota_hold["action"], "WAIT_NEXT_SCHEDULE")
 
     def test_run_reconciles_existing_merged_publication_without_new_merge(self):
         _result, store, endpoint = self._run_autonomous_flow(
@@ -3804,6 +4254,13 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
             self.assertEqual(delayed["status"], "PUBLICATION_PENDING")
             self.assertEqual(endpoint.dispatch_calls, 2)
+        endpoint.publication_results = [{"status": "FAILED"}]
+        before = store.load()
+        capped = knowledge_pipeline.resume(before[1]["batches"][batch_id], endpoint, store)
+        self.assertEqual(capped["status"], "HOLD")
+        self.assertEqual(capped["reason"], "publication_attempt_limit")
+        self.assertEqual(endpoint.dispatch_calls, 2)
+        self.assertEqual(store.load(), before)
 
     def test_extra_dispatch_requires_manual_reconciliation_without_new_post(self):
         def setup(endpoint):

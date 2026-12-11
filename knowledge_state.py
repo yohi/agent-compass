@@ -30,6 +30,11 @@ STATE_REF = "refs/heads/knowledge-state/v1"
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_RECORD_BYTES = 64 * 1024
 MAX_STATE_ITEMS = 5000
+# Operating limits are per invocation; these independent structural ceilings
+# bound durable counters even after an Owner lowers the configured limit.
+DEFAULT_CURATOR_QUOTA = (10, 300)
+MAX_CURATOR_DAILY = 30
+MAX_CURATOR_MONTHLY = 300
 MAX_DRAIN_OBLIGATIONS = 128
 MAX_RECEIPT_BYTES = 64 * 1024
 MAX_RECEIPT_LOOKUP = 100
@@ -72,6 +77,33 @@ MAINTENANCE_FETCH_STATUSES = frozenset({
 def _require(condition, code):
     if not condition:
         raise ValueError(code)
+
+
+def validate_curator_quota(limits):
+    """Validate immutable (daily, monthly) limits independently of state."""
+    _require(type(limits) is tuple and len(limits) == 2, "curator_quota")
+    daily, monthly = limits
+    _require(type(daily) is int and type(monthly) is int
+             and 1 <= daily <= MAX_CURATOR_DAILY
+             and daily <= monthly <= MAX_CURATOR_MONTHLY, "curator_quota")
+    return limits
+
+
+def curator_quota_from_environment(env):
+    """Resolve the trusted job environment once; unset Actions vars are empty."""
+    values = []
+    for name, default in zip(
+        ("KNOWLEDGE_CURATOR_DAILY_LIMIT", "KNOWLEDGE_CURATOR_MONTHLY_LIMIT"),
+        DEFAULT_CURATOR_QUOTA,
+    ):
+        raw = env.get(name, "")
+        if raw == "":
+            values.append(default)
+        else:
+            _require(isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]{0,2}", raw),
+                     "curator_quota")
+            values.append(int(raw))
+    return validate_curator_quota(tuple(values))
 
 
 def _sha256(value, code):
@@ -193,8 +225,8 @@ def _validate_budget(state):
              "curator_month")
     _require(curator["day_utc"] == "" or curator["month_utc"] == curator["day_utc"][:7],
              "curator_day_month")
-    _require(type(curator["daily"]) is int and 0 <= curator["daily"] <= 10
-             and type(curator["monthly"]) is int and 0 <= curator["monthly"] <= 300
+    _require(type(curator["daily"]) is int and 0 <= curator["daily"] <= MAX_CURATOR_DAILY
+             and type(curator["monthly"]) is int and 0 <= curator["monthly"] <= MAX_CURATOR_MONTHLY
              and curator["daily"] <= curator["monthly"], "curator_counters")
     _require(type(curator["last_request"]) is int and curator["last_request"] >= 0,
              "curator_last_request")
@@ -226,6 +258,111 @@ def _validate_budget(state):
     _require(type(extractor["reconciliation_required"]) is bool, "extractor_reconciliation_flag")
     _require(extractor["day_pacific"] or not extractor["usage"]
              or extractor["reconciliation_required"], "extractor_missing_day")
+
+
+def _validate_operational_budget(row):
+    """Optional, separate free-only operational budget; old state stays readable."""
+    _require(isinstance(row, dict) and set(row) == {
+        "day_utc", "daily", "monthly", "run_id", "master_sha", "epoch", "status",
+    }, "operational_budget_shape")
+    _valid_day(row["day_utc"], "operational_budget_day")
+    _require(type(row["daily"]) is int and row["daily"] == 1
+             and type(row["monthly"]) is int and 1 <= row["monthly"] <= 10
+             and type(row["run_id"]) is int and row["run_id"] > 0
+             and type(row["epoch"]) is int and row["epoch"] > 0
+             and isinstance(row["status"], str) and row["status"] in {"RESERVED", "FINISHED", "CHARGED_UNKNOWN"},
+             "operational_budget_values")
+    _git_sha(row["master_sha"], "operational_budget_master")
+
+
+OPERATIONAL_TERMINAL_CONCLUSIONS = frozenset({
+    "success", "failure", "cancelled", "timed_out", "action_required",
+    "neutral", "skipped", "stale", "startup_failure",
+})
+
+
+def operational_reservation_id(row):
+    """Bind the entire charged reservation to this repository and purpose."""
+    _validate_operational_budget(row)
+    _require(row["status"] == "RESERVED", "operational_reservation_status")
+    return hashlib.sha256(canonical({
+        "schema_version": 1, "kind": "operational_advice",
+        "repository": "yohi/agent-compass", "reservation": row,
+    })).hexdigest()
+
+
+def _validate_operational_reconciliations(state):
+    history = state.get("operational_reconciliations", {})
+    _require(isinstance(history, dict) and len(history) <= MAX_STATE_ITEMS,
+             "operational_reconciliation_history")
+    for ident, record in history.items():
+        _require(isinstance(record, dict) and set(record) == {
+            "reservation", "outcome", "approval_run_id", "approval_run_attempt",
+            "owner_id", "stop_master_sha", "stop_epoch", "target_run_attempt",
+            "target_conclusion",
+        }, "operational_reconciliation_shape")
+        _require(ident == operational_reservation_id(record["reservation"])
+                 and record["outcome"] == "CHARGED_UNKNOWN",
+                 "operational_reconciliation_identity")
+        for field in ("approval_run_id", "approval_run_attempt", "owner_id",
+                      "stop_epoch", "target_run_attempt"):
+            _require(type(record[field]) is int and record[field] > 0,
+                     "operational_reconciliation_integer")
+        _git_sha(record["stop_master_sha"], "operational_reconciliation_master")
+        _require(record["stop_epoch"] > record["reservation"]["epoch"]
+                 and record["approval_run_id"] != record["reservation"]["run_id"]
+                 and isinstance(record["target_conclusion"], str)
+                 and record["target_conclusion"] in OPERATIONAL_TERMINAL_CONCLUSIONS,
+                 "operational_reconciliation_proof")
+        _record_size(record)
+    row = state.get("operational_budget")
+    if history:
+        _require(isinstance(row, dict), "operational_reconciliation_budget_missing")
+        seen_runs, seen_days = set(), set()
+        for record in history.values():
+            prior = record["reservation"]
+            _require(prior["run_id"] not in seen_runs and prior["day_utc"] not in seen_days,
+                     "operational_reconciliation_duplicate")
+            seen_runs.add(prior["run_id"])
+            seen_days.add(prior["day_utc"])
+            _require(
+                (prior["run_id"] < row["run_id"] and prior["day_utc"] < row["day_utc"])
+                or (row["status"] == "CHARGED_UNKNOWN"
+                    and prior == {**row, "status": "RESERVED"}),
+                "operational_reconciliation_order",
+            )
+    if isinstance(row, dict) and row.get("status") == "CHARGED_UNKNOWN":
+        original = {**row, "status": "RESERVED"}
+        _require(operational_reservation_id(original) in history,
+                 "operational_reconciliation_missing")
+
+
+def reserve_operational_advice(state, runtime, now):
+    """Charge one request before sending; never refund or replay an uncertain request."""
+    validate_state(state)
+    instant = _utc_datetime(now)
+    day = instant.date().isoformat()
+    old = state.get("operational_budget")
+    run_id = runtime.get("run_id")
+    _require(type(run_id) is int and run_id > 0, "operational_run_id")
+    if old is not None:
+        if old["status"] == "RESERVED":
+            return "RECONCILIATION_REQUIRED"
+        if run_id <= old["run_id"] or day <= old["day_utc"]:
+            return "WAIT_QUOTA"
+        monthly = old["monthly"] if day[:7] == old["day_utc"][:7] else 0
+        if monthly >= 10:
+            return "WAIT_QUOTA"
+    else:
+        monthly = 0
+    row = {
+        "day_utc": day, "daily": 1, "monthly": monthly + 1, "run_id": run_id,
+        "master_sha": runtime["master_sha"], "epoch": runtime["control_epoch"],
+        "status": "RESERVED",
+    }
+    _validate_operational_budget(row)
+    state["operational_budget"] = row
+    return "RESERVED"
 
 
 def _validate_blocked(value, code, *, extractor=False):
@@ -302,12 +439,33 @@ def _validate_drain_obligations(obligations):
                  "state_drain_obligation")
 
 
+def retirement_approval_text(batch, master_sha):
+    """Exact, single-purpose Owner comment; never execute free-form PR text."""
+    _require(isinstance(batch, dict), "retirement_approval_batch")
+    _sha256(batch.get("batch_id"), "retirement_approval_batch")
+    for field in ("base", "head"):
+        _git_sha(batch.get(field), "retirement_approval_identity")
+    _git_sha(master_sha, "retirement_approval_master")
+    _require(master_sha != batch["base"], "retirement_approval_stale")
+    for field in ("pr_number", "control_epoch"):
+        _require(type(batch.get(field)) is int and batch[field] > 0,
+                 "retirement_approval_identity")
+    payload = {
+        "schema_version": 1, "kind": "RETIRE_STALE_MAINTENANCE_BATCH",
+        "batch_id": batch["batch_id"], "base": batch["base"],
+        "head": batch["head"], "pr_number": batch["pr_number"],
+        "control_epoch": batch["control_epoch"], "master_sha": master_sha,
+    }
+    return "KNOWLEDGE_RETIREMENT_APPROVAL " + _canonical_bytes(payload).decode("utf-8")
+
+
 def validate_state(state: dict) -> KnowledgeState:
     """Validate the complete canonical state and all bounded per-record maps."""
     root_fields = {
         "schema_version", "candidates", "attempts", "batches", "budgets", "migration",
     }
-    optional_fields = {"drain_obligations", "extraction_work", "extraction_progress"}
+    optional_fields = {"drain_obligations", "extraction_work", "extraction_progress",
+                       "operational_budget", "operational_reconciliations"}
     _require(isinstance(state, dict) and root_fields <= set(state)
              and set(state) <= root_fields | optional_fields, "state_shape")
     _require(type(state["schema_version"]) is int and state["schema_version"] == SCHEMA_VERSION,
@@ -479,6 +637,35 @@ def validate_state(state: dict) -> KnowledgeState:
     for ident, value in batches.items():
         _sha256(ident, "batch_id")
         _require(isinstance(value, dict), "batch_record")
+        if value.get("status") == "RETIRED" or "retirement" in value:
+            marker = value.get("retirement")
+            _require(value.get("status") == "RETIRED"
+                     and value.get("batch_id") == ident
+                     and isinstance(marker, dict)
+                     and (
+                         (set(marker) == {"master_sha", "pr_number", "head", "reason"}
+                          and marker.get("reason") == "owner_closed_unmerged_branch_deleted")
+                         or (set(marker) == {
+                             "master_sha", "pr_number", "head", "reason",
+                             "approval_comment_id", "approval_sha256",
+                         } and marker.get("reason") == "owner_comment_closed_unmerged_branch_deleted"
+                            and type(marker.get("approval_comment_id")) is int
+                            and marker["approval_comment_id"] > 0
+                            and marker.get("approval_sha256") == hashlib.sha256(
+                                retirement_approval_text(value, marker["master_sha"]).encode("utf-8"),
+                            ).hexdigest())
+                     )
+                     and type(marker.get("pr_number")) is int
+                     and marker["pr_number"] > 0
+                     and marker["pr_number"] == value.get("pr_number")
+                     and marker["head"] == value.get("head")
+                     and marker["master_sha"] != value.get("base")
+                     and not any(field in value for field in (
+                         "merge_sha", "publication_manifest_sha256", "publication_dispatch",
+                     )), "batch_retirement_shape")
+            _git_sha(marker["master_sha"], "batch_retirement_master")
+            _git_sha(marker["head"], "batch_retirement_head")
+            _git_sha(value.get("base"), "batch_retirement_base")
         if "publication_manifest_sha256" in value:
             _sha256(
                 value["publication_manifest_sha256"],
@@ -541,6 +728,9 @@ def validate_state(state: dict) -> KnowledgeState:
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)
+    if "operational_budget" in state:
+        _validate_operational_budget(state["operational_budget"])
+    _validate_operational_reconciliations(state)
     if "drain_obligations" in state:
         _validate_drain_obligations(state["drain_obligations"])
     migration = state["migration"]
@@ -672,6 +862,10 @@ class GitStateBackend:
             "budgets": state["budgets"],
             "migration": state["migration"],
         }
+        if "operational_budget" in state:
+            meta["operational_budget"] = state["operational_budget"]
+        if "operational_reconciliations" in state:
+            meta["operational_reconciliations"] = state["operational_reconciliations"]
         if "drain_obligations" in state:
             meta["drain_obligations"] = state["drain_obligations"]
         if "extraction_progress" in state:
@@ -732,6 +926,7 @@ class GitStateBackend:
         _require(meta_fields <= set(meta)
                  and set(meta) <= meta_fields | {
                      "drain_obligations", "extraction_progress", "extraction_work_present",
+                     "operational_budget", "operational_reconciliations",
                  },
                  "state_meta_shape")
         if "extraction_work_present" in meta:
@@ -744,6 +939,10 @@ class GitStateBackend:
             "budgets": meta["budgets"],
             "migration": meta["migration"],
         }
+        if "operational_budget" in meta:
+            state["operational_budget"] = meta["operational_budget"]
+        if "operational_reconciliations" in meta:
+            state["operational_reconciliations"] = meta["operational_reconciliations"]
         if "drain_obligations" in meta:
             state["drain_obligations"] = meta["drain_obligations"]
         if "extraction_progress" in meta:
@@ -933,7 +1132,8 @@ def begin_extraction(state, source_id, source_sha256):
     return row
 
 
-def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime) -> dict:
+def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime, *,
+            curator_quota=DEFAULT_CURATOR_QUOTA) -> dict:
     """Reserve quota in the state before inference; reservations are never refunded."""
     validate_state(state)
     _sha256(candidate_id, "reservation_candidate")
@@ -944,6 +1144,7 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
     instant = _utc_datetime(now)
     kind = route.get("kind")
     if kind == "curator":
+        daily_limit, monthly_limit = validate_curator_quota(curator_quota)
         provider, model = route.get("provider"), route.get("model")
         if not isinstance(provider, str) or not isinstance(model, str) \
                 or not advisory.valid_model(provider, model):
@@ -957,9 +1158,9 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
         if "all" in budget["blocked"] or provider in budget["blocked"] \
                 or model in budget["blocked"]:
             return _wait("curator_provider_blocked")
-        if budget["daily"] >= 10:
+        if budget["daily"] >= daily_limit:
             return _wait("curator_daily_limit")
-        if budget["monthly"] >= 300:
+        if budget["monthly"] >= monthly_limit:
             return _wait("curator_monthly_limit")
         attempts = state["candidates"][candidate_id]["attempts"]["curation"]
         if attempts >= 4:
@@ -1637,9 +1838,19 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
         raise ValueError("receipt_step_failed")
     _require(matching_steps[0].get("conclusion") == "success", "receipt_step")
     try:
-        log = endpoint.get_step_log(
-            receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
-        )
+        # Reuse the exact jobs page fetched and validated above only within
+        # this authentication. Adapters without this method retain their
+        # original log contract. Every new authentication reads run/jobs anew.
+        scoped_log = getattr(endpoint, "get_receipt_step_log", None)
+        if callable(scoped_log):
+            log = scoped_log(
+                receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
+                expected_step, jobs_page,
+            )
+        else:
+            log = endpoint.get_step_log(
+                receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
+            )
     except Exception:
         raise ValueError("receipt_log_unavailable") from None
     _require(isinstance(log, str), "receipt_log")
@@ -1653,17 +1864,10 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(sum(line == expected for line in lines) == 1, "receipt_attestation")
 
 
-def authenticate_receipt(
-    pointer: ReceiptPointer,
-    candidate: dict,
-    context: dict,
-    endpoint: object,
-    authority: dict,
-) -> DecisionReceipt | MaintenanceReceipt:
-    """Return a receipt only after API identity, run, step, log, and bindings pass."""
+def _read_bound_receipt(pointer, endpoint, authority):
+    """Fresh comment and issue readback bound to the exact receipt digest."""
     _validate_authority(authority)
     _validate_pointer(pointer)
-    _require(isinstance(context, dict), "receipt_context")
     issue_number = authority.get("issue_number") if isinstance(authority, dict) else None
     _require(pointer["issue_number"] == issue_number, "receipt_pointer_issue_binding")
     try:
@@ -1679,12 +1883,31 @@ def authenticate_receipt(
              and issue.get("url") == _authority_issue_url(authority, pointer["issue_number"]),
              "receipt_issue_binding")
     receipt = _parse_comment_body(comment.get("body"))
-    _validate_receipt(receipt, authority)
     digest = hashlib.sha256(_canonical_bytes(receipt)).hexdigest()
     _require(digest == pointer["receipt_sha256"], "receipt_pointer_digest_binding")
+    return receipt
+
+
+def _authenticate_readback(receipt, pointer, candidate, context, endpoint, authority):
+    """Verify all authority and attestation bindings on the fresh readback."""
+    _require(isinstance(context, dict), "receipt_context")
+    _validate_receipt(receipt, authority)
     _validate_bindings(receipt, candidate, context, authority)
     _authenticate_run(receipt, pointer["comment_id"], endpoint, authority)
     return deepcopy(receipt)
+
+
+def authenticate_receipt(
+    pointer: ReceiptPointer,
+    candidate: dict,
+    context: dict,
+    endpoint: object,
+    authority: dict,
+) -> DecisionReceipt | MaintenanceReceipt:
+    """Return a receipt only after API identity, run, step, log, and bindings pass."""
+    _require(isinstance(context, dict), "receipt_context")
+    receipt = _read_bound_receipt(pointer, endpoint, authority)
+    return _authenticate_readback(receipt, pointer, candidate, context, endpoint, authority)
 
 
 def _receipt_from_comment(comment):
@@ -1983,53 +2206,46 @@ def recover_maintenance_receipt_for_candidate(
                 "locator_digest": receipt.get("locator_digest"),
             })
             try:
-                trusted = authenticate_receipt(
-                    pointer, value, bound_context, endpoint, authority,
+                fresh = _read_bound_receipt(pointer, endpoint, authority)
+            except (ValueError, TypeError, KeyError) as exc:
+                if str(exc).endswith("_unavailable"):
+                    return {"status": "UNAVAILABLE"}
+                unresolved_matches += 1
+                continue
+            # A different master cannot satisfy current authority. Choose
+            # historical authority only from this fresh digest-bound readback.
+            old_master = fresh.get("master_sha")
+            historical = isinstance(old_master, str) and old_master != authority["master_sha"]
+            selected_authority = authority
+            selected_context = bound_context
+            if historical:
+                real_blob = endpoint.committed_workflow_blob_sha(
+                    old_master, authority["workflow_path"],
+                )
+                selected_authority = {**authority, "master_sha": old_master,
+                                      "workflow_blob_sha": real_blob}
+                selected_context = {
+                    **bound_context, "master_sha": old_master,
+                    "workflow_blob_sha": real_blob,
+                    "context_digest": fresh.get("context_digest"),
+                    "policy_identity": fresh.get("policy_identity"),
+                }
+            try:
+                trusted = _authenticate_readback(
+                    fresh, pointer, value, selected_context, endpoint, selected_authority,
                 )
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
                 if str(exc) == "receipt_step_failed":
                     failed_steps += 1
-                    continue
-                if str(exc) == "receipt_run_pending":
+                elif str(exc) == "receipt_run_pending":
                     pending_matches += 1
-                    continue
-                old_master = receipt.get("master_sha")
-                if isinstance(old_master, str) and old_master != authority["master_sha"]:
-                    # The attested receipt alone is not independent evidence
-                    # for the workflow binding; cross-check the committed
-                    # workflow file at the receipt's master first.
-                    real_blob = endpoint.committed_workflow_blob_sha(
-                        old_master, authority["workflow_path"],
-                    )
-                    old_authority = deepcopy(authority)
-                    old_authority["master_sha"] = old_master
-                    old_authority["workflow_blob_sha"] = real_blob
-                    old_context = deepcopy(bound_context)
-                    old_context.update({
-                        "master_sha": old_master,
-                        "workflow_blob_sha": real_blob,
-                        "context_digest": receipt.get("context_digest"),
-                        "policy_identity": receipt.get("policy_identity"),
-                    })
-                    try:
-                        stale = authenticate_receipt(
-                            pointer, value, old_context, endpoint, old_authority,
-                        )
-                    except (ValueError, TypeError, KeyError) as stale_exc:
-                        if str(stale_exc).endswith("_unavailable"):
-                            return {"status": "UNAVAILABLE"}
-                        if str(stale_exc) == "receipt_step_failed":
-                            failed_steps += 1
-                        elif str(stale_exc) == "receipt_run_pending":
-                            pending_matches += 1
-                        else:
-                            unresolved_matches += 1
-                    else:
-                        stale_authenticated.append(stale)
                 else:
                     unresolved_matches += 1
+                continue
+            if historical:
+                stale_authenticated.append(trusted)
                 continue
             observation = {
                 "observation_id": trusted["observation_id"],
@@ -2048,7 +2264,10 @@ def recover_maintenance_receipt_for_candidate(
                 return {"status": "CONFLICT"}
     except (ValueError, TypeError, KeyError):
         return {"status": "UNAVAILABLE"}
-    if not authenticated and len(stale_authenticated) > 1:
+    # Distinct historical masters can have completed re-observations.
+    # They authorize no current adoption; same-master duplicates still conflict.
+    stale_masters = [receipt["master_sha"] for receipt in stale_authenticated]
+    if not authenticated and len(stale_masters) != len(set(stale_masters)):
         return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, observation = authenticated[0]
@@ -2062,7 +2281,7 @@ def recover_maintenance_receipt_for_candidate(
         # Pending execution is neither authenticated nor certified stale/failed.
         # Do not reobserve or reissue while the producing run is still active.
         return {"status": "PENDING_ATTESTATION"}
-    if stale_authenticated:
+    if stale_authenticated and not unresolved_matches:
         return {"status": "STALE_MASTER"}
     if failed_steps and not unresolved_matches:
         return {"status": "FAILED_STEP"}

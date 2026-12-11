@@ -2,7 +2,7 @@ name: Knowledge pipeline
 
 on:
   schedule:
-    - cron: "47 3 * * *"
+    - cron: "47 18 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -13,7 +13,12 @@ on:
           - offline
           - assisted
           - autonomous
+          - reconcile-operational
         default: offline
+      reservation_id:
+        description: "Exact charged reservation SHA-256 for stopped Owner reconciliation only"
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -62,6 +67,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      KNOWLEDGE_CURATOR_DAILY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_DAILY_LIMIT }}
+      KNOWLEDGE_CURATOR_MONTHLY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_MONTHLY_LIMIT }}
     concurrency:
       group: agent-compass-knowledge-writer
       cancel-in-progress: false
@@ -100,6 +108,16 @@ jobs:
           echo "KNOWLEDGE_STEP_LOG_BEGIN Maintain and attest evidence"
           python knowledge_github.py --stage maintenance
           echo "KNOWLEDGE_STEP_LOG_END Maintain and attest evidence"
+      - name: Mint scoped batch PR token
+        id: batch-pr-token
+        if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' && vars.KNOWLEDGE_BATCH_APP_CI == 'true' }}
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.KNOWLEDGE_BATCH_APP_CLIENT_ID }}
+          private-key: ${{ secrets.KNOWLEDGE_BATCH_APP_PRIVATE_KEY }}
+          owner: yohi
+          repositories: agent-compass
+          permission-pull-requests: write
       - name: Curate and attest decision
         if: ${{ vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' || vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' }}
         env:
@@ -108,6 +126,12 @@ jobs:
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
           KNOWLEDGE_ATTESTATION_STEP: Curate and attest decision
+          KNOWLEDGE_BATCH_APP_CI: ${{ vars.KNOWLEDGE_BATCH_APP_CI }}
+          KNOWLEDGE_BATCH_PR_TOKEN: ${{ steps.batch-pr-token.outputs.token }}
+          KNOWLEDGE_OPERATION_ADVICE_ENABLED: ${{ vars.KNOWLEDGE_OPERATION_ADVICE_ENABLED }}
+          KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED: ${{ vars.KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED }}
+          KNOWLEDGE_OPERATION_OPENROUTER_MODEL: ${{ vars.KNOWLEDGE_OPERATION_OPENROUTER_MODEL }}
+          KNOWLEDGE_OPERATION_OPENROUTER_KEY: ${{ secrets.KNOWLEDGE_OPERATION_OPENROUTER_KEY }}
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           NVIDIA_FREE_TIER_CONFIRMED: ${{ vars.NVIDIA_FREE_TIER_CONFIRMED }}
           NVIDIA_PROTOTYPE_USE_CONFIRMED: ${{ vars.NVIDIA_PROTOTYPE_USE_CONFIRMED }}
@@ -123,3 +147,36 @@ jobs:
           echo "KNOWLEDGE_STEP_LOG_BEGIN Curate and attest decision"
           python knowledge_github.py --stage curate
           echo "KNOWLEDGE_STEP_LOG_END Curate and attest decision"
+
+
+  reconcile-operational:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.mode == 'reconcile-operational'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: agent-compass-knowledge-writer
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Reconcile exact charged operational reservation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_OPERATIONAL_RECONCILE: 'true'
+          KNOWLEDGE_OPERATIONAL_RESERVATION_ID: ${{ inputs.reservation_id }}
+        run: python knowledge_github.py --stage reconcile-operational

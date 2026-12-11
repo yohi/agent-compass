@@ -11,6 +11,7 @@ import auto_adoption
 import knowledge_domains
 from knowledge_state import (
     authenticate_receipt, compatible_curator_receipt_context, validate_receipt_authority,
+    retirement_approval_text,
 )
 from knowledge_types import canonical, revision_digest, validate_candidate
 
@@ -113,7 +114,7 @@ def _candidate_context(context: dict, candidate_id: str) -> dict:
 
 def _group_priority(group: list[dict]) -> tuple[int, str]:
     protective = any(
-        item["type"] == "SELECTION_EVIDENCE_UPDATE"
+        item["type"] in {"SELECTION_EVIDENCE_UPDATE", "SOURCE_UPDATE"}
         and item["operation_kind"] == "SUPPRESS"
         for item in group
     )
@@ -225,6 +226,37 @@ def _materialize_component(group: list[dict], context: dict) -> dict[str, bytes]
         return knowledge_domains.plan_registration(group[0], registration_context)
     if not types <= _SELECTION_TYPES:
         raise ValueError("batch_domain_component_mixed")
+
+    # SOURCE_UPDATE is shared by ordinary source monitoring and selection
+    # cohorts. Route from the trusted root registries, not a candidate claim
+    # or its scoped evidence map. Ambiguous IDs require owner disposition.
+    source_updates = [item for item in group if item["type"] == "SOURCE_UPDATE"]
+    if source_updates:
+        sources = context.get("sources")
+        selection = context.get("selection_registry")
+        if not isinstance(sources, dict) or not isinstance(selection, dict) \
+                or not isinstance(selection.get("sources"), list):
+            raise ValueError("source_update_context")
+        selection_rows = selection["sources"]
+        if any(not isinstance(row, dict) or not isinstance(row.get("id"), str)
+               for row in selection_rows):
+            raise ValueError("source_update_context")
+        selection_ids = {row["id"] for row in selection_rows}
+        if len(selection_ids) != len(selection_rows):
+            raise ValueError("source_update_context")
+        ordinary = []
+        for item in source_updates:
+            ident = item["source_id"]
+            if ident in sources and ident in selection_ids:
+                raise ValueError("source_update_domain_conflict")
+            if ident in sources:
+                ordinary.append(item)
+            elif ident not in selection_ids:
+                raise ValueError("source_update_record_changed")
+        if ordinary:
+            if len(ordinary) != len(group):
+                raise ValueError("source_update_domain_conflict")
+            return knowledge_domains.materialize_source_updates(group, context)
 
     working = copy.deepcopy(context)
     ordered = knowledge_domains._ordered_group(group)
@@ -1026,6 +1058,81 @@ def validate_batch(
     }
 
 
+def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
+                                   endpoint: object, store: object, *,
+                                   require_approval: bool = False) -> dict:
+    """Retire only an exactly identified, provably unmerged abandoned batch.
+
+    Assisted retains explicit Owner dispatch. Separately enabled autonomous
+    scheduled maintenance requires an independently authenticated exact Owner
+    comment in addition to all the existing closure/deletion and CAS proofs.
+    Never close PRs, delete refs, or reinterpret old receipts.
+    """
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if (not isinstance(batch_id, str) or not _SHA256.fullmatch(batch_id)
+            or not isinstance(current_base, str) or not _GIT_SHA.fullmatch(current_base)):
+        return held
+    try:
+        state_head, state = store.load()
+        row = state["batches"].get(batch_id)
+        if (not isinstance(row, dict) or row.get("status") != "PREPARED"
+                or row.get("batch_id") != batch_id or row.get("base") == current_base
+                or not isinstance(row.get("base"), str) or not _GIT_SHA.fullmatch(row["base"])
+                or row.get("control_epoch") != epoch
+                or row.get("branch") != f"knowledge-batches/{batch_id}"
+                or not isinstance(row.get("head"), str) or not _GIT_SHA.fullmatch(row["head"])
+                or type(row.get("pr_number")) is not int or row["pr_number"] <= 0
+                or not isinstance(row.get("items"), list) or not row["items"]):
+            return held
+        ids = set()
+        for item in row["items"]:
+            ident = item["candidate_id"]
+            candidate = validate_candidate(state["candidates"][ident])
+            if (ident in ids or item.get("decision_kind") != "MAINTENANCE"
+                    or item.get("receipt_master_sha") != row["base"]
+                    or candidate["state"] != "BATCHED"
+                    or candidate["operation_kind"] not in {"SUPPRESS", "REFRESH", "RESTORE"}
+                    or revision_digest(candidate) != item.get("revision_digest")):
+                return held
+            ids.add(ident)
+        for other_id, other in state["batches"].items():
+            if (other_id != batch_id and other.get("status") in {"BATCHED", "PREPARED"}
+                    and any(item["candidate_id"] in ids for item in other["items"])):
+                return held
+        proof = endpoint.closed_unmerged_batch(copy.deepcopy(row), current_base)
+        expected = {
+            "master_sha": current_base, "pr_number": row["pr_number"],
+            "head": row["head"], "reason": "owner_closed_unmerged_branch_deleted",
+        }
+        if proof != expected:
+            return held
+        if require_approval:
+            approval = endpoint.owner_retirement_approval(copy.deepcopy(row), current_base)
+            digest = _sha256(retirement_approval_text(row, current_base).encode("utf-8"))
+            if not isinstance(approval, dict) or set(approval) != {
+                "comment_id", "sha256",
+            } or type(approval.get("comment_id")) is not int or approval["comment_id"] <= 0 \
+                    or approval.get("sha256") != digest:
+                return held
+            expected.update({
+                "reason": "owner_comment_closed_unmerged_branch_deleted",
+                "approval_comment_id": approval["comment_id"],
+                "approval_sha256": digest,
+            })
+        if endpoint.current_ref("master") != current_base:
+            return held
+    except Exception:
+        return held
+    # Single CAS under the existing control fence. New observations and newly
+    # authenticated receipts are required; never restore READY here.
+    row["status"] = "RETIRED"
+    row["retirement"] = expected
+    for ident in ids:
+        state["candidates"][ident]["state"] = "RECOVERABLE"
+    store.commit(state_head, state)
+    return {"status": "RETIRED", "batch_id": batch_id}
+
+
 def reconcile_merge(batch: dict, endpoint: object, store: object) -> dict:
     """Record only a merge proven in the canonical ancestry and exact merge tree."""
     if not isinstance(batch, dict):
@@ -1146,16 +1253,30 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
     working = copy.deepcopy(context)
     selected = []
     omitted = []
+    omission_reasons = []
     materialized = {}
     for group in groups:
+        group_ids = [item["candidate_id"] for item in group]
         if len(selected) + len(group) > limit:
-            omitted.append([item["candidate_id"] for item in group])
+            omitted.append(group_ids)
+            omission_reasons.append({"candidate_ids": group_ids, "reason": "batch_limit"})
             continue
         try:
             candidate_files = _materialize_component(group, working)
             _checked_files(candidate_files)
-        except (ValueError, TypeError, KeyError):
-            omitted.append([item["candidate_id"] for item in group])
+        except (ValueError, TypeError, KeyError) as exc:
+            omitted.append(group_ids)
+            # Never export raw exception text (it may contain untrusted content).
+            code = str(exc) if isinstance(exc, ValueError) else ""
+            if code not in {
+                "source_update_context", "source_update_domain_conflict",
+                "source_update_record_changed", "source_update_not_ready",
+                "source_update_maintenance_fields", "source_update_operation",
+                "selection_source_missing", "selection_cohort_evidence_incomplete",
+                "batch_domain_component_mixed", "dependency_missing",
+            }:
+                code = "component_materialization_rejected"
+            omission_reasons.append({"candidate_ids": group_ids, "reason": code})
             continue
         selected.extend(group)
         materialized.update(candidate_files)
@@ -1170,6 +1291,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
             "base": base,
             "items": [],
             "omitted_components": sorted(omitted),
+            "omission_reasons": omission_reasons,
             "files": {},
             "file_digests": {},
             "record_digests": {},
@@ -1234,6 +1356,7 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
         "base": base,
         "items": items,
         "omitted_components": sorted(omitted),
+        "omission_reasons": omission_reasons,
         "files": dict(sorted(proposed_files.items())),
         "file_digests": dict(sorted(file_digests.items())),
         "record_digests": changed_records,

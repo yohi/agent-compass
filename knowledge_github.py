@@ -11,6 +11,7 @@ import base64
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
+from urllib.error import HTTPError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -135,14 +138,37 @@ def _split_github_api_headers(output):
     return int(match.group(1)), values, parts[1]
 
 
+def _binary_quota_headers(headers):
+    """Extract only the same bounded numeric headers as the REST adapter."""
+    values = {}
+    for header, key in (
+        ("X-RateLimit-Remaining", "rate_limit_remaining"),
+        ("X-RateLimit-Reset", "rate_limit_reset"),
+        ("Retry-After", "retry_after"),
+    ):
+        value = headers.get(header, "") if headers is not None else ""
+        if isinstance(value, str) and re.fullmatch(r"[0-9]{1,18}", value.strip()):
+            values[key] = int(value)
+    return values
+
+
 class _SingleHttpsRedirect(HTTPRedirectHandler):
     """Follow one signed-log redirect without forwarding the repository token."""
 
-    def __init__(self):
+    def __init__(self, observe_headers=None):
         super().__init__()
         self.redirect_count = 0
+        self._observe_headers = observe_headers
+
+    def observe_initial_response(self, headers):
+        # A storage response is not a response to the GitHub API request.
+        if self.redirect_count == 0 and self._observe_headers is not None:
+            self._observe_headers(_binary_quota_headers(headers))
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self.redirect_count == 0 and urlsplit(req.full_url).hostname == "api.github.com" \
+                and urlsplit(req.full_url).scheme == "https":
+            self.observe_initial_response(headers)
         parsed = urlsplit(newurl)
         self.redirect_count += 1
         if self.redirect_count != 1 or parsed.scheme != "https" \
@@ -1028,7 +1054,14 @@ class GitHubPipelineEndpoint:
         self, *, api=None, env=None, stdout=None, log_fetcher=None, root=None,
         source_fetcher=None, publication_builder=None, portal_verifier=None,
     ):
-        self._api = api or self._default_api
+        self._api_counts = {}
+        self._api_limit = None
+        self._api_remaining = {}
+        self._api = api if api is not None else (
+            lambda method, path, payload: self._default_api(
+                method, path, payload, observe_headers=self._observe_api_headers,
+            )
+        )
         self.env = dict(os.environ if env is None else env)
         self.stdout = sys.stdout if stdout is None else stdout
         self._log_fetcher = log_fetcher or self._download_job_log
@@ -1043,6 +1076,7 @@ class GitHubPipelineEndpoint:
         self._pipeline_context = None
         self._curator_attestations = []
         self._validation_authorities = {}
+        self._validation_denial_reason = None
         self._pending_effect = None
         self._publication_manifests = {}
         # Immutable verified bytes from the last fully read state tree only.
@@ -1050,21 +1084,26 @@ class GitHubPipelineEndpoint:
         self._state_blob_cache = {}
         # Commit-addressed policy identities only; never cache mutable run/receipt proof.
         self._receipt_policy_cache = {}
+        # Only immutable commit/path -> blob SHA bindings.
+        self._committed_workflow_cache = {}
+        self._runtime_denial_reason = None
         self._control = knowledge_pipeline.GitHubControlEndpoint(
             gh=self._control_get,
         )
 
     @staticmethod
-    def _default_api(method, path, payload=None):
-        command = ["gh", "api", "--method", method, path]
-        # Capture quota headers for Git data reads without an extra API request.
-        include_headers = method == "GET" and path.startswith(f"repos/{REPOSITORY}/git/")
-        if include_headers:
-            command.append("--include")
+    def _default_api(method, path, payload=None, *, observe_headers=None, token=None):
+        # Collect response quota headers on all REST calls, without a separate
+        # /rate_limit request. Do not expose arbitrary headers or response data.
+        command = ["gh", "api", "--method", method, path, "--include"]
         input_data = None
         if payload is not None:
             command.extend(["--input", "-"])
             input_data = json.dumps(payload, ensure_ascii=False)
+        options = {}
+        if token is not None:
+            options["env"] = {**os.environ, "GH_TOKEN": token}
+            options["env"].pop("KNOWLEDGE_BATCH_PR_TOKEN", None)
         try:
             result = subprocess.run(
                 command,
@@ -1074,6 +1113,7 @@ class GitHubPipelineEndpoint:
                 check=True,
                 timeout=60,
                 shell=False,
+                **options,
             )
         except subprocess.CalledProcessError as exc:
             match = re.search(r"\bHTTP\s+([0-9]{3})\b", exc.stderr or "")
@@ -1083,17 +1123,22 @@ class GitHubPipelineEndpoint:
                 status == 429
                 or (status == 403 and (
                     limits.get("rate_limit_remaining") == 0
+                    or "retry_after" in limits
                     or "rate limit" in (exc.stderr or "").lower()
                 ))
             )
             raise GitHubAPIError(status, rate_limited=rate_limited, **limits) from None
         except (OSError, subprocess.SubprocessError):
             raise GitHubAPIError() from None
-        output = result.stdout
-        if include_headers:
-            status, limits, output = _split_github_api_headers(output)
-            if status is None or not 200 <= status < 300:
-                raise GitHubAPIError(status, **limits)
+        status, limits, output = _split_github_api_headers(result.stdout)
+        if status is None or not 200 <= status < 300:
+            raise GitHubAPIError(status, rate_limited=(
+                status == 429 or status == 403 and (
+                    limits.get("rate_limit_remaining") == 0 or "retry_after" in limits
+                )
+            ), **limits)
+        if observe_headers is not None:
+            observe_headers(limits)
         if not output.strip():
             return None
         try:
@@ -1101,8 +1146,135 @@ class GitHubPipelineEndpoint:
         except (json.JSONDecodeError, TypeError, ValueError):
             raise GitHubAPIError() from None
 
+    @staticmethod
+    def _api_category(path):
+        # A fixed, bounded vocabulary; never emit raw paths, IDs or queries.
+        prefix = f"repos/{REPOSITORY}/"
+        relative = path[len(prefix):].split("?", 1)[0] if path.startswith(prefix) else ""
+        if relative == "contents/registry/knowledge-control.json":
+            return "control_blob"
+        if relative == "git/ref/heads/master":
+            return "master_ref"
+        if relative.startswith(("git/ref/heads/knowledge-state/", "git/refs/heads/knowledge-state/")):
+            return "state_ref"
+        if relative.startswith(("git/ref", "git/refs")):
+            return "other_ref"
+        if relative.startswith("git/blobs"):
+            return "git_blob"
+        if relative.startswith("git/commits"):
+            return "git_commit"
+        if relative.startswith("git/trees"):
+            return "git_tree"
+        if relative.startswith("issues/"):
+            if relative.startswith("issues/comments/"):
+                return "receipt_comment_detail"
+            if relative.endswith("/comments"):
+                return "receipt_comment_list"
+            return "issue"
+        if relative.startswith("actions/runs/"):
+            return "attempt_jobs" if "/jobs" in relative else (
+                "artifact_metadata" if relative.endswith("/artifacts") else "run"
+            )
+        if relative.startswith("actions/workflows/"):
+            return "workflow"
+        if relative.startswith("pulls"):
+            return "pull_request"
+        if relative.startswith("contents/"):
+            return "contents"
+        if relative.startswith(("commits/", "branches/", "rulesets", "rules/branches/")):
+            return "validation"
+        return "other"
+
+    def _observe_api_headers(self, values):
+        self._api_remaining = {
+            field: values[field] for field in ("rate_limit_remaining", "rate_limit_reset")
+            if type(values.get(field)) is int and 0 <= values[field] <= 2**63 - 1
+        }
+        if self._api_remaining.get("rate_limit_remaining") == 0:
+            self._api_limit = {"kind": "PRIMARY", **self._api_remaining}
+
+    def _record_api_error(self, exc):
+        diagnostic = exc.diagnostic()
+        if "rate_limit_remaining" in diagnostic:
+            self._api_remaining = {
+                key: diagnostic[key] for key in ("rate_limit_remaining", "rate_limit_reset")
+                if key in diagnostic
+            }
+        if exc.rate_limited is not True and exc.status != 429:
+            return
+        remaining = diagnostic.get("rate_limit_remaining")
+        if remaining == 0:
+            kind = "PRIMARY"
+        elif (type(remaining) is int and remaining > 0) or "retry_after" in diagnostic:
+            kind = "SECONDARY"
+        else:
+            kind = "RATE_LIMIT_UNKNOWN"
+        self._api_limit = {"kind": kind, **diagnostic}
+
+    def _counted_api(self, category, method, call):
+        key = category + "_" + (method if method in {"GET", "POST", "PATCH", "PUT", "DELETE"} else "OTHER")
+        row = self._api_counts.setdefault(
+            key, {"attempted": 0, "returned": 0, "failed": 0, "deferred": 0},
+        )
+        # Once the stage observes a rate limit, further calls cannot produce
+        # fresh authority. Fail closed, without sleeping or replaying a write.
+        if self._api_limit is not None:
+            row["deferred"] += 1
+            raise GitHubAPIError(rate_limited=True)
+        row["attempted"] += 1
+        try:
+            value = call()
+        except Exception as exc:
+            row["failed"] += 1
+            if isinstance(exc, GitHubAPIError):
+                self._record_api_error(exc)
+            raise
+        row["returned"] += 1
+        return value
+
+    def api_metrics(self):
+        return {
+            "schema_version": 1,
+            "categories": deepcopy(self._api_counts),
+            "attempted": sum(row["attempted"] for row in self._api_counts.values()),
+            "deferred": sum(row["deferred"] for row in self._api_counts.values()),
+            "rate_limit": deepcopy(self._api_limit),
+            "last_primary_headers": deepcopy(self._api_remaining),
+        }
+
     def _request(self, method, path, payload=None):
-        return self._api(method, path, payload)
+        category = self._api_category(path)
+        if method != "GET" and category in {"receipt_comment_list", "receipt_comment_detail"}:
+            category = "receipt_comment"
+        return self._counted_api(category, method, lambda: self._api(method, path, payload))
+
+    def _read_job_log(self, job_id):
+        return self._counted_api("job_log", "GET", lambda: self._log_fetcher(job_id))
+
+    @staticmethod
+    def _binary_http_error(exc):
+        # A failed signed storage redirect is not evidence about GitHub quota.
+        if urlsplit(exc.url).hostname != "api.github.com":
+            return GitHubAPIError()
+        values = _binary_quota_headers(exc.headers)
+        rate_limited = exc.code == 429 or exc.code == 403 and (
+            values.get("rate_limit_remaining") == 0 or "retry_after" in values
+        )
+        if exc.code == 403 and not rate_limited:
+            # GitHub sometimes reports secondary limits only in its JSON
+            # message. Read at most 8193 bytes and never retain or emit it.
+            try:
+                raw = exc.read(8193)
+                if isinstance(raw, bytes) and len(raw) <= 8192:
+                    body = json.loads(raw)
+                    message = body.get("message") if isinstance(body, dict) else None
+                    rate_limited = isinstance(message, str) and re.search(
+                        r"\b(?:secondary rate limit|(?:api )?rate limit exceeded)\b",
+                        message, re.IGNORECASE,
+                    ) is not None
+            except (OSError, ValueError, TypeError):
+                pass
+        return GitHubAPIError(exc.code, rate_limited=rate_limited, **values)
 
     def _download_job_log(self, job_id):
         token = self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
@@ -1119,10 +1291,16 @@ class GitHubPipelineEndpoint:
             },
             method="GET",
         )
+        redirect = _SingleHttpsRedirect(self._observe_api_headers)
         try:
-            opener = build_opener(_SingleHttpsRedirect())
+            opener = build_opener(redirect)
             with opener.open(request, timeout=60) as response:
+                redirect.observe_initial_response(response.headers)
                 raw = response.read(1024 * 1024 + 1)
+        except HTTPError as exc:
+            if redirect.redirect_count:
+                raise GitHubAPIError() from None
+            raise self._binary_http_error(exc) from None
         except Exception:
             raise GitHubAPIError() from None
         if len(raw) > 1024 * 1024:
@@ -1192,7 +1370,26 @@ class GitHubPipelineEndpoint:
         }:
             raise ValueError("github_step_name")
         page = self.get_attempt_jobs(run_id, run_attempt)
-        selected = [job for job in page["jobs"] if job.get("id") == job_id]
+        return self.get_receipt_step_log(run_id, run_attempt, job_id, step_name, page)
+
+    def get_receipt_step_log(self, run_id, run_attempt, job_id, step_name, jobs_page):
+        """Use only the fresh exact-attempt jobs page from this authentication.
+
+        No mutable receipt, run, jobs, comment or log evidence is cached.
+        """
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        self._positive_id(job_id, "github_job_id")
+        if step_name not in {
+            knowledge_state.DECISION_STEP, knowledge_state.MAINTENANCE_STEP,
+        }:
+            raise ValueError("github_step_name")
+        if not isinstance(jobs_page, dict) or not isinstance(jobs_page.get("jobs"), list) \
+                or type(jobs_page.get("total_count")) is not int \
+                or jobs_page["total_count"] != len(jobs_page["jobs"]) \
+                or any(not isinstance(job, dict) for job in jobs_page["jobs"]):
+            raise ValueError("github_jobs_shape")
+        selected = [job for job in jobs_page["jobs"] if job.get("id") == job_id]
         if len(selected) != 1:
             raise ValueError("github_job_identity")
         steps = selected[0].get("steps")
@@ -1202,7 +1399,7 @@ class GitHubPipelineEndpoint:
                     if isinstance(step, dict) and step.get("name") == step_name]
         if len(matching) != 1 or matching[0].get("conclusion") != "success":
             raise ValueError("github_step_not_successful")
-        raw = self._log_fetcher(job_id)
+        raw = self._read_job_log(job_id)
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > 1024 * 1024:
             raise ValueError("github_job_log")
         lines = [self._strip_log_timestamp(line) for line in raw.splitlines()]
@@ -1276,6 +1473,9 @@ class GitHubPipelineEndpoint:
         if not isinstance(path, str) or not path or path.startswith("-") \
                 or "\x00" in path or ".." in path.split("/"):
             raise ValueError("github_checkout_path")
+        key = (master_sha, path)
+        if key in self._committed_workflow_cache:
+            return self._committed_workflow_cache[key]
         try:
             result = self._request(
                 "GET",
@@ -1287,7 +1487,11 @@ class GitHubPipelineEndpoint:
         if not isinstance(result, dict) or result.get("type") != "file" \
                 or result.get("path") != path:
             raise ValueError("workflow_blob_unavailable")
-        return self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
+        blob = self._checked_sha(result.get("sha"), "workflow_blob_unavailable")
+        if len(self._committed_workflow_cache) >= 32:
+            self._committed_workflow_cache.pop(next(iter(self._committed_workflow_cache)))
+        self._committed_workflow_cache[key] = blob
+        return blob
 
     def committed_receipt_policy_binding(self, master_sha):
         """Independently reconstruct the policy digest from a historical commit."""
@@ -1314,7 +1518,8 @@ class GitHubPipelineEndpoint:
         self._receipt_policy_cache[master_sha] = deepcopy(binding)
         return binding
 
-    def runtime_context(self):
+    def runtime_context(self, *, job_name="curate"):
+        self._runtime_denial_reason = "RUNTIME_ENVIRONMENT"
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
         master_sha = self.env.get("GITHUB_SHA")
@@ -1330,6 +1535,7 @@ class GitHubPipelineEndpoint:
                 or workflow_id is None or run_id is None or run_attempt is None:
             return {}
         try:
+            self._runtime_denial_reason = "RUNTIME_CHECKOUT"
             if self._local_head() != master_sha:
                 return {}
             if self._git_output("status", "--porcelain"):
@@ -1337,9 +1543,11 @@ class GitHubPipelineEndpoint:
             workflow_blob_sha = self._git_blob(
                 master_sha, ".github/workflows/knowledge-pipeline.yml",
             )
+            self._runtime_denial_reason = "RUNTIME_CONTROL"
             control = knowledge_pipeline.load_live_control(self)
             if control["master_sha"] != master_sha:
                 return {}
+            self._runtime_denial_reason = "RUNTIME_RUN_IDENTITY"
             run = self.get_run(run_id)
             if run.get("workflow_id") != workflow_id \
                     or run.get("path") != ".github/workflows/knowledge-pipeline.yml" \
@@ -1353,14 +1561,16 @@ class GitHubPipelineEndpoint:
                     or not isinstance(run.get("head_repository"), dict) \
                     or run["head_repository"].get("full_name") != REPOSITORY:
                 return {}
+            self._runtime_denial_reason = "RUNTIME_JOB_IDENTITY"
             jobs_page = self.get_attempt_jobs(run_id, run_attempt)
             jobs = [
                 job for job in jobs_page["jobs"]
-                if job.get("name") == "curate"
+                if job.get("name") == job_name
             ]
             if len(jobs) != 1 or type(jobs[0].get("id")) is not int \
                     or jobs[0]["id"] <= 0 or jobs[0].get("status") != "in_progress":
                 return {}
+            self._runtime_denial_reason = "RUNTIME_ACTOR_IDENTITY"
             actor = run.get("actor")
             triggering_actor = run.get("triggering_actor")
             if not isinstance(actor, dict) or not isinstance(actor.get("login"), str) \
@@ -1384,8 +1594,116 @@ class GitHubPipelineEndpoint:
             }
         except (KeyError, TypeError, ValueError):
             return {}
+        self._runtime_denial_reason = None
         self._runtime_context = deepcopy(result)
         return result
+
+    def operational_reconciliation_runtime(self):
+        """Authenticate the dedicated, explicit Owner dispatch on live master."""
+        runtime = self.runtime_context(job_name="reconcile-operational")
+        digest = self.env.get("KNOWLEDGE_OPERATIONAL_RESERVATION_ID")
+        if not runtime or runtime.get("event") != "workflow_dispatch" \
+                or self.env.get("KNOWLEDGE_OPERATIONAL_RECONCILE") != "true" \
+                or not isinstance(digest, str) or not knowledge_state.SHA256_RE.fullmatch(digest):
+            return {}
+        run = self.get_run(runtime["run_id"])
+        repository = self._request("GET", f"repos/{REPOSITORY}")
+        owner = repository.get("owner") if isinstance(repository, dict) else None
+        if not isinstance(repository, dict) or repository.get("full_name") != REPOSITORY \
+                or not isinstance(owner, dict) or owner.get("login") != "yohi" \
+                or owner.get("type") != "User" or type(owner.get("id")) is not int \
+                or owner["id"] <= 0 or run.get("status") != "in_progress" \
+                or run.get("run_attempt") != runtime["run_attempt"] \
+                or run.get("head_sha") != runtime["master_sha"] \
+                or run.get("path") != runtime["workflow_path"] \
+                or run.get("event") != "workflow_dispatch":
+            return {}
+        for field in ("actor", "triggering_actor"):
+            actor = run.get(field)
+            if not isinstance(actor, dict) or actor.get("login") != "yohi" \
+                    or type(actor.get("id")) is not int or actor["id"] != owner["id"] \
+                    or actor.get("type") != "User":
+                return {}
+        return {**runtime, "mode": "operational_reconciliation", "owner_verified": True,
+                "owner_id": owner["id"], "approval_digest": digest}
+
+    def _operational_writers_absent(self, runtime):
+        # All repository runs are considered potentially writing here, including
+        # legacy workflow groups. Do not cancel or modify any competing run.
+        seen_self = False
+        for status in ("queued", "in_progress", "requested", "waiting", "pending"):
+            page = self._request(
+                "GET", f"repos/{REPOSITORY}/actions/runs?status={status}&per_page=100&page=1",
+            )
+            if not isinstance(page, dict) or not isinstance(page.get("workflow_runs"), list) \
+                    or type(page.get("total_count")) is not int \
+                    or not 0 <= page["total_count"] <= 100 \
+                    or len(page["workflow_runs"]) != page["total_count"]:
+                return False
+            for row in page["workflow_runs"]:
+                if not isinstance(row, dict) or type(row.get("id")) is not int \
+                        or row["id"] <= 0 or row.get("status") != status \
+                        or not isinstance(row.get("repository"), dict) \
+                        or row["repository"].get("full_name") != REPOSITORY:
+                    return False
+                if row["id"] != runtime["run_id"] or seen_self or status != "in_progress" \
+                        or row.get("path") != runtime["workflow_path"] \
+                        or row.get("head_sha") != runtime["master_sha"] \
+                        or row.get("run_attempt") != runtime["run_attempt"]:
+                    return False
+                seen_self = True
+        return seen_self
+
+    def operational_reconciliation_evidence(self, row, runtime):
+        """Prove terminal run and historical control, then absence of other runs."""
+        if self.operational_reconciliation_runtime() != runtime:
+            return None
+        run = self.get_run(row["run_id"])
+        attempt = run.get("run_attempt")
+        conclusion = run.get("conclusion")
+        workflow_id = _positive_env_int(self.env, "KNOWLEDGE_PIPELINE_WORKFLOW_ID")
+        if run.get("status") != "completed" \
+                or not isinstance(conclusion, str) \
+                or conclusion not in knowledge_state.OPERATIONAL_TERMINAL_CONCLUSIONS \
+                or type(attempt) is not int or attempt <= 0 \
+                or workflow_id is None or run.get("workflow_id") != workflow_id \
+                or run.get("path") != runtime["workflow_path"] \
+                or run.get("head_branch") != "master" or run.get("head_sha") != row["master_sha"] \
+                or run.get("event") not in {"schedule", "workflow_dispatch"}:
+            return None
+        for field in ("repository", "head_repository"):
+            if not isinstance(run.get(field), dict) or run[field].get("full_name") != REPOSITORY:
+                return None
+        for field in ("created_at", "updated_at"):
+            if not isinstance(run.get(field), str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", run[field],
+            ):
+                return None
+        created = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00"))
+        updated = datetime.fromisoformat(run["updated_at"].replace("Z", "+00:00"))
+        if created > updated or not created.date().isoformat() <= row["day_utc"] <= updated.date().isoformat():
+            return None
+        blob = self.committed_workflow_blob_sha(row["master_sha"], knowledge_pipeline.CONTROL_PATH)
+        raw = self._git_blob_bytes(blob)
+        if not raw or len(raw) > knowledge_pipeline.MAX_CONTROL_BYTES \
+                or knowledge_pipeline._git_blob_sha(raw) != blob:
+            return None
+        historical = knowledge_pipeline.validate_control(json.loads(
+            raw.decode("utf-8", errors="strict"), object_pairs_hook=_strict_object,
+        ))
+        if historical["epoch"] != row["epoch"] or (
+            historical["writer_authority"], historical["pipeline_mode"]
+        ) != ("pipeline", "autonomous"):
+            return None
+        jobs = self.get_attempt_jobs(row["run_id"], attempt)["jobs"]
+        if not jobs or any(not isinstance(job, dict) or job.get("status") != "completed" for job in jobs):
+            return None
+        if not any(job.get("name") == "curate" for job in jobs):
+            return None
+        # A rerun can change the latest attempt; require fresh terminal readback.
+        if self.get_run(row["run_id"]) != run or not self._operational_writers_absent(runtime):
+            return None
+        return {"target_run_attempt": attempt, "target_conclusion": conclusion}
 
     def pipeline_snapshot(self):
         runtime = self._runtime_context
@@ -1530,6 +1848,18 @@ class GitHubPipelineEndpoint:
             "error": None,
         }
 
+    def _batch_pull_token(self, effect_guard):
+        """Only the exact autonomous batch PR creation gets the scoped App token."""
+        if self.env.get("KNOWLEDGE_BATCH_APP_CI") != "true":
+            return None
+        runtime = self._runtime_context
+        if not isinstance(runtime, dict) or runtime.get("pipeline_mode") != "autonomous":
+            return None
+        token = self.env.get("KNOWLEDGE_BATCH_PR_TOKEN")
+        if not callable(effect_guard) or not isinstance(token, str) or not token:
+            raise ValueError("github_batch_app_token_unavailable")
+        return token
+
     def create_batch_fenced(self, batch_id, base, branch, files, expected_tree, *, effect_guard):
         return self.create_batch(
             batch_id, base, branch, files, expected_tree, _effect_guard=effect_guard,
@@ -1537,8 +1867,18 @@ class GitHubPipelineEndpoint:
 
     def create_batch(self, batch_id, base, branch, files, expected_tree, *, _effect_guard=None):
         """Create one immutable batch commit and its ordinary pull request."""
+        pr_token = self._batch_pull_token(_effect_guard)
+
         def post(path, payload):
-            effect = lambda: self._request("POST", path, payload)
+            if pr_token is not None and path == f"repos/{REPOSITORY}/pulls":
+                def effect():
+                    return self._counted_api("pull_request", "POST", lambda: self._default_api(
+                        "POST", path, payload, observe_headers=self._observe_api_headers,
+                        token=pr_token,
+                    ))
+            else:
+                def effect():
+                    return self._request("POST", path, payload)
             return _effect_guard(effect) if _effect_guard is not None else effect()
 
         if not isinstance(batch_id, str) \
@@ -1881,14 +2221,14 @@ class GitHubPipelineEndpoint:
         }
 
     @staticmethod
-    def _pull_run_matches(run, pull, workflow_id, branch, head):
+    def _pull_run_matches(run, pull, workflow_id, branch, head, *, require_success=True):
         if not isinstance(run, dict) or run.get("workflow_id") != workflow_id \
                 or run.get("path") != ".github/workflows/validate.yml" \
                 or run.get("event") != "pull_request" \
                 or run.get("head_branch") != branch \
                 or run.get("head_sha") != head \
-                or run.get("status") != "completed" \
-                or run.get("conclusion") != "success" \
+                or (require_success and (run.get("status") != "completed"
+                                         or run.get("conclusion") != "success")) \
                 or not isinstance(run.get("repository"), dict) \
                 or run["repository"].get("full_name") != REPOSITORY \
                 or not isinstance(run.get("head_repository"), dict) \
@@ -1918,6 +2258,7 @@ class GitHubPipelineEndpoint:
 
     def validation_authority(self, plan):
         """Bind validation to the exact successful PR workflow run and attempt."""
+        self._validation_denial_reason = "CI_EVIDENCE_UNAVAILABLE"
         if not isinstance(plan, dict):
             return None
         batch_id = plan.get("batch_id")
@@ -1972,11 +2313,14 @@ class GitHubPipelineEndpoint:
                 if isinstance(runs_page, dict) else None
             if not isinstance(runs, list) \
                     or type(runs_page.get("total_count")) is not int \
-                    or runs_page["total_count"] != len(runs) \
-                    or len(runs) != 1 \
-                    or not self._pull_run_matches(
-                        runs[0], pull, workflow_id, branch, head,
-                    ):
+                    or runs_page["total_count"] != len(runs):
+                return None
+            if not runs:
+                self._validation_denial_reason = "CI_NOT_OBSERVED"
+                return None
+            if len(runs) != 1 or not self._pull_run_matches(
+                runs[0], pull, workflow_id, branch, head, require_success=False,
+            ):
                 return None
             run_id = runs[0].get("id")
             run_attempt = runs[0].get("run_attempt")
@@ -1986,8 +2330,22 @@ class GitHubPipelineEndpoint:
             run = self.get_run(run_id)
             if run.get("run_attempt") != run_attempt \
                     or not self._pull_run_matches(
-                        run, pull, workflow_id, branch, head,
+                        run, pull, workflow_id, branch, head, require_success=False,
                     ):
+                return None
+            # Diagnostics do not authorize CI, approval, rerun or merge.
+            if not self._pull_run_matches(run, pull, workflow_id, branch, head):
+                status, conclusion = run.get("status"), run.get("conclusion")
+                if status == "action_required" or (status == "completed"
+                                                     and conclusion == "action_required"):
+                    self._validation_denial_reason = "CI_APPROVAL_REQUIRED"
+                elif status in {"queued", "in_progress", "waiting", "pending", "requested"}:
+                    self._validation_denial_reason = "CI_WAIT"
+                elif status == "completed" and conclusion == "failure":
+                    self._validation_denial_reason = "CI_FAILURE"
+                elif status == "completed" and conclusion in {"cancelled", "timed_out", "stale",
+                                                              "skipped", "neutral"}:
+                    self._validation_denial_reason = "CI_TERMINAL_NON_SUCCESS"
                 return None
             jobs = self.get_attempt_jobs(run_id, run_attempt)
             selected_jobs = [
@@ -2039,9 +2397,77 @@ class GitHubPipelineEndpoint:
                 },
             }
             self._validation_authorities[batch_id] = deepcopy(authority)
+            self._validation_denial_reason = None
             return authority
         except (KeyError, TypeError, ValueError, GitHubAPIError):
             return None
+
+    def _effective_required_checks(self):
+        """Read active rules for master using Metadata read, not Administration.
+
+        Normalize status-check rules from every applicable ruleset into the
+        existing check evidence contract. Never substitute an observed CI run
+        for an enforced requirement.
+        """
+        required = {}
+        seen = set()
+        pull_request_required = False
+        for page in range(1, 11):
+            rows = self._request(
+                "GET", f"repos/{REPOSITORY}/rules/branches/master?per_page=100&page={page}",
+            )
+            if not isinstance(rows, list) or len(rows) > 100:
+                raise ValueError("github_branch_rules_shape")
+            for rule in rows:
+                if not isinstance(rule, dict) or not isinstance(rule.get("type"), str) \
+                        or not rule["type"] \
+                        or type(rule.get("ruleset_id")) is not int or rule["ruleset_id"] <= 0 \
+                        or rule.get("ruleset_source_type") not in ("Repository", "Organization", "Enterprise") \
+                        or not isinstance(rule.get("ruleset_source"), str) \
+                        or not rule["ruleset_source"]:
+                    raise ValueError("github_branch_rules_shape")
+                identity = (rule["ruleset_source_type"], rule["ruleset_source"],
+                            rule["ruleset_id"], rule["type"])
+                if identity in seen:
+                    raise ValueError("github_branch_rules_duplicate")
+                seen.add(identity)
+                if rule["type"] == "pull_request":
+                    pull_request_required = True
+                if rule["type"] != "required_status_checks":
+                    continue
+                parameters = rule.get("parameters")
+                checks = parameters.get("required_status_checks") if isinstance(parameters, dict) else None
+                if not isinstance(checks, list) or not checks or len(checks) > 100 \
+                        or type(parameters.get("strict_required_status_checks_policy")) is not bool:
+                    raise ValueError("github_branch_rules_checks")
+                for check in checks:
+                    if not isinstance(check, dict):
+                        raise ValueError("github_branch_rules_checks")
+                    name = check.get("context")
+                    app_id = check.get("integration_id")
+                    if not isinstance(name, str) or not name.strip() or name != name.strip() \
+                            or app_id is not None and (type(app_id) is not int or app_id <= 0):
+                        raise ValueError("github_branch_rules_checks")
+                    if name in required and required[name] != app_id:
+                        raise ValueError("github_required_checks_ambiguous")
+                    required[name] = app_id
+                    if len(required) > 100:
+                        raise ValueError("github_branch_rules_checks")
+            if len(rows) < 100:
+                break
+        else:
+            raise ValueError("github_branch_rules_incomplete")
+        if not pull_request_required:
+            raise ValueError("github_branch_rules_pull_request_required")
+        if not required:
+            raise ValueError("github_required_checks_empty")
+        if required.get("test") != _GITHUB_APP_ID:
+            raise ValueError("github_branch_rules_trusted_test_required")
+        return {"required_status_checks": {
+            "contexts": [],
+            "checks": [{"context": name, "app_id": app_id}
+                       for name, app_id in sorted(required.items())],
+        }}
 
     def _required_check_results(self, head, protection):
         required_status = protection.get("required_status_checks") \
@@ -2292,14 +2718,13 @@ class GitHubPipelineEndpoint:
                 or selected_jobs[0].get("conclusion") != "success":
             raise ValueError("github_validation_job_identity")
 
-        try:
-            protection = self._request(
-                "GET",
-                f"repos/{REPOSITORY}/branches/master/protection",
-            )
-        except Exception:
-            raise ValueError("github_validation_branch_protection") from None
+        protection = self._effective_required_checks()
         checks = self._required_check_results(head, protection)
+        # validation_snapshot is also re-read immediately before merge. A
+        # pending/failed required check on that fresh read must deny the write.
+        if any(checks["runs"][name]["conclusion"] != "success"
+               for name in checks["required"]):
+            raise ValueError("github_required_checks_pending")
         tree = knowledge_batch._checked_files(prepared["files"])
         if tree != prepared["files"]:
             raise ValueError("github_validation_tree")
@@ -2541,6 +2966,131 @@ class GitHubPipelineEndpoint:
                 or not _GIT_SHA.fullmatch(merge_sha):
             raise ValueError("github_merge_response")
         return {"merged": True, "merge_sha": merge_sha}
+
+    def replan_snapshot(self, batch_id, current_base):
+        """Read-only current context for stale recovery, never reuse stale receipts."""
+        self._checked_sha(current_base, "github_replan_master")
+        _, state = self.store.load()
+        knowledge_state.validate_state(state)
+        batch = state["batches"].get(batch_id)
+        if not isinstance(batch, dict) or batch.get("status") != "PREPARED" \
+                or batch.get("base") == current_base or self.current_ref("master") != current_base:
+            raise ValueError("github_replan_identity")
+        # Reuse the current stage's verified snapshot without replacing its
+        # observation/receipt context or re-reading the handoff.
+        context = self._pipeline_context
+        if not knowledge_batch.shared_context_complete(context) \
+                or context.get("master_sha") != current_base \
+                or self.current_ref("master") != current_base:
+            raise ValueError("github_replan_context")
+        # Old-base receipts cannot be current adoption evidence. This adapter
+        # does not claim a complete current authenticated candidate set.
+        return {"base": current_base, "control_epoch": context["control_epoch"],
+                "policy_identity": context["policy_identity"], "items": {}}
+
+    def closed_unmerged_batch(self, batch, current_base):
+        """Read-only proof for explicitly abandoned PREPARED maintenance batches."""
+        batch_id = batch["batch_id"]
+        branch = f"knowledge-batches/{batch_id}"
+        old_base, head, number = batch["base"], batch["head"], batch["pr_number"]
+        self._checked_sha(current_base, "github_retirement_master")
+        self._checked_sha(old_base, "github_retirement_base")
+        self._checked_sha(head, "github_retirement_head")
+        self._positive_id(number, "github_retirement_pr")
+        if old_base == current_base or self.current_ref("master") != current_base:
+            return None
+        if self.canonical_merge(batch_id) != {"status": "NOT_MERGED"}:
+            return None
+        # No fast-forward, squash adoption receipt, or unrelated ancestry.
+        comparison = self._request(
+            "GET", f"repos/{REPOSITORY}/compare/{head}...{current_base}",
+        )
+        if (not isinstance(comparison, dict) or comparison.get("status") != "diverged"
+                or not isinstance(comparison.get("merge_base_commit"), dict)
+                or comparison["merge_base_commit"].get("sha") != old_base):
+            return None
+        if f"adoptions/{batch_id}.json" in self._git_tree_entries(current_base):
+            return None
+        pull = self._request("GET", f"repos/{REPOSITORY}/pulls/{number}")
+        if (not isinstance(pull, dict) or pull.get("number") != number
+                or pull.get("state") != "closed" or pull.get("merged") is not False
+                or "merged_at" not in pull or pull["merged_at"] is not None):
+            return None
+        for field, ref in (("head", branch), ("base", "master")):
+            side = pull.get(field)
+            if (not isinstance(side, dict) or side.get("ref") != ref
+                    or not isinstance(side.get("repo"), dict)
+                    or side["repo"].get("full_name") != REPOSITORY):
+                return None
+        if (pull["head"].get("sha") != head or self.current_ref(branch) is not None
+                or self.current_ref("master") != current_base):
+            return None
+        return {
+            "master_sha": current_base, "pr_number": number, "head": head,
+            "reason": "owner_closed_unmerged_branch_deleted",
+        }
+
+    def owner_retirement_approval(self, batch, current_base):
+        """Read exact Owner approval from the abandoned PR's conversation.
+
+        An execution actor, PR author, closed state, or arbitrary text is
+        never approval. Full bounded listing and fresh individual readback
+        are required. This is a read-only operation.
+        """
+        try:
+            expected = knowledge_state.retirement_approval_text(batch, current_base)
+            issue = batch["pr_number"]
+            repository = self._request("GET", f"repos/{REPOSITORY}")
+            owner = repository.get("owner") if isinstance(repository, dict) else None
+            if not isinstance(repository, dict) or repository.get("full_name") != REPOSITORY \
+                    or not isinstance(owner, dict) or owner.get("login") != "yohi" \
+                    or owner.get("type") != "User" or type(owner.get("id")) is not int \
+                    or owner["id"] <= 0:
+                return None
+
+            def authentic(comment):
+                user = comment.get("user") if isinstance(comment, dict) else None
+                return (isinstance(comment, dict)
+                        and type(comment.get("id")) is int and comment["id"] > 0
+                        and comment.get("issue_url") == self._issue_api_url(issue)
+                        and comment.get("body") == expected
+                        and isinstance(user, dict) and type(user.get("id")) is int
+                        and user["id"] == owner["id"] and user.get("login") == owner["login"]
+                        and user.get("type") == "User"
+                        and comment.get("author_association") == "OWNER"
+                        and "performed_via_github_app" in comment
+                        and comment["performed_via_github_app"] is None
+                        and isinstance(comment.get("created_at"), str)
+                        and bool(comment["created_at"])
+                        and comment.get("updated_at") == comment["created_at"])
+
+            matches = []
+            for page in range(1, 11):
+                comments = self._request(
+                    "GET", f"repos/{REPOSITORY}/issues/{issue}/comments?per_page=100&page={page}",
+                )
+                if not isinstance(comments, list) or len(comments) > 100 or any(
+                    not isinstance(row, dict) or row.get("issue_url") != self._issue_api_url(issue)
+                    for row in comments
+                ):
+                    return None
+                matches.extend(row for row in comments if row.get("body") == expected)
+                if len(matches) > 1:
+                    return None
+                if len(comments) < 100:
+                    break
+            else:
+                return None
+            if len(matches) != 1 or not authentic(matches[0]):
+                return None
+            fresh = self.get_comment(issue, matches[0]["id"])
+            if not authentic(fresh) or fresh["id"] != matches[0]["id"] \
+                    or fresh["created_at"] != matches[0]["created_at"]:
+                return None
+            return {"comment_id": fresh["id"],
+                    "sha256": hashlib.sha256(expected.encode("utf-8")).hexdigest()}
+        except Exception:
+            return None
 
     def canonical_merge(self, batch_id):
         """Prove an exact merge in the current first-parent master history."""
@@ -3226,6 +3776,192 @@ class GitHubPipelineEndpoint:
             result.update({"run_id": pages["run_id"], "run_attempt": pages["run_attempt"]})
         return result
 
+    def _download_manifest_archive(self, artifact_id):
+        """Read a bounded artifact ZIP using a token-stripping HTTPS redirect."""
+        self._positive_id(artifact_id, "github_manifest_artifact_id")
+        token = self.env.get("GH_TOKEN") or self.env.get("GITHUB_TOKEN")
+        if not isinstance(token, str) or not token:
+            raise GitHubAPIError()
+        request = Request(
+            f"https://api.github.com/repos/{REPOSITORY}/actions/artifacts/{artifact_id}/zip",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": "Bearer " + token,
+                "User-Agent": "AgentCompass/0.1",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method="GET",
+        )
+        redirect = _SingleHttpsRedirect(self._observe_api_headers)
+        try:
+            with build_opener(redirect).open(request, timeout=60) as response:
+                redirect.observe_initial_response(response.headers)
+                raw = response.read(16 * 1024 * 1024 + 1)
+        except HTTPError as exc:
+            if redirect.redirect_count:
+                raise GitHubAPIError() from None
+            raise self._binary_http_error(exc) from None
+        except Exception:
+            raise GitHubAPIError() from None
+        if len(raw) > 16 * 1024 * 1024:
+            raise ValueError("github_manifest_archive_size")
+        return raw
+
+    def verify_assisted_publication(self, batch_id, merge_sha):
+        """Prove the historical push deployment and its exact HTTP verification.
+
+        Do not rebuild using today's model Variables, assume the current live
+        site is the old snapshot, or dispatch Pages for an obsolete commit.
+        The same trusted Pages/health workflow and verifier must be present at
+        the merge and current master. Missing/expired evidence fails closed.
+        """
+        self._publication_row(batch_id, merge_sha)
+        master = self.current_ref("master")
+        self._checked_sha(master, "github_publication_master")
+        for path in (".github/workflows/pages.yml",
+                     ".github/workflows/portal-health.yml", "check_portal.py"):
+            blobs = []
+            for ref in (merge_sha, master):
+                value = self._request(
+                    "GET", f"repos/{REPOSITORY}/contents/{path}?ref={ref}",
+                )
+                if not isinstance(value, dict) or value.get("type") != "file" \
+                        or value.get("path") != path:
+                    raise ValueError("github_publication_verifier_identity")
+                blobs.append(self._checked_sha(
+                    value.get("sha"), "github_publication_verifier_blob",
+                ))
+            if blobs[0] != blobs[1]:
+                raise ValueError("github_publication_verifier_changed")
+        pages = self._pages_run_status(merge_sha, expected_event="push")
+        if pages.get("status") != "SUCCESS":
+            return {"status": "PUBLICATION_PENDING"}
+        run_id, attempt = pages["run_id"], pages["run_attempt"]
+        self._positive_id(run_id, "github_pages_run_id")
+        self._positive_id(attempt, "github_pages_run_attempt")
+        run = self.get_run(run_id)
+        # The public build and deploy both enforce the same UTC day. Do not
+        # infer a build date across midnight or from a later manual dispatch.
+        build_date = self._parse_pages_created_at(run.get("created_at"))
+        if self._parse_pages_created_at(run.get("updated_at")) != build_date \
+                or run.get("event") != "push" or run.get("head_sha") != merge_sha \
+                or run.get("run_attempt") != attempt \
+                or run.get("status") != "completed" or run.get("conclusion") != "success":
+            raise ValueError("github_publication_run_changed")
+        name = f"pages-manifest-{run_id}-{attempt}"
+        artifact_page = self._request(
+            "GET", f"repos/{REPOSITORY}/actions/runs/{run_id}/artifacts?per_page=100",
+        )
+        artifacts = artifact_page.get("artifacts") if isinstance(artifact_page, dict) else None
+        if not isinstance(artifacts, list) or len(artifacts) > 100 \
+                or type(artifact_page.get("total_count")) is not int \
+                or artifact_page["total_count"] != len(artifacts):
+            raise ValueError("github_manifest_artifacts")
+        matching = [a for a in artifacts if isinstance(a, dict) and a.get("name") == name]
+        if len(matching) != 1:
+            raise ValueError("github_manifest_artifact_missing")
+        artifact = matching[0]
+        artifact_id, size, digest = artifact.get("id"), artifact.get("size_in_bytes"), artifact.get("digest")
+        self._positive_id(artifact_id, "github_manifest_artifact_id")
+        binding = artifact.get("workflow_run")
+        repository_id = run.get("repository", {}).get("id")
+        self._positive_id(repository_id, "github_manifest_repository_id")
+        if artifact.get("expired") is not False \
+                or type(size) is not int or not 0 < size <= 16 * 1024 * 1024 \
+                or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) \
+                or not isinstance(binding, dict) or binding.get("id") != run_id \
+                or binding.get("head_sha") != merge_sha or binding.get("head_branch") != "master" \
+                or binding.get("repository_id") != repository_id \
+                or binding.get("head_repository_id") != repository_id:
+            raise ValueError("github_manifest_artifact_identity")
+
+        archive = self._counted_api(
+            "manifest_archive", "GET", lambda: self._download_manifest_archive(artifact_id),
+        )
+        if not isinstance(archive, bytes) or len(archive) != size \
+                or "sha256:" + hashlib.sha256(archive).hexdigest() != digest:
+            raise ValueError("github_manifest_archive_digest")
+        with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+            entries = zipped.infolist()
+            if len(entries) != 1 or entries[0].filename != "manifest.json" \
+                    or not 0 < entries[0].file_size <= 16 * 1024 * 1024:
+                raise ValueError("github_manifest_archive_entries")
+            raw = zipped.read(entries[0])
+        manifest = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_object)
+        if not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int \
+                or manifest["schema_version"] != 1 \
+                or manifest.get("base_url") != "https://yohi.github.io/agent-compass/" \
+                or not isinstance(manifest.get("files"), dict) \
+                or not isinstance(manifest.get("registry_sha256"), str) \
+                or not knowledge_state.SHA256_RE.fullmatch(manifest["registry_sha256"]):
+            raise ValueError("github_manifest_archive_shape")
+
+        # Bind the successful health job to this exact upstream run, attempt
+        # and artifact digest, not just to a workflow name or successful run.
+        workflow_path = ".github/workflows/portal-health.yml"
+        workflow = self._request("GET", f"repos/{REPOSITORY}/actions/workflows/portal-health.yml")
+        workflow_id = workflow.get("id") if isinstance(workflow, dict) else None
+        self._positive_id(workflow_id, "github_health_workflow_id")
+        if workflow.get("path") != workflow_path:
+            raise ValueError("github_health_workflow")
+        query = urlencode({"branch": "master", "head_sha": merge_sha,
+                           "event": "workflow_run", "per_page": 100})
+        page = self._request("GET", f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}")
+        runs = page.get("workflow_runs") if isinstance(page, dict) else None
+        if not isinstance(runs, list) or len(runs) > 100 \
+                or type(page.get("total_count")) is not int or page["total_count"] != len(runs):
+            raise ValueError("github_health_runs")
+        import check_portal
+        artifact_line = f"- {name} (ID: {artifact_id}, Size: {size}, Expected Digest: {digest})"
+        success_line = (
+            f"Published portal manifest and {len(check_portal.ENDPOINTS)} agent endpoints verified: "
+            + manifest["registry_sha256"]
+        )
+        for summary in runs:
+            if not isinstance(summary, dict) or summary.get("conclusion") != "success":
+                continue
+            health_id = summary.get("id")
+            self._positive_id(health_id, "github_health_run_id")
+            health = self.get_run(health_id)
+            health_attempt = health.get("run_attempt")
+            self._positive_id(health_attempt, "github_health_attempt")
+            if health.get("workflow_id") != workflow_id or health.get("path") != workflow_path \
+                    or health.get("event") != "workflow_run" or health.get("head_branch") != "master" \
+                    or health.get("head_sha") != merge_sha or health.get("status") != "completed" \
+                    or health.get("conclusion") != "success" \
+                    or health.get("repository", {}).get("full_name") != REPOSITORY \
+                    or health.get("head_repository", {}).get("full_name") != REPOSITORY:
+                continue
+            jobs = [job for job in self.get_attempt_jobs(health_id, health_attempt)["jobs"]
+                    if job.get("name") == "health"]
+            if len(jobs) != 1 or jobs[0].get("status") != "completed" \
+                    or jobs[0].get("conclusion") != "success":
+                continue
+            steps = jobs[0].get("steps", [])
+            required_steps = (
+                "Download manifest from the completed Pages run attempt",
+                "Verify published exact snapshot (deployment runs) and endpoint bytes",
+            )
+            if any(len([step for step in steps if step.get("name") == step_name
+                        and step.get("status") == "completed"
+                        and step.get("conclusion") == "success"]) != 1
+                   for step_name in required_steps):
+                continue
+            job_id = jobs[0].get("id")
+            self._positive_id(job_id, "github_health_job_id")
+            log = self._read_job_log(job_id)
+            if not isinstance(log, str) or len(log.encode("utf-8")) > 1024 * 1024:
+                raise ValueError("github_health_log")
+            lines = [self._strip_log_timestamp(line).strip() for line in log.splitlines()]
+            expected_lines = (f"name: {name}", f"run-id: {run_id}", artifact_line, success_line)
+            if any(lines.count(line) != 1 for line in expected_lines):
+                continue
+            if self.current_ref("master") != master:
+                raise ValueError("github_publication_master_changed")
+            return {"manifest_sha256": hashlib.sha256(raw).hexdigest(),
+                    "build_date": build_date, "run_id": run_id, "run_attempt": attempt}
+        return {"status": "PUBLICATION_PENDING"}
+
     def dispatch_pages(self, batch_id):
         """Dispatch the existing Pages workflow only for the current merge."""
         if not isinstance(batch_id, str) \
@@ -3649,14 +4385,34 @@ class GitHubPipelineEndpoint:
         }
 
 
+def _report_rate_limit_hold(endpoint, result):
+    """Keep a completed pipeline result distinct from the stage exit status."""
+    metrics = endpoint.api_metrics()
+    if not isinstance(metrics, dict) or metrics.get("rate_limit") is None:
+        return False
+    print(json.dumps({
+        **result, "pipeline_status": result.get("status"),
+        "status": "GITHUB_API_RATE_LIMIT_HOLD",
+    }, ensure_ascii=False, sort_keys=True))
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=("maintenance", "curate"),
+        choices=("maintenance", "curate", "reconcile-operational"),
         required=True,
     )
     args = parser.parse_args(argv)
+    if args.stage == "reconcile-operational":
+        endpoint = GitHubPipelineEndpoint(env=dict(os.environ))
+        result = knowledge_pipeline.reconcile_operational_reservation(
+            endpoint, knowledge_state.GitStateBackend(endpoint),
+            endpoint.env.get("KNOWLEDGE_OPERATIONAL_RESERVATION_ID"),
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result["status"] in {"RECONCILED", "ALREADY_RECONCILED"} else 1
     mode = os.environ.get("KNOWLEDGE_PIPELINE_MODE", "manual")
     if mode not in {"assisted", "autonomous"}:
         print(json.dumps({"status": "DISABLED"}, sort_keys=True))
@@ -3664,6 +4420,8 @@ def main(argv=None):
     environment = dict(os.environ)
     endpoint = GitHubPipelineEndpoint(env=environment)
     operation = "initialize"
+    result = None
+    diagnostic = None
     try:
         endpoint.stage = args.stage
         operation = "handoff_path"
@@ -3673,11 +4431,23 @@ def main(argv=None):
         operation = "runtime"
         runtime = endpoint.runtime_context()
         if not isinstance(runtime, dict) or not runtime:
-            print(json.dumps({"status": "DENIED"}, sort_keys=True))
+            diagnostic = {"status": "DENIED"}
+            reason = getattr(endpoint, "_runtime_denial_reason", None)
+            if isinstance(reason, str) and reason in {
+                "RUNTIME_ENVIRONMENT", "RUNTIME_CHECKOUT", "RUNTIME_CONTROL",
+                "RUNTIME_RUN_IDENTITY", "RUNTIME_JOB_IDENTITY", "RUNTIME_ACTOR_IDENTITY",
+            }:
+                diagnostic["reason"] = reason
+            print(json.dumps(diagnostic, sort_keys=True))
             return 1
         operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)
         endpoint.store = store
+        operation = "curator_quota"
+        daily_limit, monthly_limit = knowledge_state.curator_quota_from_environment(environment)
+        print("KNOWLEDGE_CURATOR_QUOTA " + json.dumps({
+            "stage": args.stage, "daily_limit": daily_limit, "monthly_limit": monthly_limit,
+        }, sort_keys=True), file=sys.stderr, flush=True)
         operation = "providers"
         providers = build_providers(endpoint, env=environment)
         operation = "pipeline_run"
@@ -3691,15 +4461,20 @@ def main(argv=None):
         )
         if not isinstance(result, dict):
             raise ValueError("pipeline_result")
+        if _report_rate_limit_hold(endpoint, result):
+            return 1
         if result.get("status") in {
             "DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE",
             "STATE_UNAVAILABLE", "SNAPSHOT_UNAVAILABLE", "CONTEXT_STALE",
+            "ASSISTED_RECONCILIATION_HOLD", "AUTONOMOUS_RECONCILIATION_HOLD",
         }:
             print(json.dumps(result, ensure_ascii=False, sort_keys=True))
             return 1
         if args.stage == "maintenance":
             operation = "maintenance_state_load"
             _, state = store.load()
+            if _report_rate_limit_hold(endpoint, result):
+                return 1
             operation = "maintenance_context"
             context = endpoint._pipeline_context
             if not isinstance(context, dict):
@@ -3783,6 +4558,15 @@ def main(argv=None):
                 endpoint.candidate_handoff_path, context, runtime,
             )
         operation = "result"
+        if _report_rate_limit_hold(endpoint, result):
+            return 1
+        if args.stage == "curate" and mode == "autonomous":
+            result["operational_advice"] = knowledge_pipeline.operational_advisory(
+                result, endpoint.api_metrics(), endpoint, store,
+                {**runtime, "mode": mode}, environment, lambda: datetime.now(timezone.utc),
+            )
+            if _report_rate_limit_hold(endpoint, result):
+                return 1
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         if args.stage == "curate":
             try:
@@ -3805,8 +4589,32 @@ def main(argv=None):
         if run_id is not None and run_attempt is not None:
             diagnostic["run_id"] = run_id
             diagnostic["run_attempt"] = run_attempt
+        # A late failed/deferred State read can also observe a limit.
+        # Preserve the completed pipeline result and the bounded diagnostic.
+        if isinstance(result, dict) and _report_rate_limit_hold(
+            endpoint, {**result, "adapter_diagnostic": diagnostic},
+        ):
+            return 1
         print(json.dumps(diagnostic, sort_keys=True))
         return 1
+    finally:
+        metrics = endpoint.api_metrics()
+        observation = knowledge_pipeline.operation_status(
+            diagnostic if isinstance(diagnostic, dict) else result,
+            metrics, mode=mode,
+        )
+        advice = result.get("operational_advice", {}) if isinstance(result, dict) else {}
+        owner_requested = observation["owner_required"] or advice.get("owner_required") is True
+        print("KNOWLEDGE_OPERATION_STATUS " + json.dumps(
+            {"stage": args.stage, **observation, "owner_intervention_requested": owner_requested},
+            sort_keys=True,
+        ), file=sys.stderr, flush=True)
+        if owner_requested:
+            print("::warning::Knowledge pipeline requires Owner attention", file=sys.stderr, flush=True)
+        if isinstance(metrics, dict):
+            print("KNOWLEDGE_GITHUB_API_METRICS " + json.dumps(
+                {"stage": args.stage, **metrics}, sort_keys=True,
+            ), file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

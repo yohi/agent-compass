@@ -10,7 +10,9 @@ import knowledge_batch
 import knowledge_domains
 from knowledge_state import InMemoryStore, empty_state
 from knowledge_types import canonical, revision_digest
-from knowledge_pipeline_fixtures import make_candidate, make_context, make_curator_result
+from knowledge_pipeline_fixtures import (
+    make_candidate, make_context, make_curator_result, make_shared_context,
+)
 from test_knowledge_registration import (
     INDEX_ID, LINK, index_observation, registration_context, registry_context,
 )
@@ -339,7 +341,163 @@ def resign_plan(plan):
     })).hexdigest()
 
 
+def ordinary_source_fixture(source_ids, *, semantic=False, prior_hash=False):
+    """Use real canonical source rows and synthetic observations/receipts."""
+    context = make_shared_context(today_utc="2026-12-09")
+    context.update(receipts={}, candidate_contexts={})
+    candidates = []
+    authority = {
+        **batch_authority({"base": context["master_sha"],
+                           "control_epoch": context["control_epoch"]})["receipt"],
+        "run_id": 101, "run_attempt": 1, "job_id": 102,
+    }
+    for index, source_id in enumerate(source_ids):
+        # Keep real source identities/schema, independent of live maintenance.
+        source = context["sources"][source_id]
+        for field in ("content_sha256", "verification_state", "inspected",
+                      "expires", "last_attempt_at", "last_error"):
+            source.pop(field, None)
+        if prior_hash:
+            source.update(content_sha256="a" * 64, verification_state="ACTIVE",
+                          inspected="2026-11-27", expires="2027-02-25")
+        content = "Synthetic verified source content for " + source_id
+        observed_hash = hashlib.sha256(content.encode()).hexdigest()
+        fetch = {
+            "status": "VERIFIED_CHANGED", "normalized_content": content,
+            "sha256": observed_hash, "complete": True, "final_url": source["url"],
+        }
+        entries = knowledge_domains.observe_source(
+            source, fetch, {**context, "evidence": []}, context["today_utc"],
+        )
+        entry = next(row for row in entries if row["candidate"]["type"] == "SOURCE_UPDATE"
+                     and row["candidate"]["operation_kind"] == (
+                         "SEMANTIC" if semantic else "SUPPRESS"
+                     ))
+        candidate = entry["candidate"]
+        candidate["state"] = "CURATED" if semantic else "READY"
+        ident = candidate["candidate_id"]
+        scoped = {
+            **copy.deepcopy(shared_batch_context(context)),
+            "verified_evidence": copy.deepcopy(candidate["evidence"]),
+            "evidence_digest": hashlib.sha256(canonical(candidate["evidence"])).hexdigest(),
+            "verified_prior_decision_pointer": entry["observation"].get("prior_decision_pointer"),
+        }
+        if semantic:
+            scoped["source_snapshots"][source_id] = {
+                "sha256": observed_hash, "normalized_content": content,
+                "complete": True, "final_url": source["url"],
+            }
+            wrapper = make_curator_result(candidate, scoped, risk="MODERATE")
+        else:
+            receipt = knowledge_domains.maintenance_receipt(
+                candidate, entry["observation"], scoped, authority,
+            )
+            wrapper = {"authenticated": True, "decision": receipt, "pointer": {
+                "issue_number": authority["issue_number"], "comment_id": 1000 + index,
+                "receipt_sha256": hashlib.sha256(canonical(receipt)).hexdigest(),
+            }}
+        context["receipts"][ident] = wrapper
+        context["candidate_contexts"][ident] = scoped
+        candidates.append(candidate)
+    return candidates, context
+
+
 class KnowledgeBatchPlanningTests(unittest.TestCase):
+    def test_ordinary_source_suppression_materializes_real_registry_and_revalidates(self):
+        # These are the twelve ordinary sources that were READY in the live run.
+        source_ids = (
+            "agent-skills", "agents-md", "anthropic-context-engineering",
+            "astra-prompting", "claude-always-on-agents", "claude-code-memory",
+            "claude-code-practices", "claude-prompting", "codex-harness",
+            "codex-instructions", "copilot-instructions", "codex-prompting",
+        )
+        candidates, context = ordinary_source_fixture(source_ids)
+        before = copy.deepcopy(context)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(len(plan["items"]), 12, plan.get("omission_reasons"))
+        self.assertEqual(set(plan["files"]), {
+            "registry/sources.json", f"adoptions/{plan['batch_id']}.json",
+        })
+        updated = {row["id"]: row for row in json.loads(plan["files"]["registry/sources.json"])}
+        for ident, original in before["sources"].items():
+            expected = copy.deepcopy(original)
+            if ident in source_ids:
+                expected.update(verification_state="STALE", last_error="verified_changed",
+                                last_attempt_at="2026-12-09T00:00:00Z")
+            self.assertEqual(updated[ident], expected)
+        self.assertEqual(set(plan["record_digests"]), {
+            "registry/sources.json#" + ident for ident in source_ids
+        })
+        self.assertEqual(context, before)
+        self.assertEqual(knowledge_batch.plan_batch(list(reversed(candidates)), context), plan)
+
+        endpoint = BatchEndpoint()
+        endpoint.current_batch_head = "b" * 40
+        endpoint.snapshot = valid_validation_snapshot(plan, context)
+        with patch("knowledge_batch.authenticate_receipt", side_effect=lambda _p, c, *_:
+                   context["receipts"][c["candidate_id"]]["decision"]) as authenticate:
+            validated = knowledge_batch.validate_batch(
+                plan, plan["base"], "b" * 40, endpoint, batch_authority(plan),
+            )
+        self.assertTrue(validated["valid"])
+        self.assertEqual(authenticate.call_count, 12)
+
+    def test_ordinary_fixture_is_independent_of_already_suppressed_registry(self):
+        source_ids = ("copilot-instructions", "codex-prompting")
+        candidates, context = ordinary_source_fixture(source_ids)
+        before = knowledge_batch.plan_batch(candidates, context)
+        committed = make_shared_context(today_utc="2026-12-09")
+        for ident in source_ids:
+            committed["sources"][ident].update(
+                verification_state="STALE", last_error="verified_changed",
+                last_attempt_at="2026-12-09T00:00:00Z",
+            )
+        with patch(__name__ + ".make_shared_context", return_value=committed):
+            candidates, context = ordinary_source_fixture(source_ids)
+        after = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(before, after)
+        self.assertEqual(len(after["record_digests"]), 2)
+
+    def test_ordinary_source_suppression_preserves_last_good_metadata(self):
+        candidates, context = ordinary_source_fixture(("agent-skills",), prior_hash=True)
+        plan = knowledge_batch.plan_batch(candidates, context)
+        source = next(row for row in json.loads(plan["files"]["registry/sources.json"])
+                      if row["id"] == "agent-skills")
+        old = context["sources"]["agent-skills"]
+        for field in ("content_sha256", "checked", "inspected", "expires", "url", "target"):
+            self.assertEqual(source[field], old[field])
+        self.assertEqual(source["verification_state"], "STALE")
+
+    def test_ordinary_semantic_source_update_requires_adopt_and_stays_stale(self):
+        candidates, context = ordinary_source_fixture(("agent-skills",), semantic=True)
+        candidate = candidates[0]
+        ident = candidate["candidate_id"]
+        plan = knowledge_batch.plan_batch(candidates, context)
+        updated = next(row for row in json.loads(plan["files"]["registry/sources.json"])
+                       if row["id"] == candidate["source_id"])
+        self.assertEqual(updated["content_sha256"], candidate["source_sha256"])
+        self.assertEqual(updated["verification_state"], "STALE")
+        self.assertEqual(updated["checked"], context["sources"][candidate["source_id"]]["checked"])
+        self.assertNotIn("registry/model-selection.json", plan["files"])
+        self.assertNotIn("registry/practices.json", plan["files"])
+        context["receipts"][ident] = make_curator_result(
+            candidate, context["candidate_contexts"][ident], verdict="REJECT",
+        )
+        denied = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(denied["status"], "NO_ELIGIBLE_COMPONENTS")
+        self.assertEqual(denied["omission_reasons"][0]["reason"], "source_update_not_ready")
+
+    def test_ordinary_source_update_conflict_or_stale_record_is_not_materialized(self):
+        candidates, context = ordinary_source_fixture(("agent-skills",))
+        context["sources"]["agent-skills"]["checked"] = "2026-12-08"
+        denied = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(denied["status"], "NO_ELIGIBLE_COMPONENTS")
+        self.assertEqual(denied["omission_reasons"][0]["reason"], "source_update_record_changed")
+        candidates, context = ordinary_source_fixture(("kimi-k27-card",))
+        denied = knowledge_batch.plan_batch(candidates, context)
+        self.assertEqual(denied["status"], "NO_ELIGIBLE_COMPONENTS")
+        self.assertEqual(denied["omission_reasons"][0]["reason"], "source_update_domain_conflict")
+
     def test_validation_authority_accepts_exact_pull_request_ci_workflow(self):
         candidates, context = batch_fixture(1)
         plan = knowledge_batch.plan_batch(candidates, context)

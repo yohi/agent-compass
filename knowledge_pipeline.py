@@ -57,6 +57,7 @@ WRITER_OPERATIONS = {
     "merge",
     "pages_dispatch",
     "rollback",
+    "operational_reconciliation",
 }
 LEGACY_OPERATIONS = {
     "legacy_maintenance",
@@ -466,6 +467,17 @@ def authorize_mutation(control, expected_epoch, operation, runtime):
         return False
     if operation in {"monitor", "pages_publish"}:
         return True
+    if operation == "operational_reconciliation":
+        return (
+            (current["writer_authority"], current["pipeline_mode"]) == ("stopped", "manual")
+            and runtime.get("mode") == "operational_reconciliation"
+            and runtime.get("event") == "workflow_dispatch"
+            and runtime.get("workflow_path") == ".github/workflows/knowledge-pipeline.yml"
+            and _owner_runtime(runtime)
+            and runtime.get("owner_verified") is True
+            and isinstance(runtime.get("approval_digest"), str)
+            and SHA256.fullmatch(runtime["approval_digest"]) is not None
+        )
     if operation == "rollback":
         return (
             (current["writer_authority"], current["pipeline_mode"])
@@ -948,6 +960,15 @@ def drain_writer_runs(
                 "runs": sorted(value["run_id"] for value in pending.values()),
                 "obligations": pending,
             }
+    try:
+        _, final_state = store.load()
+        knowledge_state.validate_state(final_state)
+        if final_state.get("operational_budget", {}).get("status") == "RESERVED":
+            return {"status": "RECONCILIATION_REQUIRED", "runs": reconciled,
+                    "obligations": pending}
+    except Exception:
+        return {"status": "RECONCILIATION_REQUIRED", "runs": reconciled,
+                "obligations": pending}
     return {"status": "DRAINED", "runs": reconciled, "obligations": pending}
 
 
@@ -1009,6 +1030,258 @@ def _summary(status, **fields):
         "exceptions": [],
         **fields,
     }
+
+
+def operation_status(summary, metrics=None, *, mode="assisted"):
+    """Deterministic operational decision, never an effect authorization.
+
+    No free-form messages, paths, prompts, provider output or exception text
+    enter the envelope. A later LLM advisory must not bypass these choices.
+    Normal cadence is the only retry scheduler; no immediate workflow replay.
+    """
+    summary = summary if isinstance(summary, dict) else {}
+    metrics = metrics if isinstance(metrics, dict) else {}
+    status = summary.get("status")
+    validation = summary.get("validation_reason")
+    limit = metrics.get("rate_limit")
+    classification, action = "UNKNOWN", "HOLD"
+    if isinstance(limit, dict) and limit.get("kind") in {
+        "PRIMARY", "SECONDARY", "RATE_LIMIT_UNKNOWN",
+    }:
+        classification, action = "API_RATE_LIMIT", "WAIT_NEXT_SCHEDULE"
+    elif status == "GITHUB_API_RATE_LIMIT_HOLD":
+        classification, action = "API_RATE_LIMIT", "WAIT_NEXT_SCHEDULE"
+    elif status in {"DENIED", "RECEIPT_AUTHORITY_UNAVAILABLE", "CONTEXT_STALE"}:
+        classification, action = "AUTHORITY_UNPROVEN", "OWNER_REQUIRED"
+    elif status in {"STATE_UNAVAILABLE", "QUOTA_RECONCILIATION_REQUIRED",
+                    "ASSISTED_RECONCILIATION_HOLD", "MANIFEST_MISMATCH",
+                    "MERGE_RECONCILIATION_REQUIRED", "ALERT"}:
+        classification, action = "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"
+    elif status == "AUTONOMOUS_RECONCILIATION_HOLD":
+        rows = summary.get("publication_reconciliations")
+        last = rows[-1] if isinstance(rows, list) and rows and isinstance(rows[-1], dict) else {}
+        if last.get("status") == "PUBLICATION_PENDING":
+            classification, action = "PUBLICATION_PENDING", "WAIT_NEXT_SCHEDULE"
+        else:
+            classification, action = "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"
+    elif status in {"WAIT_QUOTA"}:
+        classification, action = "PROVIDER_QUOTA", "WAIT_NEXT_SCHEDULE"
+    elif status == "VALIDATION_HELD":
+        if validation in {"CI_NOT_OBSERVED", "CI_WAIT"}:
+            classification, action = "CI_PENDING_OR_NOT_OBSERVED", "WAIT_NEXT_SCHEDULE"
+        elif validation == "CI_APPROVAL_REQUIRED":
+            classification, action = "CI_APPROVAL_REQUIRED", "OWNER_REQUIRED"
+        elif validation in {"CI_FAILURE", "CI_TERMINAL_NON_SUCCESS"}:
+            classification, action = "CI_NON_SUCCESS", "OWNER_REQUIRED"
+        else:
+            classification, action = "CI_EVIDENCE_UNPROVEN", "HOLD"
+    elif status == "STALE_BATCH_HOLD":
+        classification, action = "STALE_BATCH", "OWNER_REQUIRED"
+    elif status in {"ACTIVE_BATCH_HELD", "BATCH_PREPARATION_HELD", "MERGE_HELD", "BATCH_HELD"}:
+        classification, action = "BATCH_UNSETTLED", "HOLD"
+    elif status in {"PUBLICATION_PENDING", "PENDING"}:
+        classification, action = "PUBLICATION_PENDING" if status == "PUBLICATION_PENDING" else "BATCH_PENDING", "WAIT_NEXT_SCHEDULE"
+    elif status == "ADAPTER_UNAVAILABLE" and summary.get("http_status") in {502, 503, 504}:
+        # Ambiguous write failures still require canonical readback, not replay.
+        classification, action = "TRANSIENT_API_EVIDENCE", "HOLD"
+    elif status == "BATCH_PREPARED":
+        classification, action = "BATCH_PREPARED", "OWNER_REQUIRED" if mode == "assisted" else "WAIT_NEXT_SCHEDULE"
+    elif status in {"MAINTENANCE_COMPLETE", "MAINTENANCE_STAGED", "HELD"} \
+            and summary.get("quota_reconciliation_required") is True:
+        classification, action = "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"
+    elif status in {"PUBLISHED", "MAINTENANCE_COMPLETE", "NO_ELIGIBLE_CANDIDATES",
+                    "NO_ELIGIBLE_COMPONENTS", "OFFLINE", "DISABLED"}:
+        classification, action = "NORMAL", "NO_ACTION"
+    elif status == "MAINTENANCE_STAGED":
+        classification, action = "ATTESTATION_PENDING", "WAIT_NEXT_SCHEDULE"
+    elif status in {"HELD", "READY"}:
+        classification, action = "CANDIDATE_HELD", "HOLD"
+    return {
+        "schema_version": 1, "classification": classification, "action": action,
+        "allowed_actions": [action] if action == "NO_ACTION" else sorted({action, "HOLD"}),
+        "owner_required": action == "OWNER_REQUIRED",
+        "effect_authorized": False,
+    }
+
+
+def validate_operation_advice(observation, proposal):
+    """Accept only an exact typed advisory compatible with the fixed decision.
+
+    This is an offline interface, not a provider route, reservation or
+    executor. The caller cannot grant new permissions via a model response.
+    """
+    if not isinstance(observation, dict) or not isinstance(proposal, dict) \
+            or set(proposal) != {"schema_version", "classification", "action"} \
+            or type(proposal.get("schema_version")) is not int or proposal["schema_version"] != 1 \
+            or proposal.get("classification") != observation.get("classification") \
+            or not isinstance(proposal.get("action"), str) \
+            or proposal["action"] not in observation.get("allowed_actions", []) \
+            or proposal["action"] not in {"NO_ACTION", "WAIT_NEXT_SCHEDULE", "HOLD", "OWNER_REQUIRED"} \
+            or observation.get("effect_authorized") is not False:
+        raise ValueError("operation_advice_invalid")
+    # The original Owner requirement remains visible even if advice is HOLD.
+    return {**proposal, "owner_required": observation.get("owner_required") is True
+            or proposal["action"] == "OWNER_REQUIRED", "effect_authorized": False}
+
+
+def reconcile_operational_reservation(endpoint, store, approval_digest):
+    """Settle only the exact charged unknown request under stopped Owner authority.
+
+    No inference, refund, cancellation, other State edits or mode changes.
+    The production adapter authenticates the current Owner dispatch and the
+    terminal historical run; uncertain evidence leaves the reservation held.
+    """
+    held = {"status": "HOLD"}
+    if not isinstance(approval_digest, str) or not SHA256.fullmatch(approval_digest):
+        return held
+    try:
+        runtime = endpoint.operational_reconciliation_runtime()
+        control = load_live_control(endpoint)
+        if not isinstance(runtime, dict) or runtime.get("approval_digest") != approval_digest \
+                or runtime.get("master_sha") != control["master_sha"] \
+                or runtime.get("control_epoch") != control["epoch"] \
+                or not authorize_mutation(control, control["epoch"], "operational_reconciliation", runtime):
+            return held
+        head, state = store.load()
+        knowledge_state.validate_state(state)
+        history = state.get("operational_reconciliations", {})
+        if approval_digest in history:
+            return {"status": "ALREADY_RECONCILED", "reservation_id": approval_digest}
+        row = state.get("operational_budget")
+        if not isinstance(row, dict) or row.get("status") != "RESERVED" \
+                or knowledge_state.operational_reservation_id(row) != approval_digest \
+                or control["epoch"] <= row["epoch"] or runtime["run_id"] == row["run_id"]:
+            return held
+        proof = endpoint.operational_reconciliation_evidence(deepcopy(row), runtime)
+        if not isinstance(proof, dict) or set(proof) != {"target_run_attempt", "target_conclusion"}:
+            return held
+        updated = deepcopy(state)
+        updated["operational_budget"]["status"] = "CHARGED_UNKNOWN"
+        updated.setdefault("operational_reconciliations", {})[approval_digest] = {
+            "reservation": deepcopy(row), "outcome": "CHARGED_UNKNOWN",
+            "approval_run_id": runtime["run_id"],
+            "approval_run_attempt": runtime["run_attempt"], "owner_id": runtime["owner_id"],
+            "stop_master_sha": control["master_sha"], "stop_epoch": control["epoch"], **proof,
+        }
+        knowledge_state.validate_state(updated)
+        # Recheck authority and writer evidence just before the normal State CAS.
+        if load_live_control(endpoint) != control \
+                or endpoint.operational_reconciliation_evidence(deepcopy(row), runtime) != proof:
+            return held
+        new_head = _FencedStore(
+            store, endpoint, control["epoch"], runtime, operation="operational_reconciliation",
+        ).commit(head, updated)
+        read_head, read_state = store.load()
+        if read_head != new_head or read_state != updated or load_live_control(endpoint) != control:
+            return held
+        return {"status": "RECONCILED", "reservation_id": approval_digest,
+                "outcome": "CHARGED_UNKNOWN"}
+    except Exception:
+        # A lost write response is not a success; re-read using the same approval.
+        return held
+
+
+def operational_advisory(summary, metrics, endpoint, store, runtime, env, clock):
+    """One bounded free-only request for ambiguous HOLD, never effect authority.
+
+    Persist the reservation before sending and retain it on any uncertain
+    outcome. The regular pipeline owns all effects and its normal cadence.
+    """
+    import advisory
+
+    def outcome(status, owner=False):
+        return {"status": status, "owner_required": owner, "effect_authorized": False}
+
+    if runtime.get("mode") != "autonomous":
+        return outcome("DISABLED")
+    try:
+        head, state = store.load()
+        knowledge_state.validate_state(state)
+        if state.get("operational_budget", {}).get("status") == "RESERVED":
+            return outcome("RECONCILIATION_REQUIRED", True)
+    except Exception:
+        return outcome("STATE_UNAVAILABLE", True)
+    if env.get("KNOWLEDGE_OPERATION_ADVICE_ENABLED") != "true":
+        return outcome("DISABLED")
+    observation = operation_status(summary, metrics, mode="autonomous")
+    if observation["action"] != "HOLD" or observation["classification"] not in {
+        "UNKNOWN", "BATCH_UNSETTLED", "CI_EVIDENCE_UNPROVEN", "TRANSIENT_API_EVIDENCE",
+    }:
+        return outcome("NOT_NEEDED")
+    if state["budgets"]["curator"]["reconciliation_required"] \
+            or state["budgets"]["extractor"]["reconciliation_required"]:
+        return outcome("QUOTA_RECONCILIATION_REQUIRED", True)
+    key = env.get("KNOWLEDGE_OPERATION_OPENROUTER_KEY")
+    model = env.get("KNOWLEDGE_OPERATION_OPENROUTER_MODEL")
+    if env.get("KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED") != "true" \
+            or not isinstance(key, str) or not key \
+            or key == env.get("OPENROUTER_API_KEY") \
+            or not advisory.valid_model("openrouter", model):
+        return outcome("FREE_ROUTE_UNAVAILABLE", True)
+    try:
+        control = load_live_control(endpoint)
+        if control["master_sha"] != runtime.get("master_sha") \
+                or not authorize_mutation(control, runtime.get("control_epoch"), "inference", runtime):
+            return outcome("AUTHORITY_UNPROVEN", True)
+        # Catalog read cannot invoke inference; exact free variant, zero prices.
+        if not advisory.openrouter_free(model, key):
+            return outcome("FREE_ROUTE_UNAVAILABLE", True)
+        reservation = knowledge_state.reserve_operational_advice(state, runtime, _now_utc(clock))
+        if reservation != "RESERVED":
+            return outcome(reservation, reservation == "RECONCILIATION_REQUIRED")
+        reserved = deepcopy(state["operational_budget"])
+        fenced = _FencedStore(store, endpoint, control["epoch"], runtime, operation="reservation")
+        fenced.commit(head, state)
+        _, persisted = store.load()
+        if persisted.get("operational_budget") != reserved:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        # The only additional decision is whether an ambiguous hold needs
+        # Owner escalation. No log text, candidate text, tools or commands.
+        observation["allowed_actions"] = ["HOLD", "OWNER_REQUIRED"]
+        prompt = json.dumps(observation, sort_keys=True)
+        payload = {
+            "model": model, "stream": False, "max_tokens": 256,
+            "messages": [
+                {"role": "system", "content": "Choose HOLD or OWNER_REQUIRED for the fixed operational observation. Return only JSON with schema_version=1, the unchanged classification and action. No tools or commands."},
+                {"role": "user", "content": prompt},
+            ],
+            "provider": {"allow_fallbacks": False,
+                         "max_price": {"prompt": 0, "completion": 0, "request": 0, "image": 0}},
+        }
+        exchange = advisory._prepare_http_json(
+            advisory.ENDPOINTS["openrouter"] + "/chat/completions", key, payload, limit=16384,
+        )
+        response = execute_fenced_effect(
+            endpoint, expected_epoch=control["epoch"], operation="inference",
+            runtime=runtime, effect=exchange,
+        )
+        if response.get("status") != "COMPLETED":
+            return outcome("RECONCILIATION_REQUIRED", True)
+        # Only a complete response on the requested route settles the charge.
+        data = response.get("value")
+        if not isinstance(data, dict) or data.get("model") != model:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        head, updated = store.load()
+        if updated.get("operational_budget") != reserved:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        updated["operational_budget"]["status"] = "FINISHED"
+        _FencedStore(store, endpoint, control["epoch"], runtime).commit(head, updated)
+        if store.load()[1].get("operational_budget") != updated["operational_budget"]:
+            return outcome("RECONCILIATION_REQUIRED", True)
+        try:
+            choices = data["choices"]
+            choice = choices[0]
+            if len(choices) != 1 or choice["finish_reason"] != "stop" \
+                    or choice["message"].get("tool_calls"):
+                raise ValueError("operation_response")
+            proposal = advisory.parse_provider_content(choice["message"]["content"], limit=4096)
+            advice = validate_operation_advice(observation, proposal)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return outcome("INVALID_ADVICE", True)
+        return {"status": "ADVISED", **advice}
+    except Exception:
+        # Never replay a provider request or remove a potentially durable reservation.
+        return outcome("RECONCILIATION_REQUIRED", True)
 
 
 # Curator outcomes are diagnostics, never evidence or authorization. Only
@@ -1509,7 +1782,7 @@ def _batch_context(context, curated_results):
 
 
 def _prepare_and_publish(ready, curated_results, context, store, endpoint,
-                         control, runtime, mode, result):
+                         control, runtime, mode, result, *, expected_batch_id=None):
     batch_context = _batch_context(context, curated_results)
     if batch_context is None:
         return
@@ -1523,12 +1796,18 @@ def _prepare_and_publish(ready, curated_results, context, store, endpoint,
         ))
         result["ready_candidate_ids"] = []
         return
+    if plan.get("omission_reasons"):
+        result["batch_omissions"] = deepcopy(plan["omission_reasons"])
     if plan.get("status") == "NO_ELIGIBLE_COMPONENTS":
         result["status"] = "NO_ELIGIBLE_COMPONENTS"
         result["held_candidate_ids"] = sorted(set(
             result["held_candidate_ids"] + result["ready_candidate_ids"]
         ))
         result["ready_candidate_ids"] = []
+        return
+    if expected_batch_id is not None and plan["batch_id"] != expected_batch_id:
+        result["status"] = "ACTIVE_BATCH_HELD"
+        result["batch_id"] = expected_batch_id
         return
     result["batch_id"] = plan["batch_id"]
     result["batch_status"] = "PLANNED"
@@ -1558,6 +1837,12 @@ def _prepare_and_publish(ready, curated_results, context, store, endpoint,
         result["status"] = "VALIDATION_HELD"
         result["batch_status"] = "PREPARED"
         result["exceptions"].append({"reason": "trusted_validation_unavailable"})
+        reason = getattr(endpoint, "_validation_denial_reason", None)
+        if isinstance(reason, str) and reason in {
+            "CI_EVIDENCE_UNAVAILABLE", "CI_NOT_OBSERVED", "CI_WAIT",
+            "CI_APPROVAL_REQUIRED", "CI_FAILURE", "CI_TERMINAL_NON_SUCCESS",
+        }:
+            result["validation_reason"] = reason
         return
     if not isinstance(validated, dict) or validated.get("valid") is not True \
             or validated.get("head") != prepared.get("head") \
@@ -1667,6 +1952,69 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     return selected, deferred
 
 
+def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
+    """Settle an exact Owner merge without merging, inference or Pages dispatch."""
+    batch_id = batch["batch_id"]
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if batch.get("control_epoch") != control["epoch"] \
+            or runtime.get("master_sha") != control["master_sha"]:
+        return {**held, "reason": "settlement_control_changed"}
+    try:
+        proof = endpoint.canonical_merge(batch_id)
+        if isinstance(proof, dict) and proof.get("status") == "NOT_MERGED" \
+                and batch.get("status") == "PREPARED":
+            return {"status": "NOT_MERGED", "batch_id": batch_id}
+        if not isinstance(proof, dict) or proof.get("status") != "MERGED":
+            return {**held, "reason": "canonical_merge_unproven"}
+        # The runtime already belongs to current master. Unlike the autonomous
+        # in-run merge transition, do not rebase the fence to the historical SHA.
+        fenced = _FencedStore(store, endpoint, control["epoch"], runtime)
+        merged = knowledge_batch.reconcile_merge(batch, endpoint, fenced)
+        if merged.get("status") != "MERGED" \
+                or merged.get("merge_sha") != proof.get("merge_sha"):
+            return {**held, "reason": "merge_reconciliation_failed"}
+    except Exception:
+        return {**held, "reason": "merge_reconciliation_failed"}
+    pending = {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    # Assisted never creates or retries a publication dispatch. A historical
+    # push deployment can be proven by its archived exact-manifest health run.
+    if merged.get("publication_dispatch") is not None:
+        return {**held, "reason": "unexpected_publication_dispatch"}
+    try:
+        observed = endpoint.verify_assisted_publication(
+            batch_id, merged["merge_sha"],
+        )
+        if not isinstance(observed, dict) or set(observed) != {
+            "manifest_sha256", "build_date", "run_id", "run_attempt",
+        }:
+            return pending
+        digest = observed["manifest_sha256"]
+        if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+            return pending
+        knowledge_state._valid_day(observed["build_date"], "publication_build_date")
+        if any(type(observed[field]) is not int or observed[field] <= 0
+               for field in ("run_id", "run_attempt")):
+            return pending
+        if merged.get("publication_manifest_sha256") not in {None, digest}:
+            return pending
+        head, updated = store.load()
+        row = updated["batches"].get(batch_id)
+        if row != merged:
+            return {**held, "reason": "settlement_state_changed"}
+        row.update({
+            "status": "PUBLISHED",
+            "publication_manifest_sha256": digest,
+            "published_build_date": observed["build_date"],
+            "published_run_id": observed["run_id"],
+            "published_run_attempt": observed["run_attempt"],
+        })
+        fenced.commit(head, updated)
+    except Exception:
+        return pending
+    return {"status": "PUBLISHED", "batch_id": batch_id,
+            "source_commit": merged["merge_sha"], "manifest_sha256": digest}
+
+
 def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 
@@ -1717,6 +2065,61 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     else:
         state_head, state = "", None
         quota_unknown = False
+
+    # Settle already-merged batches before selecting any new work. Unmerged
+    # stale PREPARED batches retain the existing Owner retirement path.
+    assisted_reconciliations = []
+    if mode == "assisted" and state is not None:
+        for batch_id, batch in sorted(state["batches"].items()):
+            if batch.get("status") != "MERGED" and not (
+                batch.get("status") == "PREPARED"
+                and batch.get("base") != control["master_sha"]
+            ):
+                continue
+            settled = _reconcile_assisted_batch(
+                deepcopy(batch), endpoint, store, control, runtime,
+            )
+            if settled["status"] == "NOT_MERGED":
+                continue
+            assisted_reconciliations.append(settled)
+            if settled["status"] != "PUBLISHED":
+                return _summary(
+                    "ASSISTED_RECONCILIATION_HOLD",
+                    assisted_reconciliations=assisted_reconciliations,
+                    control_epoch=control["epoch"],
+                    source_commit=control["master_sha"],
+                )
+            try:
+                state_head, state = store.load()
+                knowledge_state.validate_state(state)
+            except Exception:
+                return _summary("STATE_UNAVAILABLE",
+                                assisted_reconciliations=assisted_reconciliations)
+
+    # Assisted retains explicit Owner dispatch. A separately enabled
+    # autonomous schedule requires an independent exact Owner comment.
+    # Workflow actor/triggering_actor alone is never abandonment approval.
+    retired_batches = []
+    scheduled_retirement = mode == "autonomous" and runtime.get("event") == "schedule"
+    manual_retirement = (mode == "assisted" and runtime.get("event") == "workflow_dispatch"
+                         and _owner_runtime(runtime))
+    if stage == "maintenance" and state is not None and (manual_retirement or scheduled_retirement):
+        for batch_id, row in sorted(state["batches"].items()):
+            if row.get("status") != "PREPARED" or row.get("base") == control["master_sha"]:
+                continue
+            try:
+                retirement = knowledge_batch.retire_stale_maintenance_batch(
+                    batch_id, control["master_sha"], control["epoch"], endpoint,
+                    _FencedStore(store, endpoint, control["epoch"], runtime),
+                    require_approval=scheduled_retirement,
+                )
+                if retirement.get("status") == "HOLD":
+                    retirement["reason"] = "abandonment_unproven_or_batch_ineligible"
+                retired_batches.append(retirement)
+                state_head, state = store.load()
+                knowledge_state.validate_state(state)
+            except Exception:
+                return _summary("STATE_UNAVAILABLE", batch_retirements=retired_batches)
 
     extraction_pending = set()
     candidate_context_pending = {}
@@ -1790,23 +2193,70 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         source_commit=control["master_sha"],
         quota_reconciliation_required=quota_unknown,
     )
+    if retired_batches:
+        result["batch_retirements"] = retired_batches
+    if assisted_reconciliations:
+        result["assisted_reconciliations"] = assisted_reconciliations
     if mode == "offline":
         return result
 
     if mode == "autonomous" and stage != "maintenance" and state is not None:
+        # A lost merge response may leave PREPARED on the old base. Settle
+        # exact canonical merges before new inference or adoption. Never
+        # dispatch an old master or treat read-only verification as settlement.
         pending = [
-            deepcopy(batch) for batch in state.get("batches", {}).values()
-            if isinstance(batch, dict) and batch.get("status") == "MERGED"
+            deepcopy(batch) for _, batch in sorted(state.get("batches", {}).items())
+            if isinstance(batch, dict) and (
+                batch.get("status") == "MERGED" or (
+                    batch.get("status") == "PREPARED" and batch.get("base") != control["master_sha"]
+                )
+            )
         ]
-        if pending:
-            result["publication_reconciliations"] = [
-                resume(batch, endpoint, store, runtime=runtime)
-                for batch in pending
-            ]
+        for batch in pending:
+            batch_id = batch["batch_id"]
             try:
+                if batch.get("status") == "PREPARED":
+                    proof = endpoint.canonical_merge(batch_id)
+                    if proof == {"status": "NOT_MERGED"}:
+                        # Read-only replan assessment. No retirement or new
+                        # receipt authority follows from this diagnosis.
+                        try:
+                            assessment = knowledge_batch._replan_after_base_change(
+                                batch, endpoint, control["master_sha"],
+                            )
+                            result.setdefault("stale_recovery", []).append(assessment)
+                        except Exception:
+                            result.setdefault("stale_recovery", []).append({
+                                "status": "HOLD", "batch_id": batch_id,
+                                "reason": "replan_evidence_unavailable",
+                            })
+                        continue
+                    if not isinstance(proof, dict) or proof.get("status") != "MERGED":
+                        raise ValueError("canonical_merge_unproven")
+                    merge_sha = proof.get("merge_sha")
+                else:
+                    merge_sha = batch.get("merge_sha")
+                if merge_sha == control["master_sha"]:
+                    outcome = resume(batch, endpoint, store, runtime=runtime)
+                elif batch.get("publication_dispatch") is None:
+                    outcome = _reconcile_assisted_batch(batch, endpoint, store, control, runtime)
+                else:
+                    outcome = {"status": "HOLD", "batch_id": batch_id,
+                               "reason": "historical_dispatch_unsettled"}
                 state_head, state = store.load()
+                knowledge_state.validate_state(state)
+                if outcome.get("status") == "PUBLISHED" and (
+                    state["batches"].get(batch_id, {}).get("status") != "PUBLISHED"
+                ):
+                    outcome = {"status": "HOLD", "batch_id": batch_id,
+                               "reason": "publication_state_unsettled"}
             except Exception:
-                return _summary("STATE_UNAVAILABLE")
+                outcome = {"status": "HOLD", "batch_id": batch_id,
+                           "reason": "canonical_reconciliation_unavailable"}
+            result.setdefault("publication_reconciliations", []).append(outcome)
+            if outcome.get("status") != "PUBLISHED":
+                result["status"] = "AUTONOMOUS_RECONCILIATION_HOLD"
+                return result
 
     work = []
     batched_candidate_ids = set()
@@ -1852,7 +2302,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     ready_resume_source_ids = {
         candidate.get("source_id") for candidate in work
         if isinstance(candidate, dict)
-        and candidate.get("state") in {"RECOVERABLE", "READY"}
+        and (candidate.get("state") in {"RECOVERABLE", "READY"}
+             or candidate.get("state") == "BATCHED"
+             and candidate.get("candidate_id") in batched_candidate_ids)
         and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         and isinstance(candidate.get("source_id"), str)
     }
@@ -1865,7 +2317,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             candidate for candidate in work
             if isinstance(candidate, dict)
             and candidate.get("source_id") == source_id
-            and candidate.get("state") in {"RECOVERABLE", "READY"}
+            and (candidate.get("state") in {"RECOVERABLE", "READY"}
+                 or candidate.get("state") == "BATCHED"
+                 and candidate.get("candidate_id") in batched_candidate_ids)
             and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         ]
         statuses = []
@@ -1897,7 +2351,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 for status in statuses
             ],
         })
-        if saved and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
+        if saved and all(candidate["state"] != "BATCHED" for candidate in saved) \
+                and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
             ready_resume_source_ids.remove(source_id)
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
     if stage != "curate" and state is not None:
@@ -2233,7 +2688,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     for candidate in work:
         if not isinstance(candidate, dict) \
-                or candidate.get("state") not in {"RECOVERABLE", "READY"} \
+                or (candidate.get("state") not in {"RECOVERABLE", "READY"}
+                    and not (candidate.get("state") == "BATCHED"
+                             and candidate.get("candidate_id") in batched_candidate_ids)) \
                 or candidate.get("operation_kind") not in {
                     "SUPPRESS", "REFRESH", "RESTORE",
                 }:
@@ -2255,7 +2712,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         maintenance_result, observation, maintenance_context = recovered
         ready_candidate = deepcopy(candidate)
         ready_candidate["state"] = "READY"
-        if candidate.get("state") != "READY":
+        if candidate.get("state") not in {"READY", "BATCHED"}:
             try:
                 head, updated = store.load()
                 existing = updated["candidates"].get(ident)
@@ -2341,6 +2798,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["staged_candidate_ids"] = sorted(staged)
         result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
         result["status"] = (
+            "QUOTA_RECONCILIATION_REQUIRED" if quota_unknown else
             "MAINTENANCE_STAGED" if staged or result.get(
                 "attestation_pending_candidate_ids",
             ) or result["ready_candidate_ids"] or result["suppressed"]
@@ -2487,6 +2945,22 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     context_receipts = context.get("receipts")
     if isinstance(context_receipts, dict):
         context_receipts.update(deepcopy(curated_results))
+    expected_batch_id = None
+    if mode == "autonomous" and batched_candidate_ids_by_batch:
+        active = {ident: state["batches"][ident] for ident in batched_candidate_ids_by_batch}
+        if any(row.get("base") != control["master_sha"] or row.get("control_epoch") != control["epoch"]
+               for row in active.values()):
+            # Other observations and candidates may progress, but never add
+            # another merge while an older active identity is unresolved.
+            result["status"] = "STALE_BATCH_HOLD"
+            return result
+        if len(active) != 1:
+            result["status"] = "ACTIVE_BATCH_HELD"
+            return result
+        expected_batch_id = next(iter(active))
+        if not batched_candidate_ids_by_batch[expected_batch_id] <= set(result["ready_candidate_ids"]):
+            result["status"] = "ACTIVE_BATCH_HELD"
+            return result
     if result["ready_candidate_ids"] and mode in {"assisted", "autonomous"}:
         ready_for_batch = [
             validate_candidate(curated_results[ident]["candidate"])
@@ -2497,7 +2971,12 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             candidate for candidate in ready_for_batch
             if candidate["candidate_id"] not in batched_candidate_ids
         ]
-        if new_candidates:
+        if expected_batch_id is not None:
+            ready_for_batch = [
+                candidate for candidate in ready_for_batch
+                if candidate["candidate_id"] in batched_candidate_ids_by_batch[expected_batch_id]
+            ]
+        elif new_candidates:
             # Persisted BATCHED candidates already belong to an exact existing
             # batch. Never combine them with newly resumed unbatched candidates
             # into a second batch or a second PR.
@@ -2519,6 +2998,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             runtime,
             mode,
             result,
+            expected_batch_id=expected_batch_id,
         )
     elif quota_unknown:
         result["status"] = "QUOTA_RECONCILIATION_REQUIRED"
@@ -2887,6 +3367,9 @@ def resume(batch, endpoint, store, runtime=None):
         )
     except Exception:
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
+    if attempt > 2:
+        return {"status": "HOLD", "batch_id": batch_id,
+                "reason": "publication_attempt_limit"}
     next_intent = {
         "merge_sha": merge_sha,
         "manifest_sha256": expected_manifest,

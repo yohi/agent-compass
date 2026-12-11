@@ -209,12 +209,12 @@ the separate stop/drain/reconcile sequence and the
 | Workflow | Scheduled time / trigger |
 | --- | --- |
 | [Publish knowledge portal](.github/workflows/pages.yml) | 12:17 daily; master pushes/manual dispatch |
-| [Monitor official guidance](.github/workflows/monitor.yml) | 12:17 daily |
+| [Monitor official guidance](.github/workflows/monitor.yml) | 02:47 daily |
 | [Maintain knowledge candidates](.github/workflows/maintenance.yml) | 12:47 daily |
-| [Verify public portal](.github/workflows/portal-health.yml) | 13:23 daily; deployment-triggered/manual checks |
+| [Verify public portal](.github/workflows/portal-health.yml) | 05:23 daily; deployment-triggered/manual checks |
 | [Independent adoption advisory](.github/workflows/advisory.yml) | 14:17 daily |
 | [Controlled auto adoption](.github/workflows/auto-adopt.yml) | 14:57 daily; successful advisory completion; Owner dispatch |
-| [Knowledge pipeline](.github/workflows/knowledge-pipeline.yml) | 12:47 daily gate; Owner-dispatched offline tests; live steps are not authorized |
+| [Knowledge pipeline](.github/workflows/knowledge-pipeline.yml) | 03:47 daily gate; Owner-dispatched offline tests; live steps require matching Owner-authorized control |
 | [Validate prepared adoption](.github/workflows/validate-adoption.yml) | Explicit trusted dispatch |
 | [Publish knowledge portal](.github/workflows/pages.yml) | master push or explicit dispatch after auto merge |
 

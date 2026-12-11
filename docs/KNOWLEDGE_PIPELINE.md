@@ -96,6 +96,52 @@ Other historical verdicts, ambiguous effects and partial operations remain
 held for owner disposition. Historical context is attested, not reconstructed
 as current evidence. No stale decision authorizes a batch.
 
+## Curator runtime quota and nightly schedule (#64)
+
+The live pipeline resolves repository Variables
+`KNOWLEDGE_CURATOR_DAILY_LIMIT` and `KNOWLEDGE_CURATOR_MONTHLY_LIMIT`
+from the trusted job environment. Missing/empty values (GitHub expands
+unset Variables to empty strings) use 10 and 300 respectively. Nonempty
+values must be canonical positive ASCII decimal integers: daily 1–30,
+monthly 1–300, daily no greater than monthly. Invalid configuration stops
+the live invocation before building providers or issuing inference. Each
+stage logs the effective limits as `KNOWLEDGE_CURATOR_QUOTA`, without
+credentials. The job environment supplies the same limits to both stages;
+changes affect subsequent jobs, not existing reservations.
+
+These are shared UTC-day/month reservation ceilings across Curator routes,
+including retries and evidence/confirmation calls. Lowering a limit does
+not invalidate existing durable counters: new reservations stop at the
+configured limit while the State reader accepts counters up to the separate
+structural ceilings 30/300. The existing 15-second spacing, per-candidate
+four-attempt cap, blocked routes, reconciliation flags, no refunds/replay,
+Control fence and free-only provider requirements remain unchanged.
+The legacy advisory registry and migration input bounds remain 10/300;
+Operational Advisory has its own independent limits.
+
+No higher quota is enabled by merging this implementation. The Owner must
+separately confirm actual free provider limits and shared account usage
+before setting a higher daily limit (pilot candidate 30/300). Variables
+do not authorize paid routes. Never downgrade to a reader enforcing the
+old structural daily ceiling of 10 while saved counters exceed it, even
+if the Variable is reduced to 10. Stop and drain, preserve all reservations,
+and verify old-reader compatibility of the complete State at the actual
+rollback boundary. A verified natural UTC rollover using the compatible
+reader may bring counters within the old bound; no direct State edits,
+forced rollover or reset. Legacy restoration requires its existing
+ledger transfer and reconciliation proof.
+
+The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
+Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).
+Pages and legacy schedules remain unchanged. The one-hour monitor interval
+and nightly window reduce development/master contention but do not prove
+monitor completion or eliminate stale batches. Existing shared writer
+serialization, CI/receipt/merge checks, event-triggered publication and
+health checks, and next-run recovery remain authoritative. Check active
+batches, live writer state and possible old/new schedule overlap before
+merging; do not replay work or reset quota to compensate for a schedule
+change. CI and publication may still require a later scheduled run.
+
 ## Evidence-bound practice extraction
 
 The maintenance stage can use the existing Gemini free-tier configuration to
@@ -204,6 +250,67 @@ offline Task 9 authorization.
 
 ## Run summaries and recovery
 
+### Owner-authorized abandonment of an unmerged maintenance batch
+
+A failed-CI PREPARED maintenance batch must not be edited, rebased, squash
+merged, or adopted against a changed master. If the Owner chooses to abandon
+it, close the exact PR **unmerged** and delete its dedicated
+`knowledge-batches/<batch-id>` branch. Never recreate that ref or reopen the
+retired PR. In Assisted mode, after the corrective master merge, explicitly
+dispatch as the repository Owner. This manual dispatch is required in
+addition to the abandonment evidence. Maintenance verifies canonical non-merge, divergent
+ancestry from the exact old base, absence of the adoption receipt on current
+master, the closed unmerged PR's identity and the deleted branch. Only then
+does a fenced atomic state update preserve the old batch as `RETIRED` and
+return its maintenance candidates to `RECOVERABLE` for current observation.
+The old receipt is never current adoption authority. Assisted scheduled runs
+cannot retire a batch, even if closure/deletion evidence is present. Open or merged
+PRs, incomplete BATCHED rows, unknown evidence, semantic/mixed batches and
+conflicting active batch links do not qualify. No automatic PR/ref closure,
+deletion or State reset is performed. Review the `batch_retirements` summary;
+an unresolved HOLD (abandonment_unproven_or_batch_ineligible) is not proof of
+abandonment. Owner intervention remains necessary for an open stale PR or
+unknown proof; unrelated safe scheduled work may continue. REPLAN /
+REASSESS_REQUIRED is not a substitute for abandonment evidence.
+Assisted mode still requires the explicit manual dispatch. A separately
+enabled autonomous schedule may retire an already closed, branch-deleted
+maintenance-only PREPARED batch only with an exact Owner comment on that PR.
+Autonomous manual dispatch does not authorize retirement.
+The approval body is the exact output of
+`knowledge_state.retirement_approval_text(batch, current_master_sha)`, binding
+schema, kind, batch ID, old base/head, PR number, current master and epoch.
+The adapter verifies the canonical repository Owner account ID, the comment's
+OWNER/User identity, no App delegation, no edit, a complete bounded listing
+(maximum ten pages), a unique exact match and fresh individual readback.
+The comment ID and body digest are persisted in the retirement marker and
+validated against its exact identity. Missing, duplicated, edited, stale or
+unavailable approval holds the operation. An Owner-bound workflow actor
+alone is not approval. Do not post approvals under implementation authority.
+Open-PR automatic closure/deletion, semantic/mixed retirement and general
+REPLAN / REASSESS_REQUIRED adapter support remain unresolved #42 requirements.
+The existing same-epoch condition is unchanged; settle older-epoch obligations
+before activation.
+
+### Assisted settlement after an Owner merge
+
+A normally merged PREPARED batch is reconciled before new knowledge work.
+The live control/epoch and State CAS fence stay pinned to the current master,
+even when a later software correction advanced master beyond the batch merge.
+The canonical merge proof must bind the original base, head, complete tree,
+adoption receipt and candidate revisions. Candidates become MERGED only after
+that proof; no automatic merge or LLM call is needed for settlement.
+
+For PUBLISHED, the assisted path reads the exact successful push Pages run,
+its unexpired manifest artifact (archive digest and run/attempt identity), and
+the successful portal-health job's exact upstream artifact/HTTP verification
+evidence. The Pages and health workflows and verifier must be unchanged from
+the merge to the current master. It never dispatches Pages for an old SHA or
+reconstructs history using current Variables. Missing, expired, ambiguous or
+changed evidence yields ASSISTED_RECONCILIATION_HOLD; a verified merge remains
+MERGED until publication is proven. A subsequent run skips settled PUBLISHED
+batches. Artifact retention is seven days; settle promptly. Normal inference
+may continue for unrelated work only after settlement succeeds.
+
 Pipeline summaries contain bounded identifiers and fixed reason codes, not
 source bodies, prompts, provider responses, secrets or arbitrary exceptions.
 Review due/carry source IDs, fetch/suppression/refresh counts, held and ready
@@ -217,6 +324,113 @@ publication read-only against the exact verified merge: report `PUBLISHED`
 only when the observed manifest matches the expected manifest of that merge,
 and never redispatch the older merge or write state against the new master.
 
+### GitHub API cost and rate-limit diagnostics (#50)
+
+Each live adapter stage emits one `KNOWLEDGE_GITHUB_API_METRICS` JSON line
+on stderr, including fixed operation/method categories, attempted calls,
+returned/failed calls, deferred calls, last observed numeric quota headers
+and rate-limit kind. This includes the REST entry requests for signed log
+and manifest downloads, not redirected storage traffic, git fetch or external
+source/provider HTTP. Counts represent adapter attempts, not a GitHub billing
+meter. Aggregate maintenance and curate separately. No paths, IDs, payloads,
+raw headers, tokens or provider data are emitted. The existing manual API
+diagnostic remains useful for the shared primary quota before/after a run;
+its interval delta cannot by itself attribute requests to the pipeline.
+
+The first optimization removes the redundant jobs page read within a single
+receipt authentication. The exact run, attempt, comment, issue, jobs and log
+are still read anew for each authentication; the attestation marker and
+bindings are unchanged. No cache of mutable receipt pages, negative search
+results, live refs, or control is introduced. The deterministic regression
+fixture replays ten identical authentications against the old and new call
+graphs (60 vs 50 adapter attempts, including log reads). This is a synthetic
+baseline, not a live workload reduction claim. Use the first Owner-approved
+normal run after merge to identify remaining high-cost categories before
+choosing further optimizations or a numerical production target.
+
+Known primary exhaustion, secondary-limit evidence or an unclassified
+rate-limit response defers further GitHub effects for the current adapter
+stage without automatic retry. Successful response headers are observed
+without extra requests. Retry-After and reset are diagnostic hints, not
+permission to replay a write. A confirmed rate-limit hold exits nonzero so
+the next stage is not launched; existing fence/reconciliation contracts
+remain in force. Unknown quota or ordinary API failure is not reported as
+exhaustion. Inspect fresh diagnostics before another Owner-approved run.
+Secondary remaining is not exposed. An interruption after a write still
+requires canonical readback; do not reset state or blindly retry.
+
+### Reliability follow-up (#50, #42, #44)
+
+Run 48467686236 measured 3,903 adapter attempts, including 728 comment GETs,
+495 issue GETs and 1,831 receipt/issue/run/jobs/log GETs. The follow-up
+separates `receipt_comment_list_GET` from `receipt_comment_detail_GET`; add them
+to compare with the former `receipt_comment_GET`. POST category, metric
+schema and attempt definition are unchanged. No mutable receipt-list or
+negative lookup cache is introduced.
+
+Historical maintenance recovery reads the exact comment and issue once, checks
+the pointer digest, and chooses authority from that fresh readback. Candidate,
+evidence, context, workflow, run, attempt, job, step and attestation bindings
+must still pass. Each new authentication re-reads mutable evidence. Immutable
+commit/path workflow blob bindings may be reused in a bounded 32-entry
+stage-local cache; failures are not cached. Regression fixtures check two
+comment/issue reads reduced to one each for historical authentication and ten
+same-commit workflow reads reduced to one. The existing 60/50 fixture is
+unchanged. Production savings require a separately approved normal run.
+Runtime denial reasons are fixed categories, not raw exception text.
+
+The permanent API diagnostic is owner-only manual dispatch on master, one
+GET /rate_limit, read-only, no checkout or retry. The temporary branch-push
+exception is not included; retire PR #43 after the integrated workflow is
+merged and the Owner approves cleanup.
+
+### Autonomous operations integration (#42, #51, #52)
+
+Code integration is not activation. Existing live Control, Epoch, mode,
+required CI, exact tree, receipt authentication and free-tier fences remain
+mandatory. No new workflow, provider route, privilege, quota or auto-merge
+setting is enabled by this change.
+
+- Before new autonomous curate work, reconcile MERGED and stale PREPARED
+  identities whose exact canonical merge is proven. A verified historical
+  push publication may settle through the existing exact artifact proof;
+  ambiguous historic dispatches or missing evidence hold, never re-dispatch
+  old master. Unsettled publication stops new adoption/inference for that
+  curate stage. Existing same-base active batch must recover in full with
+  the same batch ID before another batch can be prepared. Unmerged stale
+  active batches block new autonomous adoption, not unrelated maintenance.
+- Trusted successful PR CI is still the only validation authority. Fixed
+  CI_NOT_OBSERVED / CI_WAIT / CI_APPROVAL_REQUIRED / CI_FAILURE /
+  CI_TERMINAL_NON_SUCCESS / CI_EVIDENCE_UNAVAILABLE reasons distinguish
+  observations without granting authority. Do not replace required PR
+  checks with a dispatch on master, fabricate check results, auto-approve
+  untrusted workflows, or weaken branch protection. A trusted bot PR CI
+  initiation/approval path and its actual branch-protection/permission
+  behavior remain activation blockers; this PR does not add a token or App.
+- Publication recovery uses the durable existing intent and canonical
+  reconciliation. At most two dispatch attempts per merge identity are
+  permitted, and the second requires the existing terminal-proof contract.
+  Further verified reads may settle an already published result but never
+  issue a third POST. No automatic workflow rerun, polling loop or sleep
+  is introduced; the normal schedule is the bounded retry cadence.
+- `KNOWLEDGE_OPERATION_STATUS` is a separate fixed-code JSON diagnostic
+  (stderr) alongside existing metrics; no raw source/PR/log/exception content.
+  Normal operations and known failures use deterministic decisions.
+  `validate_operation_advice` is a strict offline interface for an optional
+  LLM advisory; it cannot create authority or invoke actions. Live LLM
+  operational inference is intentionally not connected to the semantic
+  curator quota/reservation ledger: a dedicated free-only bounded reservation
+  contract must be approved/implemented before that route can run.
+  Owner-required is an outstanding decision, not proof of Owner intervention.
+  No separate always-on service is introduced.
+
+Before separately approving autonomous activation, settle all outstanding
+batches/reservations, verify real trusted CI and branch protection, drain
+writers, confirm free-only routes and quota, and separately authorize the
+control epoch/mode/Variables change and live E2E test. Semantic adoption,
+autonomous merge/publication, approved scheduled retirement and actual LLM
+operational advice remain unproven in production. Keep #42/#51/#52 open.
+
 Offline verification:
 
 ```sh
@@ -228,3 +442,95 @@ python -m unittest discover -s tests -p 'test_knowledge_cutover.py' -v
 Passing offline tests establish only the mocked contract. They do not establish
 live GitHub permissions, provider billing/free-tier access, receipt-log
 visibility, branch protection, deployment, or public HTTP reachability.
+
+### Optional autonomous operational completion adapters (#42, #51, #52)
+
+These adapters are inactive in Assisted mode. Merging the implementation does
+not authorize activation, credential provisioning, branch protection changes,
+production dispatch or retirement. The existing control/epoch, receipt,
+required CI, exact merge and publication fences remain authoritative.
+
+- For unattended ordinary PR CI, separately approve and install a dedicated
+  GitHub App on this repository only, with Pull requests: write (metadata
+  read implicit), no Contents write, Actions write, Checks write or bypass.
+  Configure `KNOWLEDGE_BATCH_APP_CLIENT_ID`, secret
+  `KNOWLEDGE_BATCH_APP_PRIVATE_KEY` and opt-in variable
+  `KNOWLEDGE_BATCH_APP_CI=true`. Only the normal batch PR creation POST uses
+  the short-lived token; receipt comments, refs, merge and publication retain
+  their existing credentials and checks. Missing enabled credentials fail
+  closed; do not substitute a synthetic check or approve untrusted workflows.
+  The real installation and required checks must be proven before activation.
+  Trusted CI reads the effective active master branch rules via
+  GET /repos/yohi/agent-compass/rules/branches/master (Metadata read; no
+  Administration grant). Before activation, the Owner must separately
+  configure the active master Ruleset to require pull requests and the
+  `test` status check from GitHub Actions (integration ID 15368); keep normal
+  merge commits allowed and no bypass actors. All applicable required
+  status checks are combined, preserving source integration IDs. Missing
+  or unbound trusted test, conflicting sources, incomplete/failed rule
+  reads, or unsuccessful required checks hold adoption. The ordinary PR
+  workflow/run/job and exact head/base/tree/receipt proofs remain mandatory;
+  rules and checks are freshly read before merge as well. Classic branch
+  protection is not the source of this adapter's Ruleset evidence; GitHub
+  still enforces its applicable server-side rules. No repository settings
+  change is performed by this code. Live read with the Workflow token and
+  ordinary App-created batch PR CI/merge remain separate acceptance gates.
+- For ambiguous operational HOLD, configure a dedicated free-only OpenRouter
+  credential `KNOWLEDGE_OPERATION_OPENROUTER_KEY` (not the semantic curator key),
+  an exact free model `KNOWLEDGE_OPERATION_OPENROUTER_MODEL`, explicit
+  `KNOWLEDGE_OPERATION_FREE_TIER_CONFIRMED=true` and
+  `KNOWLEDGE_OPERATION_ADVICE_ENABLED=true`. Zero-price catalog and zero-price
+  routing, no paid fallback, 1 request per UTC day / 10 per UTC month, no rerun
+  replay, and a durable CAS reservation before inference are enforced. A
+  RESERVED record survives ambiguous failure and blocks further advice/drain
+  until explicitly reconciled; never erase it or reset quota. Normal outcomes do not call the
+  model. The only model decision here is HOLD versus OWNER_REQUIRED, not a
+  command, permission or direct effect. The fixed owner-intervention-requested
+  diagnostic and Actions warning are notification signals, not proof of
+  actual Owner interventions or delivery outside Actions.
+- Stale PREPARED batch diagnosis can read current context and report
+  REASSESS_REQUIRED without treating old receipts as fresh. Unknown evidence
+  is HOLD. Open PR closure/deletion and semantic/mixed retirement remain
+  separately authorized requirements, not automatic operations. Existing
+  maintenance-only retirement and same-base recovery are unchanged.
+
+No live free route, App installation, autonomous merge/publication, or semantic
+adoption is established by offline tests alone. Verify actual provider quota,
+trusted CI, all pending reservations/batches, drain and stop/rollback before
+any separately approved production activation.
+
+### Owner settlement of uncertain operational reservations
+
+An ambiguous operational inference leaves the charged reservation RESERVED.
+It remains held even when Advice is disabled. To settle it, first obtain
+separate Owner authorization, stop with a higher-epoch stopped/manual control
+commit, cancel active/queued writers and wait for them to become terminal as
+described above. Complete reservation settlement before declaring drain
+successful. Read the exact
+RESERVED row from canonical state/meta.json at the current State ref (read
+only); calculate its SHA-256 using
+`knowledge_state.operational_reservation_id(row)` from trusted current code.
+As Owner, manually dispatch the Knowledge pipeline on master with mode
+`reconcile-operational` and that exact reservation_id. The dedicated job shares
+the writer lock and has no provider secrets. It verifies both Owner identities
+via GitHub, stopped live control, historical autonomous control and epoch at
+the reserved master, terminal run/attempt and date, complete active-run
+listings, and State CAS/readback. Other active runs (even unrelated CI) defer
+this settlement rather than being cancelled or assumed safe. Missing or
+conflicting proof is HOLD; do not retry inference. Repeat only the same
+explicitly authorized settlement if its write response was lost.
+
+Settlement records CHARGED_UNKNOWN, not successful inference: the original
+reservation, quota charge, Owner run and terminal evidence remain in
+operational_reconciliations even after later reservations. No refund, provider
+request or other State change is authorized. The same reservation ID is
+idempotent. Drain still requires all other obligations reconciled; settlement
+is not rollback authorization. The optional operational_budget and
+operational_reconciliations fields are absent on older trees; downgrade to a
+reader that cannot validate them is not safe without a separately authorized
+compatibility/settlement plan. Actual stopped-mode settlement, provider quota,
+and transition/rollback proof remain live acceptance conditions.
+
+Transient GitHub API exceptions escaping the main stage still use the existing
+bounded diagnostic and HOLD path; advisory inference on that path is deferred
+(F-002). Rate-limit stops and original failure diagnostics remain unchanged.

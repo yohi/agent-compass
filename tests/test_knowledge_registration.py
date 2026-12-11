@@ -2,6 +2,8 @@ import copy
 import hashlib
 import json
 import unittest
+from functools import partial
+from unittest.mock import patch
 
 import compass
 import discovery
@@ -9,7 +11,7 @@ import knowledge_batch
 import knowledge_domains
 from knowledge_policy import assess
 from knowledge_types import canonical
-from knowledge_pipeline_fixtures import make_curator_result, make_shared_context
+from knowledge_pipeline_fixtures import FIXTURE_ROOT, make_curator_result, make_shared_context
 
 
 INDEX_ID = "google-models"
@@ -43,7 +45,7 @@ def index_observation(index, *, text=TEXT, final_url=None, sha256=None):
 
 
 def registry_context():
-    sources, targets, practices = compass.load_registry()
+    sources, targets, practices = compass.load_registry(FIXTURE_ROOT)
     return {
         "sources": copy.deepcopy(sources),
         "targets": copy.deepcopy(targets),
@@ -141,7 +143,15 @@ def registration_plan_context(candidates, index, observed, registry=None):
 class KnowledgeRegistrationTests(unittest.TestCase):
     def setUp(self):
         self.canonical = registry_context()
-        self.indexes = discovery.load_indexes(self.canonical["targets"])
+        # Internal domain/policy calls must validate against the same frozen
+        # indexes, using the real loader rather than accepting arbitrary rows.
+        patcher = patch.object(
+            discovery, "load_indexes",
+            partial(discovery.load_indexes, root=FIXTURE_ROOT),
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         self.index = self.indexes[INDEX_ID]
         self.indexes = {INDEX_ID: self.index}
 
@@ -210,9 +220,17 @@ class KnowledgeRegistrationTests(unittest.TestCase):
 
     def test_trusted_official_link_and_model_mention_need_authenticated_adopt(self):
         observed = index_observation(self.index)
-        candidates = knowledge_domains.discover_candidates(
-            self.indexes, [observed], self.canonical,
-        )
+        fixture_index_path = FIXTURE_ROOT / "registry/discovery.json"
+        with patch.object(compass, "read_json", wraps=compass.read_json) as read_json:
+            candidates = knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            read_json.assert_any_call(fixture_index_path)
+            self.assertFalse(any(
+                args[0] == compass.ROOT / "registry/discovery.json"
+                for args, _ in read_json.call_args_list
+            ))
+        self.assertTrue(candidates)
 
         for candidate in candidates:
             with self.subTest(candidate_type=candidate["type"]):
@@ -221,7 +239,13 @@ class KnowledgeRegistrationTests(unittest.TestCase):
                 context = registration_context(candidate, self.index, observed)
                 receipt = make_curator_result(candidate, context)
 
-                result = assess(candidate, receipt, context)
+                with patch.object(compass, "read_json", wraps=compass.read_json) as read_json:
+                    result = assess(candidate, receipt, context)
+                    read_json.assert_any_call(fixture_index_path)
+                    self.assertFalse(any(
+                        args[0] == compass.ROOT / "registry/discovery.json"
+                        for args, _ in read_json.call_args_list
+                    ))
 
                 self.assertEqual(result["disposition"], "READY")
                 self.assertEqual(result["reason"], "authenticated_adopt")
@@ -515,7 +539,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "kind": "model",
             "name": "Gemini 2.5 Pro",
         }
-        indexes = discovery.load_indexes(self.canonical["targets"])
+        indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         text = f"{model_id} is generally available in this official catalog."
         observed = index_observation(indexes[INDEX_ID], text=text)
         observed["candidates"] = [("model-mention", model_id)]
@@ -536,7 +560,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "kind": "model",
             "name": "Gemini Fixture 999",
         }
-        indexes = discovery.load_indexes(self.canonical["targets"])
+        indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
         lifecycle_text = TEXT.replace(
             "is listed in model documentation", "is currently in preview",
         )
@@ -636,7 +660,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             "name": "Gemini Fixture 999",
             "lifecycle": old_lifecycle,
         }
-        indexes = discovery.load_indexes(registry["targets"])
+        indexes = discovery.load_indexes(registry["targets"], root=FIXTURE_ROOT)
         lifecycle_text = TEXT.replace(
             "is listed in model documentation", "is generally available",
         )
