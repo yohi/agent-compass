@@ -2,7 +2,7 @@ name: Knowledge pipeline
 
 on:
   schedule:
-    - cron: "47 3 * * *"
+    - cron: "47 18 * * *"
   workflow_dispatch:
     inputs:
       mode:
@@ -67,6 +67,9 @@ jobs:
       )
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      KNOWLEDGE_CURATOR_DAILY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_DAILY_LIMIT }}
+      KNOWLEDGE_CURATOR_MONTHLY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_MONTHLY_LIMIT }}
     concurrency:
       group: agent-compass-knowledge-writer
       cancel-in-progress: false

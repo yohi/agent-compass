@@ -4443,6 +4443,11 @@ def main(argv=None):
         operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)
         endpoint.store = store
+        operation = "curator_quota"
+        daily_limit, monthly_limit = knowledge_state.curator_quota_from_environment(environment)
+        print("KNOWLEDGE_CURATOR_QUOTA " + json.dumps({
+            "stage": args.stage, "daily_limit": daily_limit, "monthly_limit": monthly_limit,
+        }, sort_keys=True), file=sys.stderr, flush=True)
         operation = "providers"
         providers = build_providers(endpoint, env=environment)
         operation = "pipeline_run"

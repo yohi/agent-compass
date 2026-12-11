@@ -1371,6 +1371,33 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(len(fetch_calls), 2)
         self.assertEqual(self.provider.calls, 1)
 
+    def test_runtime_quota_is_used_by_curator_reservation(self):
+        head, state = self.store.load()
+        state["budgets"]["curator"].update(
+            day_utc="2026-12-04", month_utc="2026-12", daily=10, monthly=51,
+        )
+        self.store.commit(head, state)
+        self.provider.curator_quota = (30, 300)
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        self.run_curate()
+        self.assertEqual(self.provider.calls, 1)
+        _, state = self.store.load()
+        self.assertEqual(state["budgets"]["curator"]["daily"], 11)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 52)
+
+    def test_provider_environment_validates_quota_before_catalog_or_transport(self):
+        env = {"KNOWLEDGE_CURATOR_DAILY_LIMIT": "30",
+               "KNOWLEDGE_CURATOR_MONTHLY_LIMIT": "300"}
+        provider = CuratorProvider.from_environment(env, "schedule", self.endpoint)
+        self.assertEqual(provider.curator_quota, (30, 300))
+        with patch("knowledge_curator.advisory.config") as config:
+            with self.assertRaisesRegex(ValueError, "^curator_quota$"):
+                CuratorProvider.from_environment(
+                    {**env, "KNOWLEDGE_CURATOR_DAILY_LIMIT": "31"},
+                    "schedule", self.endpoint,
+                )
+            config.assert_not_called()
+
     def test_quota_exhaustion_never_calls_provider(self):
         head, state = self.store.load()
         state["budgets"]["curator"].update({

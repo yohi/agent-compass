@@ -8,6 +8,9 @@ import time
 
 import advisory
 from knowledge_state import (
+    DEFAULT_CURATOR_QUOTA,
+    curator_quota_from_environment,
+    validate_curator_quota,
     publish_receipt,
     recover_receipt_with_pointer,
     reserve,
@@ -255,7 +258,9 @@ class CuratorProvider:
     trusted caller (for example, via advisory.enabled_providers).
     """
 
-    def __init__(self, routes, credentials, endpoint, *, catalog_check=None):
+    def __init__(self, routes, credentials, endpoint, *, catalog_check=None,
+                 curator_quota=DEFAULT_CURATOR_QUOTA):
+        self.curator_quota = validate_curator_quota(curator_quota)
         self.credentials = dict(credentials)
         self.endpoint = endpoint
         check_catalog = advisory.openrouter_free if catalog_check is None else catalog_check
@@ -273,13 +278,15 @@ class CuratorProvider:
     @classmethod
     def from_environment(cls, env, event, endpoint, *, catalog_check=None):
         """Build only routes enabled by the existing free-tier confirmation gates."""
+        quota = curator_quota_from_environment(env)
         config = advisory.config(env)
         routes = advisory.enabled_providers(config, env, event)
         credentials = {
             route["provider"]: env.get(advisory.KEYS[route["provider"]])
             for route in routes
         }
-        return cls(routes, credentials, endpoint, catalog_check=catalog_check)
+        return cls(routes, credentials, endpoint, catalog_check=catalog_check,
+                   curator_quota=quota)
 
     def answer_items(self, row, prompt):
         # Unlike the legacy advisory, this adapter may only send through the
@@ -579,6 +586,7 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
             "purpose": purpose,
         },
         now,
+        curator_quota=getattr(provider, "curator_quota", DEFAULT_CURATOR_QUOTA),
     )
     if reservation["status"] != "RESERVED":
         reason = reservation.get("reason", "quota_unavailable")

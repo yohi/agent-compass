@@ -30,6 +30,11 @@ STATE_REF = "refs/heads/knowledge-state/v1"
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_RECORD_BYTES = 64 * 1024
 MAX_STATE_ITEMS = 5000
+# Operating limits are per invocation; these independent structural ceilings
+# bound durable counters even after an Owner lowers the configured limit.
+DEFAULT_CURATOR_QUOTA = (10, 300)
+MAX_CURATOR_DAILY = 30
+MAX_CURATOR_MONTHLY = 300
 MAX_DRAIN_OBLIGATIONS = 128
 MAX_RECEIPT_BYTES = 64 * 1024
 MAX_RECEIPT_LOOKUP = 100
@@ -72,6 +77,33 @@ MAINTENANCE_FETCH_STATUSES = frozenset({
 def _require(condition, code):
     if not condition:
         raise ValueError(code)
+
+
+def validate_curator_quota(limits):
+    """Validate immutable (daily, monthly) limits independently of state."""
+    _require(type(limits) is tuple and len(limits) == 2, "curator_quota")
+    daily, monthly = limits
+    _require(type(daily) is int and type(monthly) is int
+             and 1 <= daily <= MAX_CURATOR_DAILY
+             and daily <= monthly <= MAX_CURATOR_MONTHLY, "curator_quota")
+    return limits
+
+
+def curator_quota_from_environment(env):
+    """Resolve the trusted job environment once; unset Actions vars are empty."""
+    values = []
+    for name, default in zip(
+        ("KNOWLEDGE_CURATOR_DAILY_LIMIT", "KNOWLEDGE_CURATOR_MONTHLY_LIMIT"),
+        DEFAULT_CURATOR_QUOTA,
+    ):
+        raw = env.get(name, "")
+        if raw == "":
+            values.append(default)
+        else:
+            _require(isinstance(raw, str) and re.fullmatch(r"[1-9][0-9]{0,2}", raw),
+                     "curator_quota")
+            values.append(int(raw))
+    return validate_curator_quota(tuple(values))
 
 
 def _sha256(value, code):
@@ -193,8 +225,8 @@ def _validate_budget(state):
              "curator_month")
     _require(curator["day_utc"] == "" or curator["month_utc"] == curator["day_utc"][:7],
              "curator_day_month")
-    _require(type(curator["daily"]) is int and 0 <= curator["daily"] <= 10
-             and type(curator["monthly"]) is int and 0 <= curator["monthly"] <= 300
+    _require(type(curator["daily"]) is int and 0 <= curator["daily"] <= MAX_CURATOR_DAILY
+             and type(curator["monthly"]) is int and 0 <= curator["monthly"] <= MAX_CURATOR_MONTHLY
              and curator["daily"] <= curator["monthly"], "curator_counters")
     _require(type(curator["last_request"]) is int and curator["last_request"] >= 0,
              "curator_last_request")
@@ -1100,7 +1132,8 @@ def begin_extraction(state, source_id, source_sha256):
     return row
 
 
-def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime) -> dict:
+def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime, *,
+            curator_quota=DEFAULT_CURATOR_QUOTA) -> dict:
     """Reserve quota in the state before inference; reservations are never refunded."""
     validate_state(state)
     _sha256(candidate_id, "reservation_candidate")
@@ -1111,6 +1144,7 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
     instant = _utc_datetime(now)
     kind = route.get("kind")
     if kind == "curator":
+        daily_limit, monthly_limit = validate_curator_quota(curator_quota)
         provider, model = route.get("provider"), route.get("model")
         if not isinstance(provider, str) or not isinstance(model, str) \
                 or not advisory.valid_model(provider, model):
@@ -1124,9 +1158,9 @@ def reserve(state: KnowledgeState, candidate_id: str, route: dict, now: datetime
         if "all" in budget["blocked"] or provider in budget["blocked"] \
                 or model in budget["blocked"]:
             return _wait("curator_provider_blocked")
-        if budget["daily"] >= 10:
+        if budget["daily"] >= daily_limit:
             return _wait("curator_daily_limit")
-        if budget["monthly"] >= 300:
+        if budget["monthly"] >= monthly_limit:
             return _wait("curator_monthly_limit")
         attempts = state["candidates"][candidate_id]["attempts"]["curation"]
         if attempts >= 4:
