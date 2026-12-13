@@ -252,21 +252,58 @@ def _registration_candidate(
 
 def _explicit_lifecycle(text, model):
     markers = (
-        ("generally-available", re.compile(r"\bgenerally available\b|\bGA\b", re.I)),
-        ("deprecated", re.compile(r"\bdeprecated\b", re.I)),
-        ("retired", re.compile(r"\bretired\b", re.I)),
-        ("preview", re.compile(r"\bpreview\b", re.I)),
+        (
+            "generally-available",
+            re.compile(
+                r"\b(?:is|are)\s+(?:now\s+)?generally available\b"
+                r"|\b(?:is|are)\s+(?:now\s+)?GA\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "deprecated",
+            re.compile(
+                r"\b(?:is|are|has been)\s+deprecated\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "retired",
+            re.compile(r"\b(?:is|are|has been)\s+retired\b", re.IGNORECASE),
+        ),
+        (
+            "preview",
+            re.compile(
+                r"\b(?:is|are)\s+(?:currently\s+)?(?:in\s+)?preview\b",
+                re.IGNORECASE,
+            ),
+        ),
     )
+    negation = re.compile(
+        r"\b(?:not|never|no longer|isn't|is not|wasn't|was not|no)\b"
+        r".{0,48}\b(?:generally available|GA|deprecated|retired|preview)\b"
+        r"|\b(?:generally available|GA|deprecated|retired|preview)\b"
+        r".{0,48}\b(?:not|never|no longer|isn't|is not|wasn't|was not)\b",
+        re.IGNORECASE,
+    )
+    uncertainty = re.compile(
+        r"\b(?:may|might|could|possibly|uncertain|unclear|unknown|whether)\b",
+        re.IGNORECASE,
+    )
+    matches = []
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sentence = sentence.strip()
         if not registration.literal_model(sentence, model):
             continue
         states = [state for state, marker in markers if marker.search(sentence)]
-        if len(states) == 1:
-            return states[0], sentence
-        if len(states) > 1:
+        if not states:
+            continue
+        if len(states) != 1 or negation.search(sentence) or uncertainty.search(sentence):
             return None, None
-    return None, None
+        matches.append((states[0], sentence))
+    if not matches or len({state for state, _ in matches}) != 1:
+        return None, None
+    return matches[0]
 
 
 def discover_candidates(indexes: dict, observations: list[dict], canonical: dict) -> list[dict]:
@@ -1658,9 +1695,21 @@ def _registration_target_excerpt(candidate, context, target_snapshot):
     excerpt = content[start:end]
     if compass.digest(excerpt) != locator.get("excerpt_sha256"):
         raise ValueError("registration_target_evidence_mismatch")
-    excerpt = excerpt[:150]
+    lifecycle = proposed.get("lifecycle")
+    if candidate["type"] in {"MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE"} \
+            and lifecycle != "unknown":
+        detected, lifecycle_quote = _explicit_lifecycle(
+            excerpt, proposed.get("candidate_value"),
+        )
+        if detected != lifecycle:
+            raise ValueError("registration_lifecycle_evidence_mismatch")
+        excerpt = lifecycle_quote
+        if len(excerpt) > 150 or len(excerpt.split()) > 20:
+            raise ValueError("registration_lifecycle_evidence_bounds")
+    else:
+        excerpt = excerpt[:150]
     words = list(re.finditer(r"\S+", excerpt))
-    if len(words) > 20:
+    if len(words) > 20 and lifecycle == "unknown":
         excerpt = excerpt[:words[19].end()]
     if len(excerpt) < 8:
         raise ValueError("registration_target_evidence_mismatch")

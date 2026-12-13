@@ -755,6 +755,81 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             hashlib.sha256(canonical(self.canonical["targets"][MODEL])).hexdigest(),
         )
 
+    def test_registration_rejects_target_evidence_with_conflicting_lifecycle(self):
+        self.canonical["targets"][MODEL] = {
+            "id": MODEL,
+            "kind": "model",
+            "name": "Gemini Fixture 999",
+        }
+        indexes = discovery.load_indexes(self.canonical["targets"], root=FIXTURE_ROOT)
+        index_text = TEXT.replace(
+            "is listed in model documentation", "is currently in preview",
+        )
+        observed = index_observation(indexes[INDEX_ID], text=index_text)
+        candidates = knowledge_domains.discover_candidates(
+            {INDEX_ID: indexes[INDEX_ID]}, [observed], self.canonical,
+        )
+        model = next(
+            item for item in candidates if item["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        context = registration_plan_context(candidates, indexes[INDEX_ID], observed, self.canonical)
+        target_id = model["proposed"]["source_id"]
+        target_evidence = next(
+            item for item in model["evidence"] if item["source_id"] == target_id
+        )
+        item_context = context["candidate_contexts"][model["candidate_id"]]
+
+        def bind_target_text(target_text):
+            target_hash = hashlib.sha256(target_text.encode("utf-8")).hexdigest()
+            target_evidence["source_sha256"] = target_hash
+            target_evidence["locator"] = {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(target_text),
+                "excerpt_sha256": target_hash,
+            }
+            target_snapshot = {
+                "final_url": model["proposed"]["source_url"],
+                "normalized_content": target_text,
+                "complete": True,
+                "sha256": target_hash,
+                "format": indexes[INDEX_ID]["format"],
+            }
+            item_context["verified_evidence"] = copy.deepcopy(model["evidence"])
+            item_context["evidence_digest"] = hashlib.sha256(
+                canonical(model["evidence"]),
+            ).hexdigest()
+            item_context["source_snapshots"][target_id] = copy.deepcopy(target_snapshot)
+            item_context["registration_snapshots"][
+                model["proposed"]["source_url"]
+            ] = copy.deepcopy(target_snapshot)
+            context["receipts"][model["candidate_id"]] = make_curator_result(
+                model, item_context,
+            )
+            context["registration_group"] = copy.deepcopy(candidates)
+
+        bind_target_text(f"{MODEL} is currently in preview in the target source.")
+        files = knowledge_domains.plan_registration(model, context)
+        targets = compass.index(json.loads(files["registry/targets.json"]))
+        self.assertEqual(targets[MODEL]["lifecycle"]["status"], "preview")
+
+        bind_target_text(f"{MODEL} is generally available in the target source.")
+        with self.assertRaisesRegex(
+            ValueError, "registration_lifecycle_evidence_mismatch",
+        ):
+            knowledge_domains.plan_registration(model, context)
+        for target_text in (
+            f"{MODEL} is not in preview.",
+            f"{MODEL} is in preview and is generally available.",
+            "gemini-other-123 is in preview.",
+            f"{MODEL} " + "documentary context " * 18 + "is in preview.",
+            f"{MODEL} model documentation only.",
+        ):
+            with self.subTest(target_text=target_text):
+                bind_target_text(target_text)
+                with self.assertRaises(ValueError):
+                    knowledge_domains.plan_registration(model, context)
+
     def test_explicit_ga_deprecated_and_retired_language_is_typed_not_guessed(self):
         for wording, expected in (
             ("is generally available", "generally-available"),

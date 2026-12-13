@@ -754,6 +754,111 @@ class KnowledgePipelineTests(unittest.TestCase):
             item["reason"] for item in first.get("exceptions", [])
         })
 
+    def test_failed_parent_persistence_holds_child_but_saves_unrelated_candidate(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="4" * 64)
+        child = make_candidate(candidate_id="5" * 64, dependencies=[parent["candidate_id"]])
+        unrelated = make_candidate(candidate_id="6" * 64)
+        for candidate in (parent, child, unrelated):
+            candidate["state"] = "DISCOVERED"
+
+        class ParentCommitFailsOnce(CountingStore):
+            failed_parent_commit = False
+
+            def commit(self, expected_head, state):
+                if parent["candidate_id"] in state["candidates"] \
+                        and not self.failed_parent_commit:
+                    self.failed_parent_commit = True
+                    raise OSError("simulated parent persistence failure")
+                return super().commit(expected_head, state)
+
+        store = ParentCommitFailsOnce(base_store.load()[1])
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, unrelated, parent]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertNotIn(parent["candidate_id"], persisted)
+        self.assertNotIn(child["candidate_id"], persisted)
+        self.assertIn(unrelated["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], result["held_candidate_ids"])
+
+    def test_already_persisted_eligible_parent_allows_child_to_be_staged(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="c" * 64)
+        child = make_candidate(candidate_id="d" * 64, dependencies=[parent["candidate_id"]])
+        parent["state"] = "VALIDATED"
+        child["state"] = "DISCOVERED"
+        state = base_store.load()[1]
+        state["candidates"][parent["candidate_id"]] = parent
+        store = InMemoryStore(state)
+
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertIn(parent["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], result["staged_candidate_ids"])
+
+    def test_persisted_dependency_closure_requires_transitive_eligible_ancestors(self):
+        root = make_candidate(candidate_id="7" * 64)
+        parent = make_candidate(candidate_id="8" * 64, dependencies=[root["candidate_id"]])
+        child = make_candidate(candidate_id="9" * 64, dependencies=[parent["candidate_id"]])
+        persisted = {item["candidate_id"]: item for item in (root, parent)}
+
+        self.assertTrue(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+        del persisted[root["candidate_id"]]
+        self.assertFalse(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+
+        persisted[root["candidate_id"]] = copy.deepcopy(root)
+        persisted[root["candidate_id"]]["state"] = "REJECTED"
+        self.assertFalse(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+
+    def test_lost_parent_commit_response_reconciles_from_latest_state_before_child(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="a" * 64)
+        child = make_candidate(candidate_id="b" * 64, dependencies=[parent["candidate_id"]])
+        for candidate in (parent, child):
+            candidate["state"] = "DISCOVERED"
+
+        class ParentCommitResponseLost(CountingStore):
+            lost_response = False
+
+            def commit(self, expected_head, state):
+                result = super().commit(expected_head, state)
+                if parent["candidate_id"] in state["candidates"] and not self.lost_response:
+                    self.lost_response = True
+                    raise OSError("simulated lost parent commit response")
+                return result
+
+        store = ParentCommitResponseLost(base_store.load()[1])
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, parent]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertIn(parent["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], persisted)
+        self.assertEqual(
+            set(result["staged_candidate_ids"]),
+            {parent["candidate_id"], child["candidate_id"]},
+        )
+        self.assertNotIn(parent["candidate_id"], result["held_candidate_ids"])
+
     def _run_extraction_pick(self, endpoint, store, selected, content):
         def fetch(row, _):
             return {
