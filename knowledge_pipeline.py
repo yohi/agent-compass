@@ -1897,6 +1897,67 @@ def _due_carry(sources, evidence, observations, today, selected):
     return sorted(remaining)
 
 
+def _dependency_closed_discoveries(discovered, state):
+    """Admit new discoveries only with an eligible, complete dependency closure."""
+    if not isinstance(discovered, list) or not isinstance(state, dict):
+        return [], []
+    existing = state.get("candidates")
+    if not isinstance(existing, dict):
+        return [], []
+    eligible_states = {
+        "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE", "CURATED", "READY",
+    }
+    available = {
+        ident: candidate for ident, candidate in existing.items()
+        if isinstance(candidate, dict)
+        and candidate.get("state") in eligible_states
+    }
+    new = {}
+    rejected = set()
+    for candidate in discovered:
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            checked = validate_candidate(candidate)
+        except (TypeError, ValueError, KeyError):
+            continue
+        ident = checked["candidate_id"]
+        if ident in existing:
+            continue
+        prior = new.get(ident)
+        if prior is not None and revision_digest(prior) != revision_digest(checked):
+            rejected.add(ident)
+            new.pop(ident, None)
+            continue
+        if ident not in rejected:
+            new[ident] = checked
+    if not new:
+        return [], sorted(rejected)
+    combined = list(available.values()) + list(new.values())
+    try:
+        groups = knowledge_domains.dependency_groups(
+            combined, state.get("migration", {}).get("canonical_records", {}),
+        )
+    except (TypeError, ValueError):
+        groups = [[candidate] for candidate in new.values()]
+    admitted = []
+    for group in groups:
+        try:
+            ordered = knowledge_domains._ordered_group(group)
+        except (TypeError, ValueError):
+            rejected.update(
+                item["candidate_id"] for item in group
+                if item["candidate_id"] in new
+            )
+            continue
+        admitted.extend(
+            item for item in ordered if item["candidate_id"] in new
+        )
+    admitted_ids = {item["candidate_id"] for item in admitted}
+    rejected.update(set(new) - admitted_ids)
+    return admitted, sorted(rejected)
+
+
 def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
                            blocked, today):
     """Allocate complete candidate groups, not isolated secondary sources."""
@@ -2741,19 +2802,18 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             discovered = discover(snapshot, today)
             if isinstance(discovered, list):
                 result["discovered"] = len(discovered)
-                for candidate in discovered:
-                    if not isinstance(candidate, dict):
-                        continue
-                    try:
-                        checked = validate_candidate(candidate)
-                    except (TypeError, ValueError, KeyError):
-                        result["exceptions"].append({
-                            "reason": "discovery_candidate_invalid",
-                        })
-                        continue
-                    if checked["candidate_id"] in persisted_work_ids:
-                        continue
-                    work.append(checked)
+                admitted, deferred = _dependency_closed_discoveries(
+                    discovered, state or {},
+                )
+                if deferred:
+                    result["exceptions"].append({
+                        "reason": "candidate_dependency_unavailable",
+                    })
+                    result["held_candidate_ids"].extend(deferred)
+                for checked in admitted:
+                    if checked["candidate_id"] not in persisted_work_ids:
+                        work.append(checked)
+                        persisted_work_ids.add(checked["candidate_id"])
         except Exception:
             result["exceptions"].append({"reason": "discovery_failed"})
 

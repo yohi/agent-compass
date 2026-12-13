@@ -106,7 +106,9 @@ def registration_context(candidate, index, observed, registry=None):
     }
 
 
-def registration_plan_context(candidates, index, observed, registry=None):
+def registration_plan_context(
+    candidates, index, observed, registry=None, *, linked_evidence=True,
+):
     candidate_contexts = {}
     receipts = {}
     for candidate in candidates:
@@ -119,7 +121,7 @@ def registration_plan_context(candidates, index, observed, registry=None):
     base["sources"][index["id"]] = candidate_contexts[
         candidates[0]["candidate_id"]
     ]["sources"][index["id"]]
-    return {
+    context = {
         **make_shared_context(
             sources=base["sources"],
             targets=base["targets"],
@@ -138,6 +140,54 @@ def registration_plan_context(candidates, index, observed, registry=None):
         "candidate_contexts": candidate_contexts,
         "receipts": receipts,
     }
+    if linked_evidence:
+        content = observed["normalized_content"]
+        source_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        for candidate in candidates:
+            source_id = candidate["proposed"]["source_id"]
+            snapshot = {
+                "final_url": candidate["proposed"]["source_url"],
+                "normalized_content": content,
+                "complete": True,
+                "sha256": source_hash,
+                "format": index["format"],
+            }
+            candidate["evidence"].append({
+                "source_id": source_id,
+                "source_sha256": source_hash,
+                "locator": {
+                    "unit": "unicode-codepoint",
+                    "start": 0,
+                    "end": len(content),
+                    "excerpt_sha256": source_hash,
+                },
+            })
+            candidate_context = candidate_contexts[candidate["candidate_id"]]
+            candidate_context["verified_evidence"] = copy.deepcopy(
+                candidate["evidence"],
+            )
+            candidate_context["evidence_digest"] = hashlib.sha256(
+                canonical(candidate["evidence"]),
+            ).hexdigest()
+            candidate_context["source_snapshots"][source_id] = copy.deepcopy(
+                snapshot,
+            )
+            candidate_context["registration_snapshots"][
+                candidate["proposed"]["source_url"]
+            ] = copy.deepcopy(snapshot)
+            candidate_context["sources"].setdefault(source_id, {
+                "id": source_id,
+                "publisher": index["publisher"],
+                "url": candidate["proposed"]["source_url"],
+                "target": candidate["target"],
+                "kind": "official-docs",
+                "format": index["format"],
+            })
+            receipts[candidate["candidate_id"]] = make_curator_result(
+                candidate, candidate_context,
+            )
+        context["registration_group"] = copy.deepcopy(candidates)
+    return context
 
 
 class KnowledgeRegistrationTests(unittest.TestCase):
@@ -432,6 +482,127 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         )
         self.assertIn(MODEL, targets)
 
+        changed = copy.deepcopy(context)
+        model = next(item for item in candidates if item["type"] == "MODEL_REGISTER")
+        changed_snapshot = changed["candidate_contexts"][model["candidate_id"]][
+            "registration_snapshots"
+        ][LINK]
+        changed_text = (
+            f"Changed target snapshot still names {MODEL} but is not the "
+            "snapshot authenticated by Candidate evidence."
+        )
+        changed_snapshot["normalized_content"] = changed_text
+        changed_snapshot["sha256"] = hashlib.sha256(
+            changed_text.encode("utf-8"),
+        ).hexdigest()
+        rejected = knowledge_batch.plan_batch(candidates, changed)
+        self.assertEqual(
+            rejected["omission_reasons"][0]["reason"],
+            "registration_target_evidence_mismatch",
+        )
+
+    def test_registration_materializes_from_target_evidence_when_index_excerpt_differs(self):
+        observed = index_observation(self.index)
+        candidates = [
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+            or (
+                item["type"] == "SOURCE_REGISTER"
+                and item["proposed"]["candidate_value"] == LINK
+            )
+        ]
+        context = registration_plan_context(
+            candidates, self.index, observed, linked_evidence=False,
+        )
+        target_text = (
+            f"Target-specific documentation for {MODEL} describes a separate "
+            "integration flow and uses wording absent from the official index."
+        )
+        target_sha = hashlib.sha256(target_text.encode("utf-8")).hexdigest()
+        target_snapshot = {
+            "final_url": LINK,
+            "normalized_content": target_text,
+            "complete": True,
+            "sha256": target_sha,
+            "format": self.index["format"],
+        }
+        for candidate in candidates:
+            target_source_id = candidate["proposed"]["source_id"]
+            locator = {
+                "unit": "unicode-codepoint",
+                "start": 0,
+                "end": len(target_text),
+                "excerpt_sha256": target_sha,
+            }
+            candidate["evidence"].append({
+                "source_id": target_source_id,
+                "source_sha256": target_sha,
+                "locator": locator,
+            })
+            candidate_context = context["candidate_contexts"][
+                candidate["candidate_id"]
+            ]
+            candidate_context["verified_evidence"] = copy.deepcopy(
+                candidate["evidence"],
+            )
+            candidate_context["evidence_digest"] = hashlib.sha256(
+                canonical(candidate["evidence"]),
+            ).hexdigest()
+            candidate_context["source_snapshots"][target_source_id] = (
+                copy.deepcopy(target_snapshot)
+            )
+            candidate_context["sources"][target_source_id] = {
+                "id": target_source_id,
+                "publisher": self.index["publisher"],
+                "url": LINK,
+                "target": candidate["target"],
+                "kind": "official-docs",
+                "format": self.index["format"],
+            }
+            candidate_context["registration_snapshots"][LINK] = (
+                copy.deepcopy(target_snapshot)
+            )
+            context["receipts"][candidate["candidate_id"]] = (
+                make_curator_result(candidate, candidate_context)
+            )
+            assessment = assess(
+                candidate, context["receipts"][candidate["candidate_id"]],
+                candidate_context,
+            )
+            self.assertEqual(
+                (assessment["disposition"], assessment["reason"]),
+                ("READY", "authenticated_adopt"),
+            )
+        context["registration_group"] = copy.deepcopy(candidates)
+
+        files = knowledge_domains.plan_registration(
+            next(item for item in candidates if item["type"] == "MODEL_REGISTER"),
+            context,
+        )
+
+        targets = compass.index(json.loads(files["registry/targets.json"]))
+        self.assertIn(MODEL, targets)
+        for broken_binding in ("source_url", "snapshot_digest"):
+            with self.subTest(broken_binding=broken_binding):
+                bad = copy.deepcopy(context)
+                selected = next(
+                    item for item in bad["registration_group"]
+                    if item["type"] == "MODEL_REGISTER"
+                )
+                scoped = bad["candidate_contexts"][selected["candidate_id"]]
+                if broken_binding == "source_url":
+                    scoped["registration_snapshots"][LINK]["final_url"] = (
+                        "https://evil.example.test/other"
+                    )
+                else:
+                    scoped["source_snapshots"][
+                        selected["proposed"]["source_id"]
+                    ]["sha256"] = "0" * 64
+                with self.assertRaises(ValueError):
+                    knowledge_domains.plan_registration(selected, bad)
+
     def test_failed_related_registration_is_atomic_while_unrelated_source_progresses(self):
         observed = index_observation(self.index)
         candidates = knowledge_domains.discover_candidates(
@@ -675,6 +846,12 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         context = registration_plan_context(
             candidates, indexes[INDEX_ID], observed, registry,
         )
+        assessment = assess(
+            lifecycle,
+            context["receipts"][lifecycle["candidate_id"]],
+            context["candidate_contexts"][lifecycle["candidate_id"]],
+        )
+        self.assertEqual(assessment["disposition"], "READY", assessment)
 
         files = knowledge_domains.plan_registration(lifecycle, context)
 

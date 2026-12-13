@@ -1274,6 +1274,8 @@ def plan_batch(ready: list[dict], context: dict, limit: int = MAX_BATCH_CANDIDAT
                 "source_update_maintenance_fields", "source_update_operation",
                 "selection_source_missing", "selection_cohort_evidence_incomplete",
                 "batch_domain_component_mixed", "dependency_missing",
+                "registration_target_evidence_missing",
+                "registration_target_evidence_mismatch",
             }:
                 code = "component_materialization_rejected"
             omission_reasons.append({"candidate_ids": group_ids, "reason": code})

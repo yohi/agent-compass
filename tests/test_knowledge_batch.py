@@ -294,6 +294,43 @@ def registration_component():
     source["state"] = "CURATED"
     source["attempts"]["curation"] = 1
     binding = registration_context(source, index, observed)
+    target_source_id = source["proposed"]["source_id"]
+    target_url = source["proposed"]["source_url"]
+    target_text = observed["normalized_content"]
+    target_digest = hashlib.sha256(target_text.encode("utf-8")).hexdigest()
+    source["evidence"].append({
+        "source_id": target_source_id,
+        "source_sha256": target_digest,
+        "locator": {
+            "unit": "unicode-codepoint",
+            "start": 0,
+            "end": len(target_text),
+            "excerpt_sha256": target_digest,
+        },
+    })
+    binding["verified_evidence"] = copy.deepcopy(source["evidence"])
+    binding["evidence_digest"] = hashlib.sha256(canonical(source["evidence"])).hexdigest()
+    binding["source_snapshots"][target_source_id] = {
+        "final_url": target_url,
+        "normalized_content": target_text,
+        "complete": True,
+        "sha256": target_digest,
+    }
+    binding["registration_snapshots"][target_url] = {
+        "final_url": target_url,
+        "normalized_content": target_text,
+        "complete": True,
+        "sha256": target_digest,
+        "format": index["format"],
+    }
+    binding["sources"][target_source_id] = {
+        "id": target_source_id,
+        "publisher": index["publisher"],
+        "url": target_url,
+        "target": source["target"],
+        "kind": "official-docs",
+        "format": index["format"],
+    }
     return source, binding
 
 
