@@ -346,7 +346,7 @@
     "kind": "official-blog",
     "checked": "2026-12-07",
     "format": "html",
-    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_attempt_at": "2026-12-13T00:00:00Z",
     "last_error": "verified_changed",
     "verification_state": "STALE"
   },
@@ -358,7 +358,7 @@
     "kind": "official-blog",
     "checked": "2026-12-07",
     "format": "html",
-    "last_attempt_at": "2026-12-09T00:00:00Z",
+    "last_attempt_at": "2026-12-13T00:00:00Z",
     "last_error": "verified_changed",
     "verification_state": "STALE"
   }
