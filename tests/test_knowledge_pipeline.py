@@ -2,6 +2,7 @@ import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
@@ -4628,6 +4629,288 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(stale_marker["status"], "PUBLICATION_PENDING", stale_marker)
         self.assertEqual(endpoint.merge_calls, 0)
         self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_resume_settles_owner_manual_historical_publication_on_current_runtime(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        batch = knowledge_batch.reconcile_merge(
+            store.load()[1]["batches"][batch_id], endpoint, store,
+        )
+        evidence = {
+            "kind": "OWNER_MANUAL_PAGES",
+            "manifest_sha256": "8" * 64,
+            "build_date": "2026-12-13",
+            "run_id": 901,
+            "run_attempt": 1,
+            "health_run_id": 902,
+            "health_run_attempt": 1,
+            "artifact_id": 903,
+            "artifact_sha256": "7" * 64,
+            "pages_workflow_id": 904,
+            "health_workflow_id": 905,
+        }
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous",
+            epoch=batch["control_epoch"],
+        )
+        endpoint.control["commit_sha"] = "d" * 40
+        endpoint.current_master = "d" * 40
+        endpoint.runtime.update({
+            "master_sha": "d" * 40,
+            "mode": "autonomous",
+            "pipeline_mode": "autonomous",
+            "control_epoch": batch["control_epoch"],
+        })
+        endpoint.verify_historical_publication = Mock(return_value=evidence)
+        runtime = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+        before = copy.deepcopy(store.load()[1])
+
+        result = knowledge_pipeline.resume(
+            batch, endpoint, store, runtime=runtime,
+        )
+
+        self.assertEqual(result["status"], "PUBLISHED", result)
+        self.assertEqual(result["manifest_sha256"], evidence["manifest_sha256"])
+        endpoint.verify_historical_publication.assert_called_once_with(
+            batch_id, batch["merge_sha"],
+        )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        after = store.load()[1]
+        settled = after["batches"][batch_id]
+        self.assertEqual(settled["status"], "PUBLISHED")
+        self.assertEqual(settled["merge_sha"], batch["merge_sha"])
+        self.assertEqual(settled["items"], before["batches"][batch_id]["items"])
+        self.assertEqual(settled["publication_evidence"], evidence)
+        self.assertEqual(
+            after["candidates"][settled["items"][0]["candidate_id"]]["state"],
+            "MERGED",
+        )
+        replay = knowledge_pipeline.resume(
+            settled, endpoint, store, runtime=runtime,
+        )
+        self.assertEqual(replay["status"], "PUBLISHED", replay)
+        self.assertEqual(store.load()[1], after)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_autonomous_curate_settles_historical_owner_dispatch_before_new_work(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        batch = knowledge_batch.reconcile_merge(
+            store.load()[1]["batches"][batch_id], endpoint, store,
+        )
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous",
+            epoch=batch["control_epoch"],
+        )
+        endpoint.control["commit_sha"] = "d" * 40
+        endpoint.current_master = "d" * 40
+        endpoint.runtime.update({
+            "master_sha": "d" * 40,
+            "mode": "autonomous",
+            "pipeline_mode": "autonomous",
+            "control_epoch": batch["control_epoch"],
+        })
+        endpoint.verify_historical_publication = Mock(return_value={
+            "kind": "OWNER_MANUAL_PAGES",
+            "manifest_sha256": "8" * 64,
+            "build_date": "2026-12-13",
+            "run_id": 901,
+            "run_attempt": 1,
+            "health_run_id": 902,
+            "health_run_attempt": 1,
+            "artifact_id": 903,
+            "artifact_sha256": "7" * 64,
+            "pages_workflow_id": 904,
+            "health_workflow_id": 905,
+        })
+
+        result = knowledge_pipeline.run(
+            "autonomous", store, {
+                "curate": lambda *_: self.fail("settlement must precede inference"),
+                "discover_candidates": lambda *_: [],
+                "fetch_source": lambda *_: self.fail("settlement must not fetch"),
+            }, endpoint, Clock(), stage="curate",
+        )
+
+        self.assertEqual(
+            result["publication_reconciliations"][0]["status"], "PUBLISHED",
+            result,
+        )
+        self.assertEqual(store.load()[1]["batches"][batch_id]["status"], "PUBLISHED")
+        endpoint.verify_historical_publication.assert_called_once_with(
+            batch_id, batch["merge_sha"],
+        )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_pr74_historical_evidence_settles_exact_batch_without_external_writes(self):
+        fixture_path = (
+            Path(__file__).parent / "fixtures" / "knowledge-publication"
+            / "pr74-historical.json"
+        )
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        batch = fixture["batch"]
+        state = empty_state()
+        state["batches"][batch["batch_id"]] = copy.deepcopy(batch)
+        for candidate in fixture["candidates"]:
+            state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        store = InMemoryStore(state)
+        endpoint = PipelineEndpoint(authority="pipeline", mode="autonomous")
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous", epoch=4,
+        )
+        endpoint.control["commit_sha"] = "f" * 40
+        endpoint.current_master = "f" * 40
+        endpoint.runtime.update({
+            "master_sha": "f" * 40,
+            "control_epoch": 4,
+            "event": "schedule",
+            "mode": "autonomous",
+            "pipeline_mode": "autonomous",
+        })
+        receipt_path = f"adoptions/{batch['batch_id']}.json"
+        endpoint.canonical_merge = Mock(return_value={
+            "status": "MERGED",
+            "ancestor": True,
+            "base": batch["base"],
+            "batch_id": batch["batch_id"],
+            "tree_digest": batch["expected_tree"],
+            "receipt_digest": batch["file_digests"][receipt_path],
+            "record_digests": copy.deepcopy(batch["record_digests"]),
+            "merge_sha": batch["merge_sha"],
+        })
+        endpoint.verify_historical_publication = Mock(
+            return_value=fixture["publication_evidence"],
+        )
+        endpoint.dispatch_calls = 0
+        original_receipts = copy.deepcopy(batch["items"])
+        original_candidates = {
+            ident: copy.deepcopy(state["candidates"][ident])
+            for ident in state["candidates"]
+        }
+        runtime = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+
+        tampered = copy.deepcopy(batch)
+        tampered["pr_number"] += 1
+        rejected_identity = knowledge_pipeline.resume(
+            tampered, endpoint, store, runtime=runtime,
+        )
+        self.assertEqual(rejected_identity["reason"], "PUBLICATION_STATE_CONFLICT")
+        endpoint.verify_historical_publication.assert_not_called()
+
+        epoch_store = InMemoryStore(state)
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous", epoch=5,
+        )
+        endpoint.control["commit_sha"] = "f" * 40
+        endpoint.runtime["control_epoch"] = 5
+        epoch_runtime = knowledge_pipeline._runtime(
+            endpoint, {}, "autonomous",
+        )
+        epoch_conflict = knowledge_pipeline.resume(
+            batch, endpoint, epoch_store, runtime=epoch_runtime,
+        )
+        self.assertEqual(
+            epoch_conflict["reason"], "PUBLICATION_AUTHORIZATION_DENIED",
+        )
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous", epoch=4,
+        )
+        endpoint.control["commit_sha"] = "f" * 40
+        endpoint.runtime["control_epoch"] = 4
+
+        competing_store = InMemoryStore(state)
+
+        def evidence_after_competing_state_write(*_args):
+            current_head, competing = competing_store.load()
+            competing["migration"]["report"]["adopted_identities"] += 1
+            competing_store.commit(current_head, competing)
+            return fixture["publication_evidence"]
+
+        endpoint.verify_historical_publication.side_effect = (
+            evidence_after_competing_state_write
+        )
+        race = knowledge_pipeline.resume(
+            batch, endpoint, competing_store, runtime=runtime,
+        )
+        self.assertEqual(race["reason"], "PUBLICATION_STATE_CONFLICT")
+        self.assertEqual(
+            competing_store.load()[1]["batches"][batch["batch_id"]]["status"],
+            "MERGED",
+        )
+        endpoint.verify_historical_publication.reset_mock(side_effect=True)
+        endpoint.verify_historical_publication.return_value = (
+            fixture["publication_evidence"]
+        )
+
+        commit = store.commit
+
+        def commit_then_lose_response(expected_head, updated_state):
+            commit(expected_head, updated_state)
+            raise RuntimeError("simulated lost commit response")
+
+        with patch.object(store, "commit", side_effect=commit_then_lose_response):
+            result = knowledge_pipeline.resume(
+                batch, endpoint, store, runtime=runtime,
+            )
+
+        self.assertEqual(result["status"], "PUBLISHED", result)
+        self.assertEqual(result["manifest_sha256"],
+                         fixture["publication_evidence"]["manifest_sha256"])
+        settled_state = store.load()[1]
+        settled = settled_state["batches"][batch["batch_id"]]
+        self.assertEqual(settled["status"], "PUBLISHED")
+        self.assertEqual(settled["merge_sha"], batch["merge_sha"])
+        self.assertEqual(settled["items"], original_receipts)
+        self.assertEqual(
+            settled["publication_evidence"], fixture["publication_evidence"],
+        )
+        for candidate_id, candidate in original_candidates.items():
+            self.assertEqual(
+                settled_state["candidates"][candidate_id], candidate,
+            )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        dispatch_conflict_store = InMemoryStore(state)
+        conflict_head, conflict_state = dispatch_conflict_store.load()
+        conflict_state["batches"][batch["batch_id"]]["publication_dispatch"] = {
+            "merge_sha": batch["merge_sha"],
+            "manifest_sha256": "a" * 64,
+            "build_date": "2026-12-13",
+            "attempt": 1,
+            "run_id": None,
+        }
+        dispatch_conflict_store.commit(conflict_head, conflict_state)
+        conflicted_batch = dispatch_conflict_store.load()[1]["batches"][
+            batch["batch_id"]
+        ]
+        dispatch_conflict = knowledge_pipeline.resume(
+            conflicted_batch, endpoint, dispatch_conflict_store,
+            runtime=runtime,
+        )
+        self.assertEqual(
+            dispatch_conflict["reason"], "PUBLICATION_STATE_CONFLICT",
+        )
+        self.assertEqual(
+            dispatch_conflict_store.load()[1]["batches"][batch["batch_id"]][
+                "status"
+            ],
+            "MERGED",
+        )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        endpoint.verify_historical_publication.assert_called_once_with(
+            batch["batch_id"], batch["merge_sha"],
+        )
+        replay = knowledge_pipeline.resume(
+            settled, endpoint, store, runtime=runtime,
+        )
+        self.assertTrue(replay.get("idempotent"))
+        endpoint.verify_historical_publication.assert_called_once()
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        corrupted = copy.deepcopy(settled_state)
+        corrupted["batches"][batch["batch_id"]]["publication_evidence"][
+            "artifact_sha256"
+        ] = "not-a-digest"
+        with self.assertRaisesRegex(
+            ValueError, "batch_publication_evidence_digest",
+        ):
+            knowledge_state.validate_state(corrupted)
 
     def test_published_row_without_manifest_backfills_after_verification(self):
         result, store, endpoint = self._run_autonomous_flow()

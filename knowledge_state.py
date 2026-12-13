@@ -725,6 +725,43 @@ def validate_state(state: dict) -> KnowledgeState:
                 and value["published_run_attempt"] > 0,
                 "batch_published_run",
             )
+        if "publication_evidence" in value:
+            evidence = value["publication_evidence"]
+            evidence_fields = {
+                "kind", "manifest_sha256", "build_date", "run_id",
+                "run_attempt", "health_run_id", "health_run_attempt",
+                "artifact_id", "artifact_sha256", "pages_workflow_id",
+                "health_workflow_id",
+            }
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_dispatch" not in value
+                and isinstance(evidence, dict)
+                and set(evidence) == evidence_fields
+                and evidence.get("kind") == "OWNER_MANUAL_PAGES"
+                and evidence.get("manifest_sha256")
+                == value.get("publication_manifest_sha256")
+                and evidence.get("build_date")
+                == value.get("published_build_date")
+                and evidence.get("run_id") == value.get("published_run_id")
+                and evidence.get("run_attempt")
+                == value.get("published_run_attempt"),
+                "batch_publication_evidence_shape",
+            )
+            _valid_day(evidence["build_date"], "batch_publication_evidence_date")
+            for field in (
+                "manifest_sha256", "artifact_sha256",
+            ):
+                _sha256(evidence[field], "batch_publication_evidence_digest")
+            for field in (
+                "run_id", "run_attempt", "health_run_id",
+                "health_run_attempt", "artifact_id", "pages_workflow_id",
+                "health_workflow_id",
+            ):
+                _require(
+                    type(evidence[field]) is int and evidence[field] > 0,
+                    "batch_publication_evidence_id",
+                )
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)

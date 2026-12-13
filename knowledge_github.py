@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+from pathlib import PurePosixPath
 import re
 import subprocess
 import sys
@@ -3505,6 +3506,43 @@ class GitHubPipelineEndpoint:
         )
         return details, (runs[-1] if runs else None)
 
+    @staticmethod
+    def _validate_pages_run_identity(
+        run, run_id, attempt, workflow_id, merge_sha, expected_event,
+        *, error_code, require_success=False,
+    ):
+        repository = run.get("repository") if isinstance(run, dict) else None
+        head_repository = run.get("head_repository") if isinstance(run, dict) else None
+        if type(run_id) is not int or run_id <= 0 \
+                or type(attempt) is not int or attempt <= 0 \
+                or type(workflow_id) is not int or workflow_id <= 0 \
+                or not isinstance(run, dict) \
+                or type(run.get("id")) is not int \
+                or run.get("id") != run_id \
+                or type(run.get("workflow_id")) is not int \
+                or run.get("workflow_id") != workflow_id \
+                or run.get("path") != ".github/workflows/pages.yml" \
+                or run.get("head_branch") != "master" \
+                or run.get("head_sha") != merge_sha \
+                or run.get("event") not in {"push", "workflow_dispatch"} \
+                or expected_event is not None \
+                and run.get("event") != expected_event \
+                or type(run.get("run_attempt")) is not int \
+                or run.get("run_attempt") != attempt \
+                or run.get("status") not in {
+                    "queued", "waiting", "requested", "pending",
+                    "in_progress", "completed",
+                } \
+                or not isinstance(repository, dict) \
+                or repository.get("full_name") != REPOSITORY \
+                or not isinstance(head_repository, dict) \
+                or head_repository.get("full_name") != REPOSITORY \
+                or require_success and (
+                    run.get("status") != "completed"
+                    or run.get("conclusion") != "success"
+                ):
+            raise ValueError(error_code)
+
     def _pages_run_status(
         self, merge_sha, run_id=None, expected_attempt=None,
         expected_event=None,
@@ -3539,26 +3577,13 @@ class GitHubPipelineEndpoint:
             if exc.status == 404 and expected_attempt is None:
                 return {"status": "NOT_FOUND", "run_id": run_id}
             raise
-        repository = run.get("repository")
-        head_repository = run.get("head_repository")
         attempt = run.get("run_attempt")
-        if type(run.get("id")) is not int or run.get("id") != run_id \
-                or type(run.get("workflow_id")) is not int \
-                or type(attempt) is not int or attempt <= 0 \
-                or expected_attempt is not None \
-                and attempt != expected_attempt \
-                or run.get("workflow_id") != details["workflow_id"] \
-                or run.get("path") != ".github/workflows/pages.yml" \
-                or run.get("head_branch") != "master" \
-                or run.get("head_sha") != merge_sha \
-                or run.get("event") not in {"push", "workflow_dispatch"} \
-                or expected_event is not None \
-                and run.get("event") != expected_event \
-                or not isinstance(repository, dict) \
-                or repository.get("full_name") != REPOSITORY \
-                or not isinstance(head_repository, dict) \
-                or head_repository.get("full_name") != REPOSITORY:
+        if expected_attempt is not None and attempt != expected_attempt:
             raise ValueError("github_pages_run_changed")
+        self._validate_pages_run_identity(
+            run, run_id, attempt, details["workflow_id"], merge_sha,
+            expected_event, error_code="github_pages_run_changed",
+        )
         self._parse_pages_created_at(run.get("created_at"))
         if run.get("status") not in {
             "queued", "waiting", "requested", "pending", "in_progress",
@@ -3595,6 +3620,7 @@ class GitHubPipelineEndpoint:
             "status": "SUCCESS",
             "run_id": run_id,
             "run_attempt": attempt,
+            "workflow_id": details["workflow_id"],
         }
 
     def _pages_dispatch_run_status(self, merge_sha, dispatch_attempt):
@@ -3625,6 +3651,21 @@ class GitHubPipelineEndpoint:
             datetime.strptime(build_date, "%Y-%m-%d")
         except (TypeError, ValueError):
             raise ValueError("github_publication_build_date") from None
+        try:
+            history = subprocess.run(
+                [
+                    "git", "-C", str(self.root), "rev-parse",
+                    "--is-shallow-repository",
+                ],
+                check=True,
+                capture_output=True,
+                timeout=15,
+                shell=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            raise ValueError("github_publication_history_unavailable") from None
+        if history.stdout.strip() != b"false":
+            raise ValueError("github_publication_history_incomplete")
         repo_url = f"https://github.com/{REPOSITORY}.git"
         worktree = None
         try:
@@ -3894,6 +3935,24 @@ class GitHubPipelineEndpoint:
         The same trusted Pages/health workflow and verifier must be present at
         the merge and current master. Missing/expired evidence fails closed.
         """
+        return self._verify_historical_publication(
+            batch_id, merge_sha, expected_event="push",
+        )
+
+    def verify_historical_publication(self, batch_id, merge_sha):
+        """Authenticate a historical Owner-dispatched Pages publication.
+
+        This is deliberately separate from assisted push recovery: manual
+        publication requires the numeric repository-owner identity on both
+        the actor and triggering actor, and has its own Pages event fence.
+        """
+        return self._verify_historical_publication(
+            batch_id, merge_sha, expected_event="workflow_dispatch",
+        )
+
+    def _verify_historical_publication(
+        self, batch_id, merge_sha, *, expected_event,
+    ):
         self._publication_row(batch_id, merge_sha)
         master = self.current_ref("master")
         self._checked_sha(master, "github_publication_master")
@@ -3912,20 +3971,73 @@ class GitHubPipelineEndpoint:
                 ))
             if blobs[0] != blobs[1]:
                 raise ValueError("github_publication_verifier_changed")
-        pages = self._pages_run_status(merge_sha, expected_event="push")
+        pages_workflow = None
+        if expected_event == "workflow_dispatch":
+            pages_workflow = self._pages_workflow_info(merge_sha)
+            pages_runs = self._pages_workflow_runs(
+                pages_workflow["workflow_id"], merge_sha,
+                event=expected_event,
+            )
+            if len(pages_runs) != 1:
+                raise ValueError("github_publication_run_ambiguous")
+            selected = pages_runs[0]
+            pages = self._pages_run_status(
+                merge_sha,
+                run_id=selected["id"],
+                expected_attempt=selected["run_attempt"],
+                expected_event=expected_event,
+            )
+        else:
+            pages = self._pages_run_status(
+                merge_sha, expected_event=expected_event,
+            )
         if pages.get("status") != "SUCCESS":
-            return {"status": "PUBLICATION_PENDING"}
+            return {"status": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
         run_id, attempt = pages["run_id"], pages["run_attempt"]
         self._positive_id(run_id, "github_pages_run_id")
         self._positive_id(attempt, "github_pages_run_attempt")
         run = self.get_run(run_id)
+        if not isinstance(run, dict):
+            raise ValueError("github_publication_run_changed")
+        run_repository = run.get("repository")
+        head_repository = run.get("head_repository")
+        run_workflow_id = run.get("workflow_id")
+        owner_id = None
+        repository_id = None
+        if expected_event == "workflow_dispatch":
+            repository = self._request("GET", f"repos/{REPOSITORY}")
+            owner = repository.get("owner") if isinstance(repository, dict) else None
+            owner_id = owner.get("id") if isinstance(owner, dict) else None
+            repository_id = repository.get("id") if isinstance(repository, dict) else None
+            actor = run.get("actor")
+            triggering_actor = run.get("triggering_actor")
+            if type(owner_id) is not int or owner_id <= 0 \
+                    or owner.get("type") != "User" \
+                    or type(repository_id) is not int or repository_id <= 0 \
+                    or not isinstance(actor, dict) \
+                    or type(actor.get("id")) is not int \
+                    or actor["id"] != owner_id \
+                    or not isinstance(triggering_actor, dict) \
+                    or type(triggering_actor.get("id")) is not int \
+                    or triggering_actor["id"] != owner_id \
+                    or not isinstance(run_repository, dict) \
+                    or run_repository.get("id") != repository_id \
+                    or not isinstance(head_repository, dict) \
+                    or head_repository.get("id") != repository_id:
+                raise ValueError("github_publication_owner_identity")
+        workflow_id = pages.get("workflow_id")
+        if expected_event == "workflow_dispatch" \
+                and workflow_id != pages_workflow["workflow_id"]:
+            raise ValueError("github_publication_run_changed")
+        self._validate_pages_run_identity(
+            run, run_id, attempt, workflow_id, merge_sha, expected_event,
+            error_code="github_publication_run_changed",
+            require_success=True,
+        )
         # The public build and deploy both enforce the same UTC day. Do not
         # infer a build date across midnight or from a later manual dispatch.
         build_date = self._parse_pages_created_at(run.get("created_at"))
-        if self._parse_pages_created_at(run.get("updated_at")) != build_date \
-                or run.get("event") != "push" or run.get("head_sha") != merge_sha \
-                or run.get("run_attempt") != attempt \
-                or run.get("status") != "completed" or run.get("conclusion") != "success":
+        if self._parse_pages_created_at(run.get("updated_at")) != build_date:
             raise ValueError("github_publication_run_changed")
         name = f"pages-manifest-{run_id}-{attempt}"
         artifact_page = self._request(
@@ -3945,6 +4057,19 @@ class GitHubPipelineEndpoint:
         binding = artifact.get("workflow_run")
         repository_id = run.get("repository", {}).get("id")
         self._positive_id(repository_id, "github_manifest_repository_id")
+        if artifact.get("expired") is True:
+            raise ValueError("github_publication_evidence_expired")
+        expires_at = artifact.get("expires_at")
+        try:
+            expiration = datetime.fromisoformat(
+                expires_at.replace("Z", "+00:00"),
+            )
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("github_manifest_artifact_identity") from None
+        if expiration.tzinfo is None:
+            raise ValueError("github_manifest_artifact_identity")
+        if expiration.astimezone(timezone.utc) <= datetime.now(timezone.utc):
+            raise ValueError("github_publication_evidence_expired")
         if artifact.get("expired") is not False \
                 or type(size) is not int or not 0 < size <= 16 * 1024 * 1024 \
                 or not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest) \
@@ -3971,9 +4096,24 @@ class GitHubPipelineEndpoint:
                 or manifest["schema_version"] != 1 \
                 or manifest.get("base_url") != "https://yohi.github.io/agent-compass/" \
                 or not isinstance(manifest.get("files"), dict) \
+                or not 0 < len(manifest["files"]) <= 10000 \
                 or not isinstance(manifest.get("registry_sha256"), str) \
                 or not knowledge_state.SHA256_RE.fullmatch(manifest["registry_sha256"]):
             raise ValueError("github_manifest_archive_shape")
+        for export_path, entry in manifest["files"].items():
+            parts = (
+                PurePosixPath(export_path).parts
+                if isinstance(export_path, str) else ()
+            )
+            if not parts or export_path.startswith("/") or "\\" in export_path \
+                    or any(part in {"", ".", ".."} for part in parts) \
+                    or not isinstance(entry, dict) \
+                    or set(entry) != {"bytes", "sha256"} \
+                    or type(entry.get("bytes")) is not int \
+                    or not 0 <= entry["bytes"] <= 16 * 1024 * 1024 \
+                    or not isinstance(entry.get("sha256"), str) \
+                    or not knowledge_state.SHA256_RE.fullmatch(entry["sha256"]):
+                raise ValueError("github_manifest_export_digest")
 
         # Bind the successful health job to this exact upstream run, attempt
         # and artifact digest, not just to a workflow name or successful run.
@@ -3996,20 +4136,49 @@ class GitHubPipelineEndpoint:
             f"Published portal manifest and {len(check_portal.ENDPOINTS)} agent endpoints verified: "
             + manifest["registry_sha256"]
         )
+        verified_health = []
         for summary in runs:
             if not isinstance(summary, dict) or summary.get("conclusion") != "success":
                 continue
             health_id = summary.get("id")
             self._positive_id(health_id, "github_health_run_id")
+            summary_attempt = summary.get("run_attempt")
+            self._positive_id(summary_attempt, "github_health_attempt")
             health = self.get_run(health_id)
+            if not isinstance(health, dict):
+                continue
             health_attempt = health.get("run_attempt")
             self._positive_id(health_attempt, "github_health_attempt")
+            health_repository = health.get("repository")
+            health_head_repository = health.get("head_repository")
+            if not isinstance(health_repository, dict) \
+                    or not isinstance(health_head_repository, dict):
+                continue
             if health.get("workflow_id") != workflow_id or health.get("path") != workflow_path \
                     or health.get("event") != "workflow_run" or health.get("head_branch") != "master" \
                     or health.get("head_sha") != merge_sha or health.get("status") != "completed" \
                     or health.get("conclusion") != "success" \
-                    or health.get("repository", {}).get("full_name") != REPOSITORY \
-                    or health.get("head_repository", {}).get("full_name") != REPOSITORY:
+                    or health_attempt != summary_attempt \
+                    or health_repository.get("full_name") != REPOSITORY \
+                    or health_head_repository.get("full_name") != REPOSITORY \
+                    or expected_event == "workflow_dispatch" \
+                    and (
+                    health_repository.get("id") != repository_id
+                    or health_head_repository.get("id") != repository_id
+                ):
+                continue
+            try:
+                health_created = datetime.fromisoformat(
+                    health.get("created_at", "").replace("Z", "+00:00"),
+                )
+                pages_updated = datetime.fromisoformat(
+                    run.get("updated_at", "").replace("Z", "+00:00"),
+                )
+            except (AttributeError, TypeError, ValueError):
+                continue
+            if health_created.tzinfo is None or pages_updated.tzinfo is None \
+                    or health_created.astimezone(timezone.utc) \
+                    < pages_updated.astimezone(timezone.utc):
                 continue
             jobs = [job for job in self.get_attempt_jobs(health_id, health_attempt)["jobs"]
                     if job.get("name") == "health"]
@@ -4037,9 +4206,33 @@ class GitHubPipelineEndpoint:
                 continue
             if self.current_ref("master") != master:
                 raise ValueError("github_publication_master_changed")
-            return {"manifest_sha256": hashlib.sha256(raw).hexdigest(),
-                    "build_date": build_date, "run_id": run_id, "run_attempt": attempt}
-        return {"status": "PUBLICATION_PENDING"}
+            verified_health.append((health_id, health_attempt))
+        if len(verified_health) != 1:
+            return {
+                "status": (
+                    "PUBLICATION_PENDING"
+                    if expected_event == "push"
+                    else "PUBLICATION_HEALTH_UNVERIFIED"
+                ),
+            }
+        result = {
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "build_date": build_date,
+            "run_id": run_id,
+            "run_attempt": attempt,
+        }
+        if expected_event == "workflow_dispatch":
+            health_id, health_attempt = verified_health[0]
+            result.update({
+                "kind": "OWNER_MANUAL_PAGES",
+                "health_run_id": health_id,
+                "health_run_attempt": health_attempt,
+                "artifact_id": artifact_id,
+                "artifact_sha256": hashlib.sha256(archive).hexdigest(),
+                "pages_workflow_id": pages_workflow["workflow_id"],
+                "health_workflow_id": workflow_id,
+            })
+        return result
 
     def dispatch_pages(self, batch_id):
         """Dispatch the existing Pages workflow only for the current merge."""
