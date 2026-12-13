@@ -2136,6 +2136,40 @@ def recover_receipt_with_pointer(
     )
 
 
+def _historical_maintenance_issuer(receipt, endpoint, current_authority):
+    """Rebuild an issuer-only authority from the receipt's committed history."""
+    reader = getattr(endpoint, "committed_maintenance_issuer_binding", None)
+    if not callable(reader):
+        raise ValueError("historical_issuer_unavailable")
+    try:
+        binding = reader(receipt["master_sha"])
+    except Exception:
+        raise ValueError("historical_issuer_unavailable") from None
+    required = {
+        "control_epoch", "writer_authority", "pipeline_mode",
+        "workflow_blob_sha", "policy_identity",
+    }
+    _require(isinstance(binding, dict) and set(binding) == required,
+             "historical_issuer_unavailable")
+    _positive_int(binding["control_epoch"], "historical_issuer_unavailable")
+    _git_sha(binding["workflow_blob_sha"], "historical_issuer_unavailable")
+    _sha256(binding["policy_identity"], "historical_issuer_unavailable")
+    _require(binding["writer_authority"] == "pipeline"
+             and binding["pipeline_mode"] in {"assisted", "autonomous"},
+             "historical_issuer_unavailable")
+    _require(receipt.get("control_epoch") == binding["control_epoch"]
+             and receipt.get("workflow_blob_sha") == binding["workflow_blob_sha"]
+             and receipt.get("policy_identity") == binding["policy_identity"],
+             "historical_issuer_mismatch")
+    return {
+        **current_authority,
+        "master_sha": receipt["master_sha"],
+        "workflow_blob_sha": binding["workflow_blob_sha"],
+        "control_epoch": binding["control_epoch"],
+        "policy_identity": binding["policy_identity"],
+    }
+
+
 def recover_maintenance_receipt_for_candidate(
     candidate: dict,
     context: dict,
@@ -2219,16 +2253,15 @@ def recover_maintenance_receipt_for_candidate(
             selected_authority = authority
             selected_context = bound_context
             if historical:
-                real_blob = endpoint.committed_workflow_blob_sha(
-                    old_master, authority["workflow_path"],
+                selected_authority = _historical_maintenance_issuer(
+                    fresh, endpoint, authority,
                 )
-                selected_authority = {**authority, "master_sha": old_master,
-                                      "workflow_blob_sha": real_blob}
                 selected_context = {
                     **bound_context, "master_sha": old_master,
-                    "workflow_blob_sha": real_blob,
+                    "workflow_blob_sha": selected_authority["workflow_blob_sha"],
+                    "control_epoch": selected_authority["control_epoch"],
                     "context_digest": fresh.get("context_digest"),
-                    "policy_identity": fresh.get("policy_identity"),
+                    "policy_identity": selected_authority["policy_identity"],
                 }
             try:
                 trusted = _authenticate_readback(

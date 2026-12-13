@@ -1897,6 +1897,101 @@ def _due_carry(sources, evidence, observations, today, selected):
     return sorted(remaining)
 
 
+def _dependency_closed_discoveries(discovered, state):
+    """Admit new discoveries only with an eligible, complete dependency closure."""
+    if not isinstance(discovered, list) or not isinstance(state, dict):
+        return [], []
+    existing = state.get("candidates")
+    if not isinstance(existing, dict):
+        return [], []
+    eligible_states = {
+        "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE", "CURATED", "READY",
+    }
+    available = {
+        ident: candidate for ident, candidate in existing.items()
+        if isinstance(candidate, dict)
+        and candidate.get("state") in eligible_states
+    }
+    new = {}
+    rejected = set()
+    for candidate in discovered:
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            checked = validate_candidate(candidate)
+        except (TypeError, ValueError, KeyError):
+            continue
+        ident = checked["candidate_id"]
+        if ident in existing:
+            continue
+        prior = new.get(ident)
+        if prior is not None and revision_digest(prior) != revision_digest(checked):
+            rejected.add(ident)
+            new.pop(ident, None)
+            continue
+        if ident not in rejected:
+            new[ident] = checked
+    if not new:
+        return [], sorted(rejected)
+    combined = list(available.values()) + list(new.values())
+    try:
+        groups = knowledge_domains.dependency_groups(
+            combined, state.get("migration", {}).get("canonical_records", {}),
+        )
+    except (TypeError, ValueError):
+        groups = [[candidate] for candidate in new.values()]
+    admitted = []
+    for group in groups:
+        try:
+            ordered = knowledge_domains._ordered_group(group)
+        except (TypeError, ValueError):
+            rejected.update(
+                item["candidate_id"] for item in group
+                if item["candidate_id"] in new
+            )
+            continue
+        admitted.extend(
+            item for item in ordered if item["candidate_id"] in new
+        )
+    admitted_ids = {item["candidate_id"] for item in admitted}
+    rejected.update(set(new) - admitted_ids)
+    return admitted, sorted(rejected)
+
+
+def _persisted_dependency_closure_available(candidate, persisted_candidates):
+    """Require every persisted dependency ancestor to remain eligible."""
+    eligible_states = {
+        "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE", "CURATED", "READY",
+    }
+    visiting = set()
+    verified = set()
+
+    def visit(candidate_id):
+        if candidate_id in verified:
+            return True
+        if candidate_id in visiting:
+            return False
+        persisted = persisted_candidates.get(candidate_id)
+        if not isinstance(persisted, dict):
+            return False
+        try:
+            checked = validate_candidate(persisted)
+        except (TypeError, ValueError, KeyError):
+            return False
+        if checked["candidate_id"] != candidate_id \
+                or checked["state"] not in eligible_states:
+            return False
+        visiting.add(candidate_id)
+        if not all(visit(dependency) for dependency in checked["dependencies"]):
+            visiting.remove(candidate_id)
+            return False
+        visiting.remove(candidate_id)
+        verified.add(candidate_id)
+        return True
+
+    return all(visit(dependency) for dependency in candidate["dependencies"])
+
+
 def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
                            blocked, today):
     """Allocate complete candidate groups, not isolated secondary sources."""
@@ -2741,19 +2836,18 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             discovered = discover(snapshot, today)
             if isinstance(discovered, list):
                 result["discovered"] = len(discovered)
-                for candidate in discovered:
-                    if not isinstance(candidate, dict):
-                        continue
-                    try:
-                        checked = validate_candidate(candidate)
-                    except (TypeError, ValueError, KeyError):
-                        result["exceptions"].append({
-                            "reason": "discovery_candidate_invalid",
-                        })
-                        continue
-                    if checked["candidate_id"] in persisted_work_ids:
-                        continue
-                    work.append(checked)
+                admitted, deferred = _dependency_closed_discoveries(
+                    discovered, state or {},
+                )
+                if deferred:
+                    result["exceptions"].append({
+                        "reason": "candidate_dependency_unavailable",
+                    })
+                    result["held_candidate_ids"].extend(deferred)
+                for checked in admitted:
+                    if checked["candidate_id"] not in persisted_work_ids:
+                        work.append(checked)
+                        persisted_work_ids.add(checked["candidate_id"])
         except Exception:
             result["exceptions"].append({"reason": "discovery_failed"})
 
@@ -2773,6 +2867,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         # completed run can prove the exact job/step log.
         staged = []
         for candidate in work:
+            checked = None
+            commit_attempted = False
             try:
                 checked = validate_candidate(candidate)
                 if checked["state"] not in {
@@ -2785,16 +2881,40 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     if revision_digest(existing) != revision_digest(checked):
                         raise ValueError("staged_candidate_revision_conflict")
                     continue
+                if not _persisted_dependency_closure_available(
+                    checked, updated["candidates"],
+                ):
+                    raise ValueError("staged_candidate_dependency_unavailable")
                 updated["candidates"][checked["candidate_id"]] = checked
+                commit_attempted = True
                 _FencedStore(
                     store, endpoint, control["epoch"], runtime,
                 ).commit(head, updated)
                 staged.append(checked["candidate_id"])
             except Exception:
-                result["held_candidate_ids"].append(
+                reconciled = False
+                if commit_attempted and checked is not None:
+                    try:
+                        _, latest = store.load()
+                        persisted = latest["candidates"].get(checked["candidate_id"])
+                        reconciled = (
+                            isinstance(persisted, dict)
+                            and revision_digest(persisted) == revision_digest(checked)
+                            and _persisted_dependency_closure_available(
+                                persisted, latest["candidates"],
+                            )
+                        )
+                    except Exception:
+                        reconciled = False
+                candidate_id = (
+                    checked["candidate_id"] if checked is not None else
                     candidate.get("candidate_id", "unknown")
-                    if isinstance(candidate, dict) else "unknown",
+                    if isinstance(candidate, dict) else "unknown"
                 )
+                if reconciled:
+                    staged.append(candidate_id)
+                else:
+                    result["held_candidate_ids"].append(candidate_id)
         result["staged_candidate_ids"] = sorted(staged)
         result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
         result["status"] = (

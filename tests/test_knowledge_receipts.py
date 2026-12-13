@@ -135,6 +135,7 @@ class ReceiptEndpoint:
         self.next_comment_id = 1000
         self.post_count = 0
         self.committed_workflow_blobs = {}
+        self.committed_maintenance_bindings = {}
         runtime = getattr(self, "runtime", None)
         if isinstance(runtime, dict):
             master_sha = runtime.get("master_sha")
@@ -143,12 +144,25 @@ class ReceiptEndpoint:
             if isinstance(master_sha, str) and isinstance(path, str) \
                     and isinstance(blob, str):
                 self.committed_workflow_blobs[master_sha] = {path: blob}
+                self.committed_maintenance_bindings[master_sha] = {
+                    "control_epoch": runtime.get("control_epoch"),
+                    "writer_authority": "pipeline",
+                    "pipeline_mode": runtime.get("pipeline_mode", "assisted"),
+                    "workflow_blob_sha": blob,
+                    "policy_identity": "d" * 64,
+                }
 
     def committed_workflow_blob_sha(self, master_sha, path):
         blob = self.committed_workflow_blobs.get(master_sha, {}).get(path)
         if isinstance(blob, str):
             return blob
         raise ValueError("workflow_blob_unavailable")
+
+    def committed_maintenance_issuer_binding(self, master_sha):
+        binding = self.committed_maintenance_bindings.get(master_sha)
+        if not isinstance(binding, dict):
+            raise ValueError("historical_issuer_unavailable")
+        return copy.deepcopy(binding)
 
     def create_comment(self, issue_number, body):
         self.post_count += 1

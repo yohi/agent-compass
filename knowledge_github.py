@@ -26,6 +26,7 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import compass
 import knowledge_batch
+import knowledge_domains
 import knowledge_pipeline
 import knowledge_state
 from knowledge_types import canonical, revision_digest, validate_candidate
@@ -662,10 +663,16 @@ def build_providers(endpoint, *, env=None):
         selected = []
         page_fetches = 0
         page_bytes = 0
-        for candidate in candidates[:knowledge_batch.MAX_BATCH_CANDIDATES]:
+        admitted_candidate_ids = set()
+        selected_candidates = endpoint._select_dependency_closed_candidates(
+            candidates, knowledge_batch.MAX_BATCH_CANDIDATES,
+        )
+        for candidate in selected_candidates:
             try:
                 candidate = validate_candidate(candidate)
             except (KeyError, TypeError, ValueError):
+                continue
+            if not set(candidate["dependencies"]) <= admitted_candidate_ids:
                 continue
             proposed = candidate.get("proposed", {})
             index = indexes.get(proposed.get("index"))
@@ -857,6 +864,7 @@ def build_providers(endpoint, *, env=None):
             }
             context["candidate_contexts"][candidate["candidate_id"]] = candidate_context
             selected.append(candidate)
+            admitted_candidate_ids.add(candidate["candidate_id"])
         return selected
 
     def maintain(candidate, observation, context, _store, fenced_endpoint,
@@ -1084,6 +1092,7 @@ class GitHubPipelineEndpoint:
         self._state_blob_cache = {}
         # Commit-addressed policy identities only; never cache mutable run/receipt proof.
         self._receipt_policy_cache = {}
+        self._maintenance_issuer_cache = {}
         # Only immutable commit/path -> blob SHA bindings.
         self._committed_workflow_cache = {}
         self._runtime_denial_reason = None
@@ -1192,6 +1201,31 @@ class GitHubPipelineEndpoint:
         }
         if self._api_remaining.get("rate_limit_remaining") == 0:
             self._api_limit = {"kind": "PRIMARY", **self._api_remaining}
+
+    @staticmethod
+    def _select_dependency_closed_candidates(candidates, limit):
+        """Select whole valid dependency components within the candidate cap."""
+        if not isinstance(candidates, list) or type(limit) is not int or limit < 1:
+            return []
+        valid = []
+        for candidate in candidates:
+            try:
+                valid.append(validate_candidate(candidate))
+            except (KeyError, TypeError, ValueError):
+                continue
+        try:
+            groups = knowledge_domains.dependency_groups(valid, {})
+        except (TypeError, ValueError):
+            return []
+        selected = []
+        for group in groups:
+            try:
+                ordered = knowledge_domains._ordered_group(group)
+            except (TypeError, ValueError):
+                continue
+            if len(selected) + len(ordered) <= limit:
+                selected.extend(ordered)
+        return selected
 
     def _record_api_error(self, exc):
         diagnostic = exc.diagnostic()
@@ -1516,6 +1550,51 @@ class GitHubPipelineEndpoint:
         if len(self._receipt_policy_cache) >= 32:
             self._receipt_policy_cache.pop(next(iter(self._receipt_policy_cache)))
         self._receipt_policy_cache[master_sha] = deepcopy(binding)
+        return binding
+
+    def committed_maintenance_issuer_binding(self, master_sha):
+        """Reconstruct historical maintenance authority from one immutable commit."""
+        self._checked_sha(master_sha, "historical_issuer_unavailable")
+        cached = self._maintenance_issuer_cache.get(master_sha)
+        if cached is not None:
+            return deepcopy(cached)
+        try:
+            entries = self._git_tree_entries(master_sha)
+            required_paths = set(_POLICY_PATHS) | {"registry/knowledge-control.json"}
+            blobs = {}
+            for path in required_paths:
+                mode, kind, sha = entries[path]
+                if mode not in {"100644", "100755"} or kind != "blob":
+                    raise ValueError("historical_issuer_unavailable")
+                blobs[path] = self._checked_sha(
+                    sha, "historical_issuer_unavailable",
+                )
+            control_bytes = self._git_blob_bytes(
+                blobs["registry/knowledge-control.json"],
+            )
+            control = knowledge_pipeline.validate_control(json.loads(
+                control_bytes.decode("utf-8"),
+                object_pairs_hook=knowledge_pipeline._strict_object,
+            ))
+            policy_identity = hashlib.sha256(canonical({
+                path: blobs[path] for path in _POLICY_PATHS
+            })).hexdigest()
+            binding = {
+                "control_epoch": control["epoch"],
+                "writer_authority": control["writer_authority"],
+                "pipeline_mode": control["pipeline_mode"],
+                "workflow_blob_sha": blobs[
+                    ".github/workflows/knowledge-pipeline.yml"
+                ],
+                "policy_identity": policy_identity,
+            }
+        except (GitHubAPIError, UnicodeError, ValueError, TypeError, KeyError):
+            raise ValueError("historical_issuer_unavailable") from None
+        if len(self._maintenance_issuer_cache) >= 32:
+            self._maintenance_issuer_cache.pop(
+                next(iter(self._maintenance_issuer_cache)),
+            )
+        self._maintenance_issuer_cache[master_sha] = deepcopy(binding)
         return binding
 
     def runtime_context(self, *, job_name="curate"):

@@ -252,21 +252,58 @@ def _registration_candidate(
 
 def _explicit_lifecycle(text, model):
     markers = (
-        ("generally-available", re.compile(r"\bgenerally available\b|\bGA\b", re.I)),
-        ("deprecated", re.compile(r"\bdeprecated\b", re.I)),
-        ("retired", re.compile(r"\bretired\b", re.I)),
-        ("preview", re.compile(r"\bpreview\b", re.I)),
+        (
+            "generally-available",
+            re.compile(
+                r"\b(?:is|are)\s+(?:now\s+)?generally available\b"
+                r"|\b(?:is|are)\s+(?:now\s+)?GA\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "deprecated",
+            re.compile(
+                r"\b(?:is|are|has been)\s+deprecated\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            "retired",
+            re.compile(r"\b(?:is|are|has been)\s+retired\b", re.IGNORECASE),
+        ),
+        (
+            "preview",
+            re.compile(
+                r"\b(?:is|are)\s+(?:currently\s+)?(?:in\s+)?preview\b",
+                re.IGNORECASE,
+            ),
+        ),
     )
+    negation = re.compile(
+        r"\b(?:not|never|no longer|isn't|is not|wasn't|was not|no)\b"
+        r".{0,48}\b(?:generally available|GA|deprecated|retired|preview)\b"
+        r"|\b(?:generally available|GA|deprecated|retired|preview)\b"
+        r".{0,48}\b(?:not|never|no longer|isn't|is not|wasn't|was not)\b",
+        re.IGNORECASE,
+    )
+    uncertainty = re.compile(
+        r"\b(?:may|might|could|possibly|uncertain|unclear|unknown|whether)\b",
+        re.IGNORECASE,
+    )
+    matches = []
     for sentence in re.split(r"(?<=[.!?])\s+|\n+", text):
         sentence = sentence.strip()
         if not registration.literal_model(sentence, model):
             continue
         states = [state for state, marker in markers if marker.search(sentence)]
-        if len(states) == 1:
-            return states[0], sentence
-        if len(states) > 1:
+        if not states:
+            continue
+        if len(states) != 1 or negation.search(sentence) or uncertainty.search(sentence):
             return None, None
-    return None, None
+        matches.append((states[0], sentence))
+    if not matches or len({state for state, _ in matches}) != 1:
+        return None, None
+    return matches[0]
 
 
 def discover_candidates(indexes: dict, observations: list[dict], canonical: dict) -> list[dict]:
@@ -1621,6 +1658,64 @@ def _evidence_excerpt(candidate, context):
     return excerpt
 
 
+def _registration_target_excerpt(candidate, context, target_snapshot):
+    """Select literal Evidence bound to the registration's exact target source."""
+    proposed = candidate["proposed"]
+    target_source_id = proposed.get("source_id")
+    target_url = proposed.get("source_url")
+    evidence = next(
+        (item for item in candidate["evidence"]
+         if item["source_id"] == target_source_id),
+        None,
+    )
+    snapshots = context.get("source_snapshots")
+    source_snapshot = (
+        snapshots.get(target_source_id) if isinstance(snapshots, dict) else None
+    )
+    if evidence is None or not isinstance(source_snapshot, dict) \
+            or not isinstance(target_snapshot, dict):
+        raise ValueError("registration_target_evidence_missing")
+    content = source_snapshot.get("normalized_content")
+    digest = evidence.get("source_sha256")
+    locator = evidence.get("locator")
+    if not isinstance(content, str) or source_snapshot.get("complete") is not True \
+            or source_snapshot.get("final_url") != target_url \
+            or source_snapshot.get("sha256") != digest \
+            or compass.digest(content) != digest \
+            or target_snapshot.get("complete") is not True \
+            or target_snapshot.get("final_url") != target_url \
+            or target_snapshot.get("sha256") != digest \
+            or target_snapshot.get("normalized_content") != content \
+            or not isinstance(locator, dict):
+        raise ValueError("registration_target_evidence_mismatch")
+    start, end = locator.get("start"), locator.get("end")
+    if type(start) is not int or type(end) is not int \
+            or start < 0 or end <= start or end > len(content):
+        raise ValueError("registration_target_evidence_mismatch")
+    excerpt = content[start:end]
+    if compass.digest(excerpt) != locator.get("excerpt_sha256"):
+        raise ValueError("registration_target_evidence_mismatch")
+    lifecycle = proposed.get("lifecycle")
+    if candidate["type"] in {"MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE"} \
+            and lifecycle != "unknown":
+        detected, lifecycle_quote = _explicit_lifecycle(
+            excerpt, proposed.get("candidate_value"),
+        )
+        if detected != lifecycle:
+            raise ValueError("registration_lifecycle_evidence_mismatch")
+        excerpt = lifecycle_quote
+        if len(excerpt) > 150 or len(excerpt.split()) > 20:
+            raise ValueError("registration_lifecycle_evidence_bounds")
+    else:
+        excerpt = excerpt[:150]
+    words = list(re.finditer(r"\S+", excerpt))
+    if len(words) > 20 and lifecycle == "unknown":
+        excerpt = excerpt[:words[19].end()]
+    if len(excerpt) < 8:
+        raise ValueError("registration_target_evidence_mismatch")
+    return excerpt
+
+
 def _registration_group_order(group):
     values = [validate_candidate(item) for item in group]
     by_id = {item["candidate_id"]: item for item in values}
@@ -1693,9 +1788,11 @@ def plan_registration(candidate: dict, context: dict) -> dict[str, bytes]:
         content = source_snapshot.get("normalized_content")
         if not isinstance(content, str):
             raise ValueError("registration_source_content_missing")
-        quote = _evidence_excerpt(item, item_context)
+        quote = _registration_target_excerpt(
+            item, item_context, source_snapshot,
+        )
         if quote not in content:
-            raise ValueError("registration_evidence_quote_not_current")
+            raise ValueError("registration_target_evidence_mismatch")
         request = copy.deepcopy(item["proposed"])
         request["evidence_quote"] = quote
         try:

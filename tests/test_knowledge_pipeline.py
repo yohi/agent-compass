@@ -527,6 +527,54 @@ def stale_recovered_under_dual_change(candidate, endpoint, *, runtime_blob="d" *
     )
 
 
+def move_maintenance_fixture_from_epoch2_to4(candidate, observation, endpoint):
+    """Seed a committed epoch-2 issuer, then expose a current epoch-4 context."""
+    ident = candidate["candidate_id"]
+    for key in [
+        key for key, comment in endpoint.comments.items()
+        if ident in comment.get("body", "")
+    ]:
+        del endpoint.comments[key]
+    old_master = endpoint.runtime["master_sha"]
+    endpoint.runtime["control_epoch"] = 2
+    endpoint.control = control_snapshot(epoch=2)
+    old_context = copy.deepcopy(endpoint.snapshot["context"])
+    old_context["control_epoch"] = 2
+    old_binding = old_context["candidate_contexts"][ident]
+    old_binding["control_epoch"] = 2
+    old_authority = pipeline_authority(endpoint)
+    receipt = knowledge_domains.maintenance_receipt(
+        candidate, observation, old_binding, old_authority,
+    )
+    knowledge_state.publish_receipt(receipt, endpoint, old_authority)
+    endpoint.attest(receipt)
+    endpoint.committed_maintenance_bindings[old_master] = {
+        "control_epoch": 2,
+        "writer_authority": "pipeline",
+        "pipeline_mode": "assisted",
+        "workflow_blob_sha": old_authority["workflow_blob_sha"],
+        "policy_identity": "d" * 64,
+    }
+    endpoint.runtime.update({
+        "master_sha": "c" * 40, "workflow_blob_sha": "d" * 40,
+        "control_epoch": 4,
+    })
+    endpoint.control = control_snapshot(epoch=4)
+    endpoint.control["commit_sha"] = "c" * 40
+    endpoint.current_master = "c" * 40
+    endpoint.snapshot["context"].update({
+        "master_sha": "c" * 40,
+        "workflow_blob_sha": "d" * 40,
+        "control_epoch": 4,
+    })
+    endpoint.snapshot["context"]["candidate_contexts"][ident].update({
+        "master_sha": "c" * 40,
+        "workflow_blob_sha": "d" * 40,
+        "control_epoch": 4,
+    })
+    return old_master
+
+
 def seed_authenticated_curated(endpoint, store, provider, candidate, context, clock):
     """Create a real attested CURATOR receipt and persist its CURATED state."""
     authority = pipeline_authority(endpoint)
@@ -672,6 +720,145 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def test_discovery_persists_only_dependency_closed_candidates_and_resumes_with_parent(self):
+        _saved, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        child = make_candidate(candidate_id="1" * 64, dependencies=["2" * 64])
+        parent = make_candidate(candidate_id="2" * 64)
+        unrelated = make_candidate(candidate_id="3" * 64)
+        for candidate in (child, parent, unrelated):
+            candidate["state"] = "DISCOVERED"
+
+        first = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, unrelated]},
+            endpoint, Clock(), stage="maintenance",
+        )
+        _, after_first = store.load()
+        self.assertNotIn(child["candidate_id"], after_first["candidates"])
+        self.assertIn(unrelated["candidate_id"], after_first["candidates"])
+
+        endpoint.runtime.update({"run_id": 301, "job_id": 302})
+        second = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, parent]},
+            endpoint, Clock(), stage="maintenance",
+        )
+        _, after_second = store.load()
+        self.assertIn(parent["candidate_id"], after_second["candidates"])
+        self.assertIn(child["candidate_id"], after_second["candidates"])
+        self.assertEqual(
+            after_second["candidates"][child["candidate_id"]]["dependencies"],
+            [parent["candidate_id"]],
+        )
+        self.assertIn("candidate_dependency_unavailable", {
+            item["reason"] for item in first.get("exceptions", [])
+        })
+
+    def test_failed_parent_persistence_holds_child_but_saves_unrelated_candidate(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="4" * 64)
+        child = make_candidate(candidate_id="5" * 64, dependencies=[parent["candidate_id"]])
+        unrelated = make_candidate(candidate_id="6" * 64)
+        for candidate in (parent, child, unrelated):
+            candidate["state"] = "DISCOVERED"
+
+        class ParentCommitFailsOnce(CountingStore):
+            failed_parent_commit = False
+
+            def commit(self, expected_head, state):
+                if parent["candidate_id"] in state["candidates"] \
+                        and not self.failed_parent_commit:
+                    self.failed_parent_commit = True
+                    raise OSError("simulated parent persistence failure")
+                return super().commit(expected_head, state)
+
+        store = ParentCommitFailsOnce(base_store.load()[1])
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, unrelated, parent]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertNotIn(parent["candidate_id"], persisted)
+        self.assertNotIn(child["candidate_id"], persisted)
+        self.assertIn(unrelated["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], result["held_candidate_ids"])
+
+    def test_already_persisted_eligible_parent_allows_child_to_be_staged(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="c" * 64)
+        child = make_candidate(candidate_id="d" * 64, dependencies=[parent["candidate_id"]])
+        parent["state"] = "VALIDATED"
+        child["state"] = "DISCOVERED"
+        state = base_store.load()[1]
+        state["candidates"][parent["candidate_id"]] = parent
+        store = InMemoryStore(state)
+
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertIn(parent["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], result["staged_candidate_ids"])
+
+    def test_persisted_dependency_closure_requires_transitive_eligible_ancestors(self):
+        root = make_candidate(candidate_id="7" * 64)
+        parent = make_candidate(candidate_id="8" * 64, dependencies=[root["candidate_id"]])
+        child = make_candidate(candidate_id="9" * 64, dependencies=[parent["candidate_id"]])
+        persisted = {item["candidate_id"]: item for item in (root, parent)}
+
+        self.assertTrue(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+        del persisted[root["candidate_id"]]
+        self.assertFalse(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+
+        persisted[root["candidate_id"]] = copy.deepcopy(root)
+        persisted[root["candidate_id"]]["state"] = "REJECTED"
+        self.assertFalse(
+            knowledge_pipeline._persisted_dependency_closure_available(child, persisted),
+        )
+
+    def test_lost_parent_commit_response_reconciles_from_latest_state_before_child(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        parent = make_candidate(candidate_id="a" * 64)
+        child = make_candidate(candidate_id="b" * 64, dependencies=[parent["candidate_id"]])
+        for candidate in (parent, child):
+            candidate["state"] = "DISCOVERED"
+
+        class ParentCommitResponseLost(CountingStore):
+            lost_response = False
+
+            def commit(self, expected_head, state):
+                result = super().commit(expected_head, state)
+                if parent["candidate_id"] in state["candidates"] and not self.lost_response:
+                    self.lost_response = True
+                    raise OSError("simulated lost parent commit response")
+                return result
+
+        store = ParentCommitResponseLost(base_store.load()[1])
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"discover_candidates": lambda *_: [child, parent]},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        persisted = store.load()[1]["candidates"]
+        self.assertIn(parent["candidate_id"], persisted)
+        self.assertIn(child["candidate_id"], persisted)
+        self.assertEqual(
+            set(result["staged_candidate_ids"]),
+            {parent["candidate_id"], child["candidate_id"]},
+        )
+        self.assertNotIn(parent["candidate_id"], result["held_candidate_ids"])
+
     def _run_extraction_pick(self, endpoint, store, selected, content):
         def fetch(row, _):
             return {
@@ -2660,24 +2847,47 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "MAINTENANCE_STAGED")
 
     def test_stale_authenticated_maintenance_receipt_allows_new_observation(self):
-        candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        candidate, observation, store, endpoint = saved_pending_maintenance_fixture()
+        move_maintenance_fixture_from_epoch2_to4(candidate, observation, endpoint)
         source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
         endpoint.snapshot["sources"] = [source_row]
-        endpoint.control["commit_sha"] = "c" * 40
-        endpoint.runtime["master_sha"] = "c" * 40
-        endpoint.snapshot["context"]["master_sha"] = "c" * 40
         fetched = []
+        observed_contexts = []
+        content = "A verified fresh snapshot after historical recovery."
+        fetches_before = endpoint.post_count
         with (
             patch.object(knowledge_domains, "select_revalidation",
                          return_value=[{"source_id": candidate["source_id"]}]),
-            patch.object(knowledge_domains, "observe_source", return_value=[]),
+            patch.object(
+                knowledge_domains, "observe_source",
+                side_effect=lambda source, value, context, today:
+                observed_contexts.append(context) or [],
+            ),
         ):
-            knowledge_pipeline.run(
+            result = knowledge_pipeline.run(
                 "assisted", store,
-                {"fetch_source": lambda source, today: fetched.append(source["id"]) or {}},
+                {"fetch_source": lambda source, today: fetched.append(source["id"]) or {
+                    "complete": True,
+                    "normalized_content": content,
+                    "final_url": source["url"],
+                    "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                }},
                 endpoint, Clock(), stage="maintenance",
             )
         self.assertEqual(fetched, [candidate["source_id"]])
+        self.assertEqual(
+            result["maintenance_recovery"][0]["statuses"], ["STALE_MASTER"],
+        )
+        self.assertEqual(endpoint.post_count, fetches_before)
+        self.assertEqual(len(observed_contexts), 1)
+        self.assertEqual(observed_contexts[0]["master_sha"], "c" * 40)
+        self.assertEqual(observed_contexts[0]["control_epoch"], 4)
+        self.assertEqual(
+            observed_contexts[0]["source_snapshots"][candidate["source_id"]][
+                "sha256"
+            ],
+            hashlib.sha256(content.encode()).hexdigest(),
+        )
 
     def test_stale_maintenance_resume_does_not_suppress_pending_extraction(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
@@ -2800,12 +3010,57 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.committed_workflow_blobs["c" * 40] = {
             authority["workflow_path"]: authority["workflow_blob_sha"],
         }
+        endpoint.committed_maintenance_bindings["c" * 40] = {
+            "control_epoch": authority["control_epoch"],
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "workflow_blob_sha": authority["workflow_blob_sha"],
+            "policy_identity": "d" * 64,
+        }
         endpoint.runtime.update({"master_sha": "d" * 40, "run_id": 105, "job_id": 106})
         binding["master_sha"] = "d" * 40
         recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
             candidate, binding, endpoint, pipeline_authority(endpoint),
         )
         self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+
+    def test_epoch2_historical_maintenance_receipt_is_authenticated_without_replay(self):
+        candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
+        old_master = move_maintenance_fixture_from_epoch2_to4(
+            candidate, observation, endpoint,
+        )
+        current_context = copy.deepcopy(endpoint.snapshot["context"])
+
+        recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
+            candidate, current_context, endpoint, pipeline_authority(endpoint),
+        )
+
+        self.assertEqual(recovered["status"], "STALE_MASTER", recovered)
+        self.assertEqual(endpoint.post_count, 2)
+        original_binding = copy.deepcopy(
+            endpoint.committed_maintenance_bindings[old_master],
+        )
+        for field, value in (
+            ("control_epoch", 3),
+            ("writer_authority", "manual"),
+            ("pipeline_mode", "stopped"),
+            ("workflow_blob_sha", "e" * 40),
+            ("policy_identity", "e" * 64),
+        ):
+            with self.subTest(field=field):
+                endpoint.committed_maintenance_bindings[old_master] = {
+                    **original_binding, field: value,
+                }
+                untrusted_history = (
+                    knowledge_state.recover_maintenance_receipt_for_candidate(
+                        candidate, current_context, endpoint,
+                        pipeline_authority(endpoint),
+                    )
+                )
+                self.assertEqual(
+                    untrusted_history["status"], "UNAVAILABLE",
+                    untrusted_history,
+                )
 
     def test_changed_master_and_workflow_receipt_certified_stale_master(self):
         candidate, _observation, _store, endpoint = saved_pending_maintenance_fixture()
@@ -2868,7 +3123,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         def unavailable(*_args):
             raise ValueError("workflow_blob_unavailable")
 
-        endpoint.committed_workflow_blob_sha = unavailable
+        endpoint.committed_maintenance_issuer_binding = unavailable
         recovered = stale_recovered_under_dual_change(candidate, endpoint)
         self.assertEqual(recovered["status"], "UNAVAILABLE", recovered)
 

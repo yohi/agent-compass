@@ -161,6 +161,41 @@ def _dispatch_pages_fixture(dispatch_response):
 
 
 class GitHubPipelineEndpointTests(unittest.TestCase):
+    def test_candidate_cap_selects_dependency_closed_components_and_keeps_unrelated_work(self):
+        parent = make_candidate(candidate_id="b" * 64)
+        child = make_candidate(
+            candidate_id="a" * 64, dependencies=[parent["candidate_id"]],
+        )
+        unrelated = make_candidate(candidate_id="c" * 64)
+
+        selected = knowledge_github.GitHubPipelineEndpoint \
+            ._select_dependency_closed_candidates(
+                [child, unrelated, parent], limit=2,
+            )
+
+        self.assertEqual(
+            [item["candidate_id"] for item in selected],
+            [parent["candidate_id"], child["candidate_id"]],
+        )
+
+    def test_candidate_selection_rejects_missing_or_cyclic_dependencies(self):
+        missing = make_candidate(
+            candidate_id="a" * 64, dependencies=["b" * 64],
+        )
+        unrelated = make_candidate(candidate_id="c" * 64)
+        first = make_candidate(candidate_id="d" * 64, dependencies=["e" * 64])
+        second = make_candidate(candidate_id="e" * 64, dependencies=["d" * 64])
+
+        selected = knowledge_github.GitHubPipelineEndpoint \
+            ._select_dependency_closed_candidates(
+                [missing, unrelated, first, second], limit=25,
+            )
+
+        self.assertEqual(
+            [item["candidate_id"] for item in selected],
+            [unrelated["candidate_id"]],
+        )
+
     def test_receipt_search_continues_after_full_page_without_marker(self):
         issue = 77
         page_size = knowledge_state.MAX_RECEIPT_LOOKUP
@@ -205,6 +240,62 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         api.responses[prefix + newer] = {"type": "file", "path": path, "sha": "d" * 40}
         self.assertEqual(endpoint.committed_workflow_blob_sha(newer, path), "d" * 40)
         self.assertEqual(len(api.calls), 3)
+
+    def test_historical_maintenance_binding_reads_control_policy_and_workflow_from_commit(self):
+        master = "a" * 40
+        blobs = {
+            path: hashlib.sha1(path.encode("utf-8")).hexdigest()
+            for path in set(knowledge_github._POLICY_PATHS)
+        }
+        blobs["registry/knowledge-control.json"] = "f" * 40
+        control = json.dumps({
+            "schema_version": 1,
+            "epoch": 2,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+        }, separators=(",", ":")).encode("utf-8")
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}), env={},
+        )
+        endpoint._git_tree_entries = mock.Mock(return_value={
+            path: ("100644", "blob", sha) for path, sha in blobs.items()
+        })
+        endpoint._git_blob_bytes = mock.Mock(return_value=control)
+
+        binding = endpoint.committed_maintenance_issuer_binding(master)
+
+        self.assertEqual(binding, {
+            "control_epoch": 2,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+            "workflow_blob_sha": blobs[
+                ".github/workflows/knowledge-pipeline.yml"
+            ],
+            "policy_identity": hashlib.sha256(canonical(blobs)).hexdigest(),
+        })
+        endpoint._git_tree_entries.assert_called_once_with(master)
+        endpoint._git_blob_bytes.assert_called_once_with("f" * 40)
+
+    def test_historical_maintenance_binding_rejects_duplicate_control_fields(self):
+        master = "a" * 40
+        blobs = {
+            path: hashlib.sha1(path.encode("utf-8")).hexdigest()
+            for path in set(knowledge_github._POLICY_PATHS)
+        }
+        blobs["registry/knowledge-control.json"] = "f" * 40
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}), env={},
+        )
+        endpoint._git_tree_entries = mock.Mock(return_value={
+            path: ("100644", "blob", sha) for path, sha in blobs.items()
+        })
+        endpoint._git_blob_bytes = mock.Mock(return_value=(
+            b'{"schema_version":1,"epoch":2,"epoch":4,'
+            b'"writer_authority":"pipeline","pipeline_mode":"autonomous"}'
+        ))
+
+        with self.assertRaisesRegex(ValueError, "historical_issuer_unavailable"):
+            endpoint.committed_maintenance_issuer_binding(master)
 
     def test_receipt_metrics_distinguish_list_detail_and_write(self):
         endpoint = self.require_endpoint()(env={}, api=lambda *_: {})
