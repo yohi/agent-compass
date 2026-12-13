@@ -2921,53 +2921,10 @@ class KnowledgePipelineTests(unittest.TestCase):
 
     def test_epoch2_historical_maintenance_receipt_is_authenticated_without_replay(self):
         candidate, observation, _store, endpoint = saved_pending_maintenance_fixture()
-        ident = candidate["candidate_id"]
-        for key in [
-            key for key, comment in endpoint.comments.items()
-            if ident in comment.get("body", "")
-        ]:
-            del endpoint.comments[key]
-
-        old_master = endpoint.runtime["master_sha"]
-        endpoint.runtime["control_epoch"] = 2
-        endpoint.control = control_snapshot(epoch=2)
-        old_context = copy.deepcopy(endpoint.snapshot["context"])
-        old_context["control_epoch"] = 2
-        old_binding = old_context["candidate_contexts"][ident]
-        old_binding["control_epoch"] = 2
-        old_authority = pipeline_authority(endpoint)
-        receipt = knowledge_domains.maintenance_receipt(
-            candidate, observation, old_binding, old_authority,
+        old_master = move_maintenance_fixture_from_epoch2_to4(
+            candidate, observation, endpoint,
         )
-        knowledge_state.publish_receipt(receipt, endpoint, old_authority)
-        endpoint.attest(receipt)
-
-        endpoint.runtime.update({
-            "master_sha": "c" * 40, "workflow_blob_sha": "d" * 40,
-            "control_epoch": 4, "run_id": 103, "job_id": 104,
-        })
-        endpoint.control = control_snapshot(epoch=4)
-        endpoint.committed_workflow_blobs[old_master] = {
-            old_authority["workflow_path"]: old_authority["workflow_blob_sha"],
-        }
-        endpoint.committed_maintenance_bindings[old_master] = {
-            "control_epoch": 2,
-            "writer_authority": "pipeline",
-            "pipeline_mode": "assisted",
-            "workflow_blob_sha": old_authority["workflow_blob_sha"],
-            "policy_identity": "d" * 64,
-        }
-        current_context = copy.deepcopy(old_context)
-        current_context.update({
-            "master_sha": "c" * 40,
-            "workflow_blob_sha": "d" * 40,
-            "control_epoch": 4,
-        })
-        current_context["candidate_contexts"][ident].update({
-            "master_sha": "c" * 40,
-            "workflow_blob_sha": "d" * 40,
-            "control_epoch": 4,
-        })
+        current_context = copy.deepcopy(endpoint.snapshot["context"])
 
         recovered = knowledge_state.recover_maintenance_receipt_for_candidate(
             candidate, current_context, endpoint, pipeline_authority(endpoint),
