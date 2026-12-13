@@ -350,6 +350,34 @@ MERGED until publication is proven. A subsequent run skips settled PUBLISHED
 batches. Artifact retention is seven days; settle promptly. Normal inference
 may continue for unrelated work only after settlement succeeds.
 
+### Historical Owner-publication settlement
+
+An Owner's successful manual Pages dispatch is evidence of publication, not
+standing authority for a later State write. A pipeline run may settle the
+matching `MERGED` batch only when the current master contains its exact
+canonical merge, the batch and current runtime share the current Control epoch,
+and the existing Control explicitly authorizes autonomous pipeline writes.
+The State update uses the current master/runtime fence and a same-HEAD CAS; a
+concurrent State or Control change holds settlement for reconciliation.
+
+The historical proof is separate from assisted push recovery. It binds one
+successful `workflow_dispatch` Pages run to the repository's numeric Owner
+identity, exact master commit and run attempt; verifies both Pages jobs; checks
+the unexpired attempt-scoped manifest artifact and every export digest; and
+requires the matching successful Portal Health job to attest that exact
+artifact and exact published snapshot. Pages, Health and verifier workflow
+blobs must remain unchanged from the merge to current master. Missing,
+ambiguous, expired, mismatched or unsuccessful evidence fails closed.
+
+Successful settlement records the bounded authenticated evidence identity with
+the batch and moves only its proven candidates and batch to `PUBLISHED`.
+Replaying that same State proof is idempotent. It never rewrites the original
+batch, receipt or merge identity, and never dispatches Pages for the old SHA.
+The artifact's seven-day retention remains the deadline for the initial
+historical authentication; the stored State proof supports later idempotent
+reads after artifact expiry. Manual Pages publication remains a human-operated
+publication, not evidence that autonomous Pages dispatch was exercised.
+
 Pipeline summaries contain bounded identifiers and fixed reason codes, not
 source bodies, prompts, provider responses, secrets or arbitrary exceptions.
 Review due/carry source IDs, fetch/suppression/refresh counts, held and ready
@@ -358,10 +386,9 @@ IDs, and receipt digest), quota reconciliation status, batch/publication status,
 manifest digest and source commit together. `PUBLISHED` requires the exact
 expected manifest digest after the committed merge; otherwise treat publication
 as pending or held and reconcile without repeating inference or merge. If master
-has advanced while a batch is still recorded as `MERGED`, verify the live
-publication read-only against the exact verified merge: report `PUBLISHED`
-only when the observed manifest matches the expected manifest of that merge,
-and never redispatch the older merge or write state against the new master.
+has advanced while a batch is still recorded as `MERGED`, publication remains
+read-only unless the current-epoch historical Owner-publication settlement above
+authenticates archived evidence. Never redispatch the older merge.
 
 ### GitHub API cost and rate-limit diagnostics (#50)
 

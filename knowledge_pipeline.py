@@ -2334,7 +2334,14 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if merge_sha == control["master_sha"]:
                     outcome = resume(batch, endpoint, store, runtime=runtime)
                 elif batch.get("publication_dispatch") is None:
-                    outcome = _reconcile_assisted_batch(batch, endpoint, store, control, runtime)
+                    outcome = resume(batch, endpoint, store, runtime=runtime)
+                    if outcome.get("status") != "PUBLISHED":
+                        # Preserve the existing authenticated push recovery as
+                        # a separate fallback; manual-dispatch evidence is not
+                        # passed into or treated as an assisted push proof.
+                        outcome = _reconcile_assisted_batch(
+                            batch, endpoint, store, control, runtime,
+                        )
                 else:
                     outcome = {"status": "HOLD", "batch_id": batch_id,
                                "reason": "historical_dispatch_unsettled"}
@@ -3228,6 +3235,176 @@ def _verify_published_read_only(endpoint, batch_id, row, canonical_merge):
     return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
 
 
+def _settle_historical_publication(
+    endpoint, store, runtime, control, expected_head, batch_id,
+    input_batch, row, proof,
+):
+    """Settle an already-published historical merge under today's fence."""
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if control.get("master_sha") != runtime.get("master_sha") \
+            or row.get("control_epoch") != control.get("epoch") \
+            or runtime.get("control_epoch") != control.get("epoch") \
+            or runtime.get("mode") != "autonomous" \
+            or not authorize_mutation(
+                control, control.get("epoch"), "pipeline", runtime,
+            ):
+        return {**held, "reason": "PUBLICATION_AUTHORIZATION_DENIED"}
+    proof_fields = {
+        "status", "ancestor", "base", "batch_id", "tree_digest",
+        "receipt_digest", "record_digests", "merge_sha",
+    }
+    if not isinstance(proof, dict) or set(proof) != proof_fields \
+            or proof.get("status") != "MERGED" \
+            or proof.get("ancestor") is not True \
+            or not isinstance(proof.get("merge_sha"), str) \
+            or not GIT_SHA.fullmatch(proof["merge_sha"]) \
+            or proof.get("batch_id") != batch_id \
+            or proof.get("base") != row.get("base") \
+            or proof.get("tree_digest") != row.get("expected_tree") \
+            or row.get("merge_tree_digest") not in {
+                None, proof.get("tree_digest"),
+            } \
+            or proof.get("merge_sha") != row.get("merge_sha") \
+            or proof.get("record_digests") != row.get("record_digests") \
+            or proof.get("receipt_digest") != row.get("file_digests", {}).get(
+                f"adoptions/{batch_id}.json",
+            ):
+        return {**held, "reason": "canonical_merge_mismatch"}
+    identity_fields = (
+        "batch_id", "base", "head", "pr_number", "items",
+        "record_digests", "file_digests", "expected_tree",
+        "policy_identity", "control_epoch", "merge_sha",
+    )
+    if row.get("status") not in {"MERGED", "PUBLISHED"} \
+            or row.get("publication_dispatch") is not None \
+            or any(
+                input_batch.get(field) != row.get(field)
+                for field in identity_fields
+            ):
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    for field in identity_fields:
+        if field not in row:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    evidence_fields = {
+        "kind", "manifest_sha256", "build_date", "run_id",
+        "run_attempt", "health_run_id", "health_run_attempt",
+        "artifact_id", "artifact_sha256", "pages_workflow_id",
+        "health_workflow_id",
+    }
+    verifier = getattr(endpoint, "verify_historical_publication", None)
+    if row.get("status") == "PUBLISHED":
+        stored = row.get("publication_evidence")
+        if (
+            isinstance(stored, dict) and set(stored) == evidence_fields
+            and stored.get("kind") == "OWNER_MANUAL_PAGES"
+            and stored.get("manifest_sha256")
+            == row.get("publication_manifest_sha256")
+            and stored.get("build_date") == row.get("published_build_date")
+            and stored.get("run_id") == row.get("published_run_id")
+            and stored.get("run_attempt") == row.get("published_run_attempt")
+        ):
+            return {
+                "status": "PUBLISHED", "batch_id": batch_id,
+                "source_commit": row["merge_sha"],
+                "manifest_sha256": stored["manifest_sha256"],
+                "historical": True,
+                "idempotent": True,
+            }
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    if not callable(verifier):
+        return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
+    try:
+        evidence = verifier(batch_id, row["merge_sha"])
+    except Exception as exc:
+        reason = str(exc)
+        if reason == "github_publication_evidence_expired":
+            return {**held, "reason": "PUBLICATION_EVIDENCE_EXPIRED"}
+        if reason == "github_publication_owner_identity":
+            return {**held, "reason": "PUBLICATION_AUTHORIZATION_DENIED"}
+        if reason in {
+            "github_publication_run_changed", "github_publication_run_ambiguous",
+            "github_publication_verifier_changed", "github_manifest_archive_digest",
+            "github_manifest_archive_shape", "github_manifest_archive_entries",
+            "github_manifest_export_digest", "github_manifest_artifact_identity",
+        }:
+            return {**held, "reason": "PUBLICATION_IDENTITY_MISMATCH"}
+        return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
+    if isinstance(evidence, dict) and evidence.get("status") \
+            == "PUBLICATION_HEALTH_UNVERIFIED":
+        return {**held, "reason": "PUBLICATION_HEALTH_UNVERIFIED"}
+    if isinstance(evidence, dict) and evidence.get("status") \
+            == "PUBLICATION_EVIDENCE_UNAVAILABLE":
+        return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
+    if not isinstance(evidence, dict) or set(evidence) != evidence_fields \
+            or evidence.get("kind") != "OWNER_MANUAL_PAGES" \
+            or not isinstance(evidence.get("manifest_sha256"), str) \
+            or not SHA256.fullmatch(evidence["manifest_sha256"]) \
+            or not isinstance(evidence.get("artifact_sha256"), str) \
+            or not SHA256.fullmatch(evidence["artifact_sha256"]):
+        return {**held, "reason": "PUBLICATION_IDENTITY_MISMATCH"}
+    try:
+        knowledge_state._valid_day(
+            evidence["build_date"], "publication_build_date",
+        )
+    except (KeyError, TypeError, ValueError):
+        return {**held, "reason": "PUBLICATION_IDENTITY_MISMATCH"}
+    for field in (
+        "run_id", "run_attempt", "health_run_id", "health_run_attempt",
+        "artifact_id", "pages_workflow_id", "health_workflow_id",
+    ):
+        if type(evidence.get(field)) is not int or evidence[field] <= 0:
+            return {**held, "reason": "PUBLICATION_IDENTITY_MISMATCH"}
+
+    try:
+        latest_head, updated = store.load()
+        if latest_head != expected_head or updated["batches"].get(batch_id) != row:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+        for item in row.get("items", []):
+            candidate = updated["candidates"].get(item.get("candidate_id"))
+            if not isinstance(candidate, dict) \
+                    or revision_digest(candidate) != item.get("revision_digest") \
+                    or candidate.get("state") not in {"BATCHED", "MERGED"}:
+                return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+            candidate["state"] = "MERGED"
+        settled = updated["batches"][batch_id]
+        if settled.get("publication_manifest_sha256") not in {
+            None, evidence["manifest_sha256"],
+        }:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+        settled.update({
+            "status": "PUBLISHED",
+            "merge_tree_digest": proof["tree_digest"],
+            "publication_manifest_sha256": evidence["manifest_sha256"],
+            "published_build_date": evidence["build_date"],
+            "published_run_id": evidence["run_id"],
+            "published_run_attempt": evidence["run_attempt"],
+            "publication_evidence": deepcopy(evidence),
+        })
+        intended = deepcopy(updated)
+        try:
+            _FencedStore(
+                store, endpoint, control["epoch"], runtime,
+            ).commit(latest_head, updated)
+        except Exception:
+            # A lost response is resolved only by reading the canonical CAS
+            # state; never repeat a possibly completed write blindly.
+            read_head, readback = store.load()
+            if readback != intended:
+                return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+        read_head, readback = store.load()
+        if not isinstance(read_head, str) or readback != intended:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    except Exception:
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    return {
+        "status": "PUBLISHED",
+        "batch_id": batch_id,
+        "source_commit": row["merge_sha"],
+        "manifest_sha256": evidence["manifest_sha256"],
+        "historical": True,
+    }
+
+
 def resume(batch, endpoint, store, runtime=None):
     """Reconcile a possibly merged batch and retry only exact-manifest publication."""
     if not isinstance(batch, dict):
@@ -3276,6 +3453,40 @@ def resume(batch, endpoint, store, runtime=None):
             "status": "ALERT", "reason": "master_advanced_race",
             "batch_id": batch_id,
         }
+    if isinstance(canonical_merge, dict) \
+            and canonical_merge.get("status") == "MERGED" \
+            and control.get("master_sha") != current.get("merge_sha") \
+            and runtime.get("master_sha") == control.get("master_sha") \
+            and runtime.get("mode") == "autonomous" \
+            and current.get("status") == "MERGED" \
+            and current.get("publication_dispatch") is not None:
+        return {
+            "status": "HOLD",
+            "reason": "PUBLICATION_STATE_CONFLICT",
+            "batch_id": batch_id,
+        }
+    if isinstance(canonical_merge, dict) \
+            and canonical_merge.get("status") == "MERGED" \
+            and control.get("master_sha") != current.get("merge_sha") \
+            and runtime.get("master_sha") == control.get("master_sha") \
+            and runtime.get("mode") == "autonomous" \
+            and current.get("status") == "MERGED":
+        return _settle_historical_publication(
+            endpoint, store, runtime, control, head, batch_id,
+            batch, current, canonical_merge,
+        )
+    if isinstance(canonical_merge, dict) \
+            and canonical_merge.get("status") == "MERGED" \
+            and current.get("status") == "PUBLISHED" \
+            and runtime.get("mode") == "autonomous" \
+            and "publication_evidence" in current \
+            and batch.get("publication_evidence") == current.get(
+                "publication_evidence",
+            ):
+        return _settle_historical_publication(
+            endpoint, store, runtime, control, head, batch_id,
+            batch, current, canonical_merge,
+        )
     if read_only:
         # An already published batch must never dispatch again, even when a
         # fully authorized runtime resumes it after master moved on.
@@ -3353,7 +3564,19 @@ def resume(batch, endpoint, store, runtime=None):
         expected_manifest = expected_getter(
             batch_id, merge_sha, build_date=build_date,
         )
-    except Exception:
+    except Exception as exc:
+        if str(exc) == "github_publication_history_incomplete":
+            return {
+                "status": "PUBLICATION_PENDING",
+                "reason": "PUBLICATION_HISTORY_INCOMPLETE",
+                "batch_id": batch_id,
+            }
+        if str(exc) == "github_publication_build_failed":
+            return {
+                "status": "PUBLICATION_PENDING",
+                "reason": "PUBLICATION_MANIFEST_BUILD_FAILED",
+                "batch_id": batch_id,
+            }
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}
     if not isinstance(expected_manifest, str) or not SHA256.fullmatch(expected_manifest):
         return {"status": "PUBLICATION_PENDING", "batch_id": batch_id}

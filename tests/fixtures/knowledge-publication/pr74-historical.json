@@ -1,0 +1,172 @@
+{
+  "batch": {
+    "schema_version": 1,
+    "status": "MERGED",
+    "batch_id": "934e4aeb03970d2394b1498432b62e4025b2f4cb5c6baa8859eae1c2677db75a",
+    "base": "eaf7ad05912f3f27f5decd5a7f49ff55d91ab04f",
+    "branch": "knowledge-batches/934e4aeb03970d2394b1498432b62e4025b2f4cb5c6baa8859eae1c2677db75a",
+    "head": "7f40082b52b414ef50c4d63ad7436c58ae0bad98",
+    "pr_number": 74,
+    "merge_sha": "e69d8e1d057c206d9e5087df8896af879cf60728",
+    "merge_tree_digest": "9819fff0f8d30626afc694f92dc258bd225253b7fdbff34fdef370b39b4f9440",
+    "expected_tree": "9819fff0f8d30626afc694f92dc258bd225253b7fdbff34fdef370b39b4f9440",
+    "control_epoch": 4,
+    "policy_identity": "40f1aea54a8d197c5608cf3d06accddec2df157a50a805c2be38066f84485d40",
+    "receipt_path": "adoptions/934e4aeb03970d2394b1498432b62e4025b2f4cb5c6baa8859eae1c2677db75a.json",
+    "file_digests": {
+      "adoptions/934e4aeb03970d2394b1498432b62e4025b2f4cb5c6baa8859eae1c2677db75a.json": "39b4815eba5f2f6a7a61ed8fba94625f2fdac655d689c6d1d6392bc58931a7d4",
+      "registry/sources.json": "a8e9532095ab7c784b44ad1c920b23bf724f74b4c472d35e2f528a0804c403fd"
+    },
+    "record_digests": {
+      "registry/sources.json#anthropic-context-engineering": {
+        "before": "5b3f5e659273d0aadc38db09dcf7b9c93548ae72e00b058535ded04b4927fe3c",
+        "after": "d8a18d59c09ce2b192b71a50876dc6a20d96aa2e0d59ad3086ef995b68874dd2"
+      },
+      "registry/sources.json#claude-always-on-agents": {
+        "before": "4ebf1919ad0a3e91083d78ca462850469e3c9b94c53837e0152e8f59dd0248d7",
+        "after": "44fd23cee26467021a667b49de486bba063a7d176dead928172dd0064d36cace"
+      }
+    },
+    "items": [
+      {
+        "candidate_id": "58c9fbe8a8ab7ae4b7237a8c548cb4653c2ea5818bf40bdb54b6b29f843987bf",
+        "revision_digest": "c446d79f4d32de7a1c7d3b8faa8c16f79a3689b955f08d02b7c5fc7f0d4b7546",
+        "context_digest": "cc3b84cefbd73baf138309fc83f6409a5435606013cd2779fc292bf806abe17f",
+        "evidence_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "policy_identity": "40f1aea54a8d197c5608cf3d06accddec2df157a50a805c2be38066f84485d40",
+        "decision_kind": "MAINTENANCE",
+        "receipt_master_sha": "eaf7ad05912f3f27f5decd5a7f49ff55d91ab04f",
+        "receipt_sha256": "f775282bdf65449735d93bf50b63235735b273bea4cf148b04d5cef440316bb6",
+        "receipt_workflow_blob_sha": "65382ecd4c26230acf1c111f31494dfae1d34e65",
+        "receipt_pointer": {
+          "issue_number": 27,
+          "comment_id": 7669316043,
+          "receipt_sha256": "f775282bdf65449735d93bf50b63235735b273bea4cf148b04d5cef440316bb6"
+        }
+      },
+      {
+        "candidate_id": "acd9bfc04941a7b1b3f2e15997b61e757f385a0a85158cd219090f6a0dfb2ffd",
+        "revision_digest": "72c84177cdd97e32975462f44817c8a884bc877e74acbac42c0904149eee4c4a",
+        "context_digest": "cc3b84cefbd73baf138309fc83f6409a5435606013cd2779fc292bf806abe17f",
+        "evidence_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "policy_identity": "40f1aea54a8d197c5608cf3d06accddec2df157a50a805c2be38066f84485d40",
+        "decision_kind": "MAINTENANCE",
+        "receipt_master_sha": "eaf7ad05912f3f27f5decd5a7f49ff55d91ab04f",
+        "receipt_sha256": "d86dfdfb870e21ae5994563e1795ac57c91c0f6077cb4171f24c018ce5c27e4e",
+        "receipt_workflow_blob_sha": "65382ecd4c26230acf1c111f31494dfae1d34e65",
+        "receipt_pointer": {
+          "issue_number": 27,
+          "comment_id": 7669318763,
+          "receipt_sha256": "d86dfdfb870e21ae5994563e1795ac57c91c0f6077cb4171f24c018ce5c27e4e"
+        }
+      }
+    ]
+  },
+  "candidates": [
+    {
+      "schema_version": 1,
+      "candidate_id": "58c9fbe8a8ab7ae4b7237a8c548cb4653c2ea5818bf40bdb54b6b29f843987bf",
+      "revision": 1,
+      "type": "SOURCE_UPDATE",
+      "operation_kind": "SUPPRESS",
+      "target": "common",
+      "source_id": "anthropic-context-engineering",
+      "source_sha256": null,
+      "evidence": [],
+      "proposed": {
+        "verification_state": "STALE",
+        "last_attempt_at": "2026-12-13T00:00:00Z",
+        "last_error": "verified_changed"
+      },
+      "expected_record_digest": "5b3f5e659273d0aadc38db09dcf7b9c93548ae72e00b058535ded04b4927fe3c",
+      "dependencies": [],
+      "risk": "LOW",
+      "state": "MERGED",
+      "attempts": {
+        "extraction": 0,
+        "curation": 0,
+        "recovery": 0,
+        "revision": 0,
+        "evidence": 0
+      },
+      "curation_progress": {
+        "next_purpose": null,
+        "pending_operation": null,
+        "receipt_reservation_id": null
+      },
+      "provenance": {
+        "origin": "source-maintenance",
+        "source_snapshot": {
+          "sha256": null,
+          "chunk": null
+        },
+        "registry_sha256": "943188c7ce53a1cf2d9a7b5c579478ac61e8e983a5c57d623b6aa6fe08233dde",
+        "model_route": {
+          "provider": "maintenance",
+          "model": "offline-no-inference"
+        },
+        "parent_revision_digest": null,
+        "checked_at": "2026-12-13T00:00:00Z"
+      }
+    },
+    {
+      "schema_version": 1,
+      "candidate_id": "acd9bfc04941a7b1b3f2e15997b61e757f385a0a85158cd219090f6a0dfb2ffd",
+      "revision": 1,
+      "type": "SOURCE_UPDATE",
+      "operation_kind": "SUPPRESS",
+      "target": "common",
+      "source_id": "claude-always-on-agents",
+      "source_sha256": null,
+      "evidence": [],
+      "proposed": {
+        "verification_state": "STALE",
+        "last_attempt_at": "2026-12-13T00:00:00Z",
+        "last_error": "verified_changed"
+      },
+      "expected_record_digest": "4ebf1919ad0a3e91083d78ca462850469e3c9b94c53837e0152e8f59dd0248d7",
+      "dependencies": [],
+      "risk": "LOW",
+      "state": "MERGED",
+      "attempts": {
+        "extraction": 0,
+        "curation": 0,
+        "recovery": 0,
+        "revision": 0,
+        "evidence": 0
+      },
+      "curation_progress": {
+        "next_purpose": null,
+        "pending_operation": null,
+        "receipt_reservation_id": null
+      },
+      "provenance": {
+        "origin": "source-maintenance",
+        "source_snapshot": {
+          "sha256": null,
+          "chunk": null
+        },
+        "registry_sha256": "943188c7ce53a1cf2d9a7b5c579478ac61e8e983a5c57d623b6aa6fe08233dde",
+        "model_route": {
+          "provider": "maintenance",
+          "model": "offline-no-inference"
+        },
+        "parent_revision_digest": null,
+        "checked_at": "2026-12-13T00:00:00Z"
+      }
+    }
+  ],
+  "publication_evidence": {
+    "kind": "OWNER_MANUAL_PAGES",
+    "manifest_sha256": "b1744ca0951e013bf30a60a859be9bc5dae4304d0c9a6e946a0fe8c059ca8121",
+    "build_date": "2026-12-13",
+    "run_id": 49113660781,
+    "run_attempt": 1,
+    "health_run_id": 49113770514,
+    "health_run_attempt": 1,
+    "artifact_id": 16676067579,
+    "artifact_sha256": "e0a83fd127bfe48e2e6ffe247dda51cfd131233298489faafcb8e016ca52867b",
+    "pages_workflow_id": 431989275,
+    "health_workflow_id": 432380094
+  }
+}

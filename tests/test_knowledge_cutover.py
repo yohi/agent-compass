@@ -1512,6 +1512,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
             encoding="utf-8",
         )
         curate = text.split("  curate:", 1)[1]
+        checkout = curate.split("      - uses: actions/checkout@", 1)[1].split(
+            "      - uses: actions/setup-python@", 1,
+        )[0]
+        self.assertRegex(checkout, r"(?m)^\s+fetch-depth:\s*0$")
+        self.assertIn("persist-credentials: false", checkout)
         self.assertRegex(
             curate,
             r"(?m)^    permissions:\n"
