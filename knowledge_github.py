@@ -3506,6 +3506,43 @@ class GitHubPipelineEndpoint:
         )
         return details, (runs[-1] if runs else None)
 
+    @staticmethod
+    def _validate_pages_run_identity(
+        run, run_id, attempt, workflow_id, merge_sha, expected_event,
+        *, error_code, require_success=False,
+    ):
+        repository = run.get("repository") if isinstance(run, dict) else None
+        head_repository = run.get("head_repository") if isinstance(run, dict) else None
+        if type(run_id) is not int or run_id <= 0 \
+                or type(attempt) is not int or attempt <= 0 \
+                or type(workflow_id) is not int or workflow_id <= 0 \
+                or not isinstance(run, dict) \
+                or type(run.get("id")) is not int \
+                or run.get("id") != run_id \
+                or type(run.get("workflow_id")) is not int \
+                or run.get("workflow_id") != workflow_id \
+                or run.get("path") != ".github/workflows/pages.yml" \
+                or run.get("head_branch") != "master" \
+                or run.get("head_sha") != merge_sha \
+                or run.get("event") not in {"push", "workflow_dispatch"} \
+                or expected_event is not None \
+                and run.get("event") != expected_event \
+                or type(run.get("run_attempt")) is not int \
+                or run.get("run_attempt") != attempt \
+                or run.get("status") not in {
+                    "queued", "waiting", "requested", "pending",
+                    "in_progress", "completed",
+                } \
+                or not isinstance(repository, dict) \
+                or repository.get("full_name") != REPOSITORY \
+                or not isinstance(head_repository, dict) \
+                or head_repository.get("full_name") != REPOSITORY \
+                or require_success and (
+                    run.get("status") != "completed"
+                    or run.get("conclusion") != "success"
+                ):
+            raise ValueError(error_code)
+
     def _pages_run_status(
         self, merge_sha, run_id=None, expected_attempt=None,
         expected_event=None,
@@ -3540,26 +3577,13 @@ class GitHubPipelineEndpoint:
             if exc.status == 404 and expected_attempt is None:
                 return {"status": "NOT_FOUND", "run_id": run_id}
             raise
-        repository = run.get("repository")
-        head_repository = run.get("head_repository")
         attempt = run.get("run_attempt")
-        if type(run.get("id")) is not int or run.get("id") != run_id \
-                or type(run.get("workflow_id")) is not int \
-                or type(attempt) is not int or attempt <= 0 \
-                or expected_attempt is not None \
-                and attempt != expected_attempt \
-                or run.get("workflow_id") != details["workflow_id"] \
-                or run.get("path") != ".github/workflows/pages.yml" \
-                or run.get("head_branch") != "master" \
-                or run.get("head_sha") != merge_sha \
-                or run.get("event") not in {"push", "workflow_dispatch"} \
-                or expected_event is not None \
-                and run.get("event") != expected_event \
-                or not isinstance(repository, dict) \
-                or repository.get("full_name") != REPOSITORY \
-                or not isinstance(head_repository, dict) \
-                or head_repository.get("full_name") != REPOSITORY:
+        if expected_attempt is not None and attempt != expected_attempt:
             raise ValueError("github_pages_run_changed")
+        self._validate_pages_run_identity(
+            run, run_id, attempt, details["workflow_id"], merge_sha,
+            expected_event, error_code="github_pages_run_changed",
+        )
         self._parse_pages_created_at(run.get("created_at"))
         if run.get("status") not in {
             "queued", "waiting", "requested", "pending", "in_progress",
@@ -3596,6 +3620,7 @@ class GitHubPipelineEndpoint:
             "status": "SUCCESS",
             "run_id": run_id,
             "run_attempt": attempt,
+            "workflow_id": details["workflow_id"],
         }
 
     def _pages_dispatch_run_status(self, merge_sha, dispatch_attempt):
@@ -4000,26 +4025,19 @@ class GitHubPipelineEndpoint:
                     or not isinstance(head_repository, dict) \
                     or head_repository.get("id") != repository_id:
                 raise ValueError("github_publication_owner_identity")
-        if expected_event == "workflow_dispatch" and (
-                type(run_workflow_id) is not int
-                or run_workflow_id != pages_workflow["workflow_id"]
-                or run.get("path") != ".github/workflows/pages.yml"
-                or run.get("head_branch") != "master"
-                or run.get("head_sha") != merge_sha
-                or run.get("event") != expected_event
-                or run.get("run_attempt") != attempt
-                or run.get("status") != "completed"
-                or run.get("conclusion") != "success"
-                or not isinstance(run_repository, dict)
-                or run_repository.get("full_name") != REPOSITORY
-                or not isinstance(head_repository, dict)
-                or head_repository.get("full_name") != REPOSITORY):
+        workflow_id = pages.get("workflow_id")
+        if expected_event == "workflow_dispatch" \
+                and workflow_id != pages_workflow["workflow_id"]:
             raise ValueError("github_publication_run_changed")
+        self._validate_pages_run_identity(
+            run, run_id, attempt, workflow_id, merge_sha, expected_event,
+            error_code="github_publication_run_changed",
+            require_success=True,
+        )
         # The public build and deploy both enforce the same UTC day. Do not
         # infer a build date across midnight or from a later manual dispatch.
         build_date = self._parse_pages_created_at(run.get("created_at"))
-        if self._parse_pages_created_at(run.get("updated_at")) != build_date \
-                or run.get("head_sha") != merge_sha:
+        if self._parse_pages_created_at(run.get("updated_at")) != build_date:
             raise ValueError("github_publication_run_changed")
         name = f"pages-manifest-{run_id}-{attempt}"
         artifact_page = self._request(

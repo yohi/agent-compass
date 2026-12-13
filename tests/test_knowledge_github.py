@@ -110,6 +110,65 @@ def publication_batch_fixture(base, merge_sha):
     return batch_id, row, proof
 
 
+def historical_publication_artifact_fixture(owner_id):
+    manifest = json.dumps({
+        "schema_version": 1,
+        "base_url": "https://yohi.github.io/agent-compass/",
+        "registry_sha256": "9" * 64,
+        "files": {"api/v1/sources.json": {"bytes": 12, "sha256": "8" * 64}},
+    }).encode()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("manifest.json", manifest)
+    raw = buffer.getvalue()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    name = "pages-manifest-91-1"
+    repo = {
+        "id": 17, "full_name": knowledge_github.REPOSITORY,
+        "owner": {"id": owner_id, "login": "yohi", "type": "User"},
+    }
+    health_path = ".github/workflows/portal-health.yml"
+    artifact = {
+        "id": 93, "name": name, "size_in_bytes": len(raw),
+        "digest": digest, "expired": False,
+        "expires_at": "2026-12-20T13:11:14Z",
+        "workflow_run": {
+            "id": 91, "head_sha": "c" * 40, "head_branch": "master",
+            "repository_id": 17, "head_repository_id": 17,
+        },
+    }
+    return manifest, raw, digest, name, repo, health_path, artifact
+
+
+def historical_publication_api_responses(
+    prefix, repo, artifact, health_path, merge_sha, health,
+):
+    return {
+        prefix: repo,
+        f"{prefix}/actions/runs/91/artifacts?per_page=100": {
+            "total_count": 1, "artifacts": [artifact],
+        },
+        f"{prefix}/actions/workflows/pages.yml": {
+            "id": 50, "path": ".github/workflows/pages.yml",
+        },
+        f"{prefix}/actions/workflows/portal-health.yml": {
+            "id": 51, "path": health_path,
+        },
+        f"{prefix}/actions/workflows/51/runs?branch=master&head_sha={merge_sha}"
+        "&event=workflow_run&per_page=100": {
+            "total_count": 1, "workflow_runs": [health],
+        },
+    }
+
+
+def add_matching_publication_blobs(responses, prefix, merge_sha, master, health_path):
+    for path in (".github/workflows/pages.yml", health_path, "check_portal.py"):
+        for ref in (merge_sha, master):
+            responses[f"{prefix}/contents/{path}?ref={ref}"] = {
+                "type": "file", "path": path, "sha": "e" * 40,
+            }
+
+
 def _dispatch_pages_fixture(dispatch_response):
     base, merge_sha = "a" * 40, "c" * 40
     batch_id, row, proof = publication_batch_fixture(base, merge_sha)
@@ -3005,62 +3064,82 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             ["GET"],
         )
 
+    def _assert_refetched_pages_run_identity_changes_rejected(
+        self, endpoint, run, batch_id, merge_sha, verifier, expected_event,
+    ):
+        valid_run = dict(run)
+        wrong_event = (
+            "workflow_dispatch" if expected_event == "push" else "push"
+        )
+        invalid_runs = (
+            ("run_id", {"id": 90}),
+            ("workflow_id", {"workflow_id": 49}),
+            ("workflow_path", {"path": ".github/workflows/other.yml"}),
+            ("repository", {"repository": {"full_name": "attacker/repo"}}),
+            ("head_repository", {
+                "head_repository": {"full_name": "attacker/repo"},
+            }),
+            ("head_branch", {"head_branch": "feature"}),
+            ("head_sha", {"head_sha": "b" * 40}),
+            ("event", {"event": wrong_event}),
+            ("run_attempt", {"run_attempt": 2}),
+            ("status", {"status": "in_progress"}),
+            ("conclusion", {"conclusion": "failure"}),
+        )
+        for identity, changes in invalid_runs:
+            with self.subTest(identity=identity, expected_event=expected_event):
+                run.clear()
+                run.update(valid_run)
+                run.update(changes)
+                reason = (
+                    "github_publication_owner_identity"
+                    if expected_event == "workflow_dispatch"
+                    and identity in {"repository", "head_repository"}
+                    else "github_publication_run_changed"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, reason,
+                ):
+                    verifier(batch_id, merge_sha)
+        run.clear()
+        run.update(valid_run)
+
     def test_assisted_historical_publication_requires_exact_verified_artifact(self):
         import check_portal
 
         merge_sha, master = "c" * 40, "d" * 40
         batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
-        manifest = json.dumps({
-            "schema_version": 1,
-            "base_url": "https://yohi.github.io/agent-compass/",
-            "registry_sha256": "9" * 64,
-            "files": {"api/v1/sources.json": {"bytes": 12, "sha256": "8" * 64}},
-        }).encode()
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("manifest.json", manifest)
-        raw = buffer.getvalue()
-        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-        name = "pages-manifest-91-1"
-        repo = {
-            "id": 17, "full_name": knowledge_github.REPOSITORY,
-            "owner": {"id": 17, "login": "yohi", "type": "User"},
+        manifest, raw, digest, name, repo, health_path, artifact = (
+            historical_publication_artifact_fixture(owner_id=17)
+        )
+        run = {
+            "id": 91,
+            "workflow_id": 50,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "created_at": "2026-12-05T10:00:00Z",
+            "updated_at": "2026-12-05T10:01:00Z",
+            "event": "push",
+            "head_sha": merge_sha,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "repository": repo,
+            "head_repository": repo,
         }
-        run = {"id": 91, "created_at": "2026-12-05T10:00:00Z",
-               "updated_at": "2026-12-05T10:01:00Z", "event": "push",
-               "head_sha": merge_sha, "run_attempt": 1, "status": "completed",
-               "conclusion": "success", "repository": repo}
-        health_path = ".github/workflows/portal-health.yml"
         health = {"id": 92, "workflow_id": 51, "path": health_path,
                   "event": "workflow_run", "head_branch": "master", "head_sha": merge_sha,
                   "run_attempt": 1, "status": "completed", "conclusion": "success",
                   "created_at": "2026-12-05T10:02:00Z",
                   "repository": repo, "head_repository": repo}
-        artifact = {"id": 93, "name": name, "size_in_bytes": len(raw), "digest": digest,
-                    "expired": False, "expires_at": "2026-12-20T13:11:14Z",
-                    "workflow_run": {"id": 91, "head_sha": merge_sha,
-                        "head_branch": "master", "repository_id": 17, "head_repository_id": 17}}
+        artifact["workflow_run"]["head_sha"] = merge_sha
         prefix = "repos/" + knowledge_github.REPOSITORY
-        responses = {
-            f"{prefix}": repo,
-            f"{prefix}/actions/runs/91/artifacts?per_page=100": {
-                "total_count": 1, "artifacts": [artifact],
-            },
-            f"{prefix}/actions/workflows/pages.yml": {
-                "id": 50, "path": ".github/workflows/pages.yml",
-            },
-            f"{prefix}/actions/workflows/portal-health.yml": {"id": 51, "path": health_path},
-            f"{prefix}/actions/workflows/51/runs?branch=master&head_sha={merge_sha}"
-            "&event=workflow_run&per_page=100": {
-                "total_count": 1,
-                "workflow_runs": [{**health, "run_attempt": 1}],
-            },
-        }
-        for path in (".github/workflows/pages.yml", health_path, "check_portal.py"):
-            for ref in (merge_sha, master):
-                responses[f"{prefix}/contents/{path}?ref={ref}"] = {
-                    "type": "file", "path": path, "sha": "e" * 40,
-                }
+        responses = historical_publication_api_responses(
+            prefix, repo, artifact, health_path, merge_sha, health,
+        )
+        add_matching_publication_blobs(
+            responses, prefix, merge_sha, master, health_path,
+        )
         api = RecordingAPI(responses)
         endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
         endpoint.store = mock.Mock()
@@ -3069,6 +3148,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.current_ref = mock.Mock(return_value=master)
         endpoint._pages_run_status = mock.Mock(return_value={
             "status": "SUCCESS", "run_id": 91, "run_attempt": 1,
+            "workflow_id": 50,
         })
         endpoint.get_run = mock.Mock(side_effect={91: run, 92: health}.__getitem__)
         endpoint._download_manifest_archive = mock.Mock(return_value=raw)
@@ -3092,6 +3172,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "manifest_sha256": hashlib.sha256(manifest).hexdigest(),
             "build_date": "2026-12-05", "run_id": 91, "run_attempt": 1,
         })
+        self._assert_refetched_pages_run_identity_changes_rejected(
+            endpoint, run, batch_id, merge_sha,
+            endpoint.verify_assisted_publication, "push",
+        )
         # A successful health job for a different upstream attempt proves nothing.
         endpoint._log_fetcher.return_value = log.replace("run-id: 91", "run-id: 90")
         self.assertEqual(endpoint.verify_assisted_publication(batch_id, merge_sha),
@@ -3115,22 +3199,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         merge_sha, master = "c" * 40, "d" * 40
         batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
-        manifest = json.dumps({
-            "schema_version": 1,
-            "base_url": "https://yohi.github.io/agent-compass/",
-            "registry_sha256": "9" * 64,
-            "files": {"api/v1/sources.json": {"bytes": 12, "sha256": "8" * 64}},
-        }).encode()
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as archive:
-            archive.writestr("manifest.json", manifest)
-        raw = buffer.getvalue()
-        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-        name = "pages-manifest-91-1"
-        repo = {
-            "id": 17, "full_name": knowledge_github.REPOSITORY,
-            "owner": {"id": 5344985, "login": "yohi", "type": "User"},
-        }
+        manifest, raw, digest, name, repo, health_path, artifact = (
+            historical_publication_artifact_fixture(owner_id=5344985)
+        )
         run = {
             "id": 91, "workflow_id": 50,
             "path": ".github/workflows/pages.yml",
@@ -3143,7 +3214,6 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "actor": {"id": 5344985, "login": "yohi"},
             "triggering_actor": {"id": 5344985, "login": "yohi"},
         }
-        health_path = ".github/workflows/portal-health.yml"
         health = {
             "id": 92, "workflow_id": 51, "path": health_path,
             "event": "workflow_run", "head_branch": "master",
@@ -3153,50 +3223,29 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "updated_at": "2026-12-05T10:03:00Z",
             "repository": repo, "head_repository": repo,
         }
-        artifact = {
-            "id": 93, "name": name, "size_in_bytes": len(raw),
-            "digest": digest, "expired": False,
-            "expires_at": "2026-12-20T13:11:14Z",
-            "workflow_run": {
-                "id": 91, "head_sha": merge_sha, "head_branch": "master",
-                "repository_id": 17, "head_repository_id": 17,
-            },
-        }
+        artifact["workflow_run"]["head_sha"] = merge_sha
         prefix = "repos/" + knowledge_github.REPOSITORY
-        responses = {
-            prefix: repo,
-            f"{prefix}/actions/workflows/pages.yml": {
-                "id": 50, "path": ".github/workflows/pages.yml",
-            },
-            f"{prefix}/actions/runs/91/artifacts?per_page=100": {
-                "total_count": 1, "artifacts": [artifact],
-            },
-            f"{prefix}/actions/workflows/portal-health.yml": {
-                "id": 51, "path": health_path,
-            },
+        responses = historical_publication_api_responses(
+            prefix, repo, artifact, health_path, merge_sha, health,
+        )
+        responses[
             f"{prefix}/actions/workflows/50/runs?branch=master&head_sha={merge_sha}"
-            "&per_page=100&page=1&event=workflow_dispatch": {
-                "total_count": 1,
-                "workflow_runs": [{
-                    "id": 91, "workflow_id": 50,
-                    "path": ".github/workflows/pages.yml",
-                    "head_branch": "master", "head_sha": merge_sha,
-                    "event": "workflow_dispatch", "run_attempt": 1,
-                    "created_at": "2026-12-05T10:00:00Z",
-                    "status": "completed",
-                    "repository": repo, "head_repository": repo,
-                }],
-            },
-            f"{prefix}/actions/workflows/51/runs?branch=master&head_sha={merge_sha}"
-            "&event=workflow_run&per_page=100": {
-                "total_count": 1, "workflow_runs": [health],
-            },
+            "&per_page=100&page=1&event=workflow_dispatch"
+        ] = {
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 91, "workflow_id": 50,
+                "path": ".github/workflows/pages.yml",
+                "head_branch": "master", "head_sha": merge_sha,
+                "event": "workflow_dispatch", "run_attempt": 1,
+                "created_at": "2026-12-05T10:00:00Z",
+                "status": "completed",
+                "repository": repo, "head_repository": repo,
+            }],
         }
-        for path in (".github/workflows/pages.yml", health_path, "check_portal.py"):
-            for ref in (merge_sha, master):
-                responses[f"{prefix}/contents/{path}?ref={ref}"] = {
-                    "type": "file", "path": path, "sha": "e" * 40,
-                }
+        add_matching_publication_blobs(
+            responses, prefix, merge_sha, master, health_path,
+        )
         api = RecordingAPI(responses)
         endpoint = knowledge_github.GitHubPipelineEndpoint(api=api, env={})
         endpoint.store = mock.Mock()
@@ -3205,6 +3254,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.current_ref = mock.Mock(return_value=master)
         endpoint._pages_run_status = mock.Mock(return_value={
             "status": "SUCCESS", "run_id": 91, "run_attempt": 1,
+            "workflow_id": 50,
         })
         endpoint.get_run = mock.Mock(side_effect={91: run, 92: health}.__getitem__)
         endpoint._download_manifest_archive = mock.Mock(return_value=raw)
@@ -3235,6 +3285,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "artifact_id": 93, "artifact_sha256": hashlib.sha256(raw).hexdigest(),
             "pages_workflow_id": 50, "health_workflow_id": 51,
         })
+        self._assert_refetched_pages_run_identity_changes_rejected(
+            endpoint, run, batch_id, merge_sha,
+            endpoint.verify_historical_publication, "workflow_dispatch",
+        )
         run["actor"] = {"id": 999, "login": "yohi"}
         with self.assertRaisesRegex(ValueError, "github_publication_owner_identity"):
             endpoint.verify_historical_publication(batch_id, merge_sha)
@@ -3718,6 +3772,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "status": "SUCCESS",
             "run_id": run_id,
             "run_attempt": 2,
+            "workflow_id": workflow_id,
         })
         self.assertEqual(endpoint._pages_run_status(
             merge_sha, run_id=run_id,
@@ -3725,6 +3780,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "status": "SUCCESS",
             "run_id": run_id,
             "run_attempt": 2,
+            "workflow_id": workflow_id,
         })
 
         run["head_sha"] = "f" * 40
