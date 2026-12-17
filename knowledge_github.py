@@ -246,9 +246,6 @@ def _fit_handoff_payload(
                 continue
             groups.append(tuple(group))
             seen.update(group)
-        groups.extend(
-            (candidate_id,) for candidate_id in sorted(set(contexts) - seen)
-        )
     for group in groups:
         if not all(candidate_id in contexts for candidate_id in group) \
                 or len(fitted["candidate_contexts"]) + len(group) \
@@ -812,29 +809,39 @@ def build_providers(endpoint, *, env=None):
             if not isinstance(index, dict) or not isinstance(source_url, str):
                 continue
             target_id = proposed.get("target_id")
-            target_row = targets.get(target_id)
             registration_type = candidate.get("type")
-            expected_target = index.get("target")
-            if registration_type == "MODEL_LIFECYCLE_UPDATE":
-                expected_target = proposed.get("candidate_value")
+            candidate_value = proposed.get("candidate_value")
+            target_row = targets.get(target_id)
+            if registration_type == "SOURCE_REGISTER":
+                if not isinstance(target_row, dict) \
+                        or target_row.get("id") != target_id \
+                        or target_id != index.get("target") \
+                        or candidate.get("target") != index.get("target") \
+                        or proposed.get("target_name") != target_row.get("name"):
+                    continue
+            elif registration_type == "MODEL_REGISTER":
+                if target_row is not None \
+                        or not isinstance(candidate_value, str) \
+                        or compass.ID.fullmatch(candidate_value) is None \
+                        or target_id != candidate_value \
+                        or candidate.get("target") != index.get("target") \
+                        or proposed.get("target_name") != candidate_value \
+                        or not any(
+                            candidate_value.startswith(prefix)
+                            for prefix in index.get("model_prefixes", [])
+                        ):
+                    continue
+            elif registration_type == "MODEL_LIFECYCLE_UPDATE":
+                if not isinstance(target_row, dict) \
+                        or target_row.get("id") != target_id \
+                        or target_row.get("kind") != "model" \
+                        or target_id != candidate_value \
+                        or candidate.get("target") != candidate_value \
+                        or proposed.get("target_name") != target_row.get("name"):
+                    continue
             if registration_type in {
                 "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
-            } and (
-                not isinstance(target_row, dict)
-                or target_row.get("id") != target_id
-                or candidate.get("target") != expected_target
-                or (
-                    registration_type != "MODEL_LIFECYCLE_UPDATE"
-                    and target_id != index.get("target")
-                )
-                or (
-                    registration_type == "MODEL_LIFECYCLE_UPDATE"
-                    and target_row.get("kind") != "model"
-                )
-                or proposed.get("target_name") != target_row.get("name")
-            ):
-                continue
-            if is_saved:
+            }:
                 pair = (proposed.get("candidate_kind"), proposed.get("candidate_value"))
                 if not all(isinstance(value, str) for value in pair):
                     continue
@@ -847,6 +854,23 @@ def build_providers(endpoint, *, env=None):
                 if observed_candidates.get(index.get("id"), {}).get(
                     discovery.identity(*pair),
                 ) != list(pair):
+                    continue
+                if expected_kind == "model-mention":
+                    index_snapshot = source_snapshots.get(index.get("id"))
+                    index_text = index_snapshot.get("normalized_content") \
+                        if isinstance(index_snapshot, dict) else None
+                    if not any(
+                        pair[1].startswith(prefix)
+                        for prefix in index.get("model_prefixes", [])
+                    ) or not isinstance(index_text, str) \
+                            or not knowledge_domains.registration.literal_model(
+                                index_text, pair[1],
+                            ):
+                        continue
+                if source_url != index.get("url") \
+                        and observed_candidates.get(index.get("id"), {}).get(
+                            discovery.identity("link", source_url),
+                        ) != ["link", source_url]:
                     continue
             if source_url != index["url"] and (
                 discovery.candidate_url(source_url, index["url"], index) != source_url
@@ -5078,41 +5102,102 @@ def main(argv=None):
                 "candidate_contexts": selected_contexts,
             }
             handoff_groups = []
+            selected_candidate_ids = set(selected_contexts)
+            semantic_by_id = {}
+            for candidate_id, candidate in candidates.items():
+                try:
+                    checked = validate_candidate(candidate)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if checked.get("candidate_id") == candidate_id \
+                        and checked.get("operation_kind") == "SEMANTIC":
+                    semantic_by_id[candidate_id] = checked
+            invalid_component_ids = (
+                selected_candidate_ids - set(semantic_by_id)
+            )
+            relevant_ids = set(selected_candidate_ids)
+            relevant_keys = set()
+            changed = True
+            while changed:
+                changed = False
+                for candidate_id in tuple(relevant_ids):
+                    candidate = semantic_by_id.get(candidate_id)
+                    if not isinstance(candidate, dict):
+                        continue
+                    dependencies = candidate.get("dependencies")
+                    if isinstance(dependencies, list):
+                        for dependency in dependencies:
+                            if dependency in semantic_by_id \
+                                    and dependency not in relevant_ids:
+                                relevant_ids.add(dependency)
+                                changed = True
+                    try:
+                        record_key = knowledge_domains._record_key(candidate)
+                    except (KeyError, TypeError):
+                        record_key = None
+                    if record_key is not None and record_key not in relevant_keys:
+                        relevant_keys.add(record_key)
+                        changed = True
+                if relevant_keys:
+                    for candidate_id, candidate in semantic_by_id.items():
+                        try:
+                            record_key = knowledge_domains._record_key(candidate)
+                        except (KeyError, TypeError):
+                            continue
+                        if record_key in relevant_keys \
+                                and candidate_id not in relevant_ids:
+                            relevant_ids.add(candidate_id)
+                            changed = True
+            semantic_candidates = [
+                semantic_by_id[candidate_id]
+                for candidate_id in sorted(relevant_ids)
+                if candidate_id in semantic_by_id
+            ]
             try:
-                semantic_candidates = [
-                    candidate for candidate in candidates.values()
-                    if isinstance(candidate, dict)
-                    and candidate.get("operation_kind") == "SEMANTIC"
-                ]
                 components = knowledge_domains.dependency_groups(
                     semantic_candidates,
                     state.get("migration", {}).get("canonical_records", {}),
                 )
-                for component in components:
-                    ordered = knowledge_domains._ordered_group(component)
-                    group_ids = tuple(
-                        candidate["candidate_id"] for candidate in ordered
-                        if isinstance(candidate, dict)
-                        and isinstance(candidate.get("candidate_id"), str)
-                    )
-                    if group_ids and set(group_ids) & set(selected_contexts):
-                        handoff_groups.append(group_ids)
-                selected_group_order = {
-                    group: position
-                    for position, group in enumerate(
-                        getattr(endpoint, "_discovery_group_order", ()),
-                    )
-                }
-                handoff_groups.sort(key=lambda group: (
-                    selected_group_order.get(tuple(sorted(group)), len(selected_group_order)),
-                    tuple(sorted(group)),
-                ))
             except (KeyError, TypeError, ValueError):
-                # Fail closed for uncertain dependency structure: retain only
-                # a single atomic component rather than risk partial authority.
-                handoff_groups = [
-                    tuple(sorted(selected_contexts)),
-                ] if selected_contexts else []
+                # An uncertain dependency graph cannot be decomposed safely;
+                # do not turn its candidates into independent singletons.
+                components = []
+                invalid_component_ids.update(selected_candidate_ids)
+            for component in components:
+                component_ids = {
+                    candidate["candidate_id"] for candidate in component
+                    if isinstance(candidate, dict)
+                    and isinstance(candidate.get("candidate_id"), str)
+                }
+                if not component_ids & selected_candidate_ids:
+                    continue
+                try:
+                    ordered = knowledge_domains._ordered_group(component)
+                except (KeyError, TypeError, ValueError):
+                    invalid_component_ids.update(component_ids & selected_candidate_ids)
+                    continue
+                group_ids = tuple(
+                    candidate["candidate_id"] for candidate in ordered
+                    if isinstance(candidate, dict)
+                    and isinstance(candidate.get("candidate_id"), str)
+                )
+                if group_ids:
+                    if not set(group_ids) <= selected_candidate_ids:
+                        invalid_component_ids.update(
+                            set(group_ids) & selected_candidate_ids,
+                        )
+                        continue
+                    handoff_groups.append(group_ids)
+            selected_group_order = {
+                group: position
+                for position, group in enumerate(
+                    getattr(endpoint, "_discovery_group_order", ()),
+                )
+            }
+            handoff_groups.sort(key=lambda group: (
+                selected_group_order.get(tuple(sorted(group)), len(selected_group_order)),
+                tuple(sorted(group)),
+            ))
             operation = "maintenance_handoff_fit"
             payload = _fit_handoff_payload(
                 payload, expansion_contexts,
@@ -5128,7 +5213,14 @@ def main(argv=None):
                 )
                 result["handoff_holds"] = sorted(
                     invalid_contexts + [
-                        {"candidate_id": ident, "reason": "handoff_capacity"}
+                        {
+                            "candidate_id": ident,
+                            "reason": (
+                                "handoff_dependency_invalid"
+                                if ident in invalid_component_ids
+                                else "handoff_capacity"
+                            ),
+                        }
                         for ident in omitted
                     ],
                     key=lambda row: row["candidate_id"],

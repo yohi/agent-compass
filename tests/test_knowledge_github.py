@@ -1965,8 +1965,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         registered_model = knowledge_domains._registration_candidate(
             index=index, observation=observation, text=text,
             kind="MODEL_REGISTER", value="gpt-7",
-            target_id=seed["target"],
-            target_name=context["targets"][seed["target"]]["name"],
+            target_id="gpt-7",
+            target_name="gpt-7",
             source_id="discovered-model", source_url=linked_url,
             registry_digest="1" * 64,
         )
@@ -2037,6 +2037,328 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 candidate["evidence"],
             )
 
+    def test_discovery_materializes_and_resumes_generated_model_registration(self):
+        endpoint_type = self.require_endpoint()
+        context = make_shared_context()
+        index_id = "codex-harness"
+        index_url = context["sources"][index_id]["url"]
+        linked_url = index_url.rstrip("/") + "/gpt-7-guide"
+        text = (
+            "The official documentation identifies gpt-7 as an available "
+            "model and links to the official guide for current registration "
+            "details. Additional context verifies its model identity."
+        )
+        raw_html = (
+            "<html><body><p>The official documentation identifies gpt-7 "
+            "as an available model and links to the "
+            f"<a href=\"{linked_url}\">official guide</a> for current "
+            "registration details. Additional context verifies its model "
+            "identity.</p></body></html>"
+        )
+        index = {
+            "id": index_id,
+            "url": index_url,
+            "format": "html",
+            "publisher": context["sources"][index_id]["publisher"],
+            "target": "codex",
+            "prefixes": ["/"],
+            "model_prefixes": ["gpt-"],
+        }
+        context["candidate_contexts"] = {}
+        fetched = []
+
+        def fetch(source, _hosts):
+            fetched.append(source["url"])
+            return raw_html, "html", source["url"]
+
+        endpoint = endpoint_type(
+            api=RecordingAPI({}), env={}, source_fetcher=fetch,
+        )
+        providers = knowledge_github.build_providers(endpoint, env={})
+
+        def discover_once(resume_candidates=()):
+            with (
+                mock.patch.object(discovery, "load_indexes", return_value={
+                    index_id: index,
+                }),
+            ):
+                return providers["discover_candidates"](
+                    {"context": context}, "2026-12-05",
+                    resume_candidates=resume_candidates,
+                )
+
+        generated = discover_once()
+        by_type = {candidate["type"]: candidate for candidate in generated}
+        self.assertEqual(
+            set(by_type), {"SOURCE_REGISTER", "MODEL_REGISTER"},
+        )
+        source_candidate = by_type["SOURCE_REGISTER"]
+        model_candidate = by_type["MODEL_REGISTER"]
+        self.assertEqual(model_candidate["target"], "codex")
+        self.assertEqual(model_candidate["proposed"]["target_id"], "gpt-7")
+        self.assertEqual(model_candidate["proposed"]["target_name"], "gpt-7")
+        self.assertEqual(
+            model_candidate["dependencies"], [source_candidate["candidate_id"]],
+        )
+        self.assertEqual(
+            set(context["candidate_contexts"]),
+            {source_candidate["candidate_id"], model_candidate["candidate_id"]},
+        )
+        self.assertEqual(fetched, [index_url, linked_url])
+
+        saved = [json.loads(json.dumps(candidate)) for candidate in generated]
+        for candidate in saved:
+            candidate["state"] = "RECOVERABLE"
+            knowledge_github.validate_candidate(candidate)
+        saved_before = {
+            candidate["candidate_id"]: json.dumps(candidate, sort_keys=True)
+            for candidate in saved
+        }
+        context["candidate_contexts"].clear()
+        context.pop("source_snapshots", None)
+        context.pop("registration_snapshots", None)
+        fetched.clear()
+        resumed = discover_once([(1, candidate) for candidate in saved])
+
+        self.assertEqual(resumed, [])
+        self.assertEqual(fetched, [index_url, linked_url])
+        self.assertEqual(
+            set(context["candidate_contexts"]),
+            {candidate["candidate_id"] for candidate in saved},
+        )
+        for candidate in saved:
+            self.assertEqual(
+                json.dumps(candidate, sort_keys=True),
+                saved_before[candidate["candidate_id"]],
+            )
+            self.assertEqual(
+                context["candidate_contexts"][candidate["candidate_id"]][
+                    "verified_evidence"
+                ],
+                candidate["evidence"],
+            )
+
+    def test_saved_registration_requires_currently_observed_link(self):
+        endpoint_type = self.require_endpoint()
+        context = make_shared_context()
+        index_id = "codex-harness"
+        index_url = context["sources"][index_id]["url"]
+        unobserved_link = index_url.rstrip("/") + "/gpt-7-unseen"
+        text = (
+            "The official documentation confirms gpt-7 is now generally "
+            "available and provides current lifecycle evidence for this model."
+        )
+        context["targets"]["gpt-7"] = {
+            "id": "gpt-7", "kind": "model", "name": "GPT-7",
+            "lifecycle": {"status": "preview"},
+        }
+        index = {
+            "id": index_id,
+            "url": index_url,
+            "format": "text",
+            "publisher": context["sources"][index_id]["publisher"],
+            "target": "codex",
+            "prefixes": ["/"],
+            "model_prefixes": ["gpt-"],
+        }
+        observation = {
+            "id": index_id,
+            "normalized_content": text,
+            "complete": True,
+            "final_url": index_url,
+            "sha256": knowledge_github.compass.digest(text),
+            "checked_at": "2026-12-05T00:00:00Z",
+            "candidates": [("model-mention", "gpt-7")],
+        }
+        with mock.patch.object(discovery, "load_indexes", return_value={
+            index_id: index,
+        }):
+            generated = knowledge_domains.discover_candidates(
+                {index_id: index}, [observation], {
+                    "sources": context["sources"],
+                    "targets": context["targets"],
+                    "practices": context["practices"],
+                },
+            )
+        saved = next(
+            candidate for candidate in generated
+            if candidate["type"] == "MODEL_LIFECYCLE_UPDATE"
+        )
+        saved["state"] = "RECOVERABLE"
+        saved["proposed"]["source_url"] = unobserved_link
+        knowledge_github.validate_candidate(saved)
+        context["candidate_contexts"] = {}
+        fetched = []
+        endpoint = endpoint_type(
+            api=RecordingAPI({}), env={},
+            source_fetcher=lambda source, _hosts: (
+                fetched.append(source["url"]) or
+                (text, "text", source["url"])
+            ),
+        )
+        providers = knowledge_github.build_providers(endpoint, env={})
+        with (
+            mock.patch.object(discovery, "load_indexes", return_value={
+                index_id: index,
+            }),
+        ):
+            providers["discover_candidates"](
+                {"context": context}, "2026-12-05",
+                resume_candidates=[(1, saved)],
+            )
+
+        self.assertEqual(fetched, [index_url])
+        self.assertNotIn(saved["candidate_id"], context["candidate_contexts"])
+
+    def test_cli_handoff_isolates_invalid_component_from_independent_groups(self):
+        candidates = [
+            make_candidate(candidate_id=ident * 64)
+            for ident in ("a", "b", "c")
+        ]
+        candidate_a, invalid, candidate_c = candidates
+        invalid["dependencies"] = ["d" * 64]
+        incomplete_parent = make_candidate(candidate_id="d" * 64)
+        incomplete_child = make_candidate(
+            candidate_id="e" * 64,
+            dependencies=[incomplete_parent["candidate_id"]],
+        )
+        historical_cycle = make_candidate(candidate_id="f" * 64)
+        historical_cycle["dependencies"] = [historical_cycle["candidate_id"]]
+        state_candidates = candidates + [
+            incomplete_parent, incomplete_child, historical_cycle,
+        ]
+        shared = make_shared_context()
+        bindings = {}
+        for candidate in candidates + [incomplete_child]:
+            binding = make_context(candidate)
+            binding.update({
+                key: shared[key] for key in (
+                    "context_digest", "policy_identity", "master_sha",
+                    "workflow_blob_sha", "control_epoch",
+                )
+            })
+            binding["candidate_revision_digest"] = revision_digest(candidate)
+            binding["candidate_reobservation_digest"] = (
+                knowledge_pipeline._reobservation_digest(candidate)
+            )
+            source = binding["sources"][candidate["source_id"]]
+            snapshot = binding["source_snapshots"][candidate["source_id"]]
+            locator = candidate["evidence"][0]["locator"]
+            binding["source_context"] = [{
+                "source_id": candidate["source_id"],
+                "url": source["url"],
+                "publisher": source["publisher"],
+                "source_sha256": candidate["source_sha256"],
+                "complete": True,
+                "excerpt": snapshot["normalized_content"][
+                    locator["start"]:locator["end"]
+                ],
+                "preceding_context": "",
+                "following_context": "",
+                "excerpt_truncated": False,
+            }]
+            bindings[candidate["candidate_id"]] = binding
+
+        state = {"candidates": {
+            candidate["candidate_id"]: candidate for candidate in state_candidates
+        }}
+        runtime = {"run_id": 101, "run_attempt": 2}
+        endpoint = mock.Mock()
+        endpoint.root = None
+        endpoint._discovery_group_order = ()
+        endpoint.runtime_context.return_value = runtime
+        endpoint._pipeline_context = None
+        store = mock.Mock()
+        store.load.return_value = ("a" * 40, state)
+        pipeline_result = {"status": "MAINTENANCE_STAGED"}
+        environment = {
+            "KNOWLEDGE_PIPELINE_MODE": "assisted",
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "2",
+        }
+        output = io.StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary) / "checkout"
+            runner_temp = Path(temporary) / "runner-temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            environment["RUNNER_TEMP"] = str(runner_temp)
+            endpoint.root = checkout
+
+            def run_pipeline(*args, **kwargs):
+                endpoint._pipeline_context = {
+                    **shared, "candidate_contexts": bindings,
+                }
+                return pipeline_result
+
+            payload = {
+                "schema_version": 1,
+                "repository": knowledge_github.REPOSITORY,
+                "run_id": runtime["run_id"],
+                "run_attempt": runtime["run_attempt"],
+                **{key: shared[key] for key in (
+                    "master_sha", "workflow_blob_sha", "control_epoch",
+                    "context_digest", "policy_identity",
+                )},
+                "candidate_contexts": {
+                    candidate_a["candidate_id"]: bindings[
+                        candidate_a["candidate_id"]
+                    ],
+                    candidate_c["candidate_id"]: bindings[
+                        candidate_c["candidate_id"]
+                    ],
+                },
+            }
+            capacity = len(canonical(payload)) + 1
+            output_path = runner_temp / "agent-compass-knowledge-101-2.json"
+
+            with (
+                mock.patch.dict(os.environ, environment, clear=False),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint",
+                    return_value=endpoint,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_state, "GitStateBackend",
+                    return_value=store,
+                ),
+                mock.patch.object(
+                    knowledge_github, "build_providers", return_value={},
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline, "run",
+                    side_effect=run_pipeline,
+                ),
+                mock.patch.object(
+                    knowledge_github, "_HANDOFF_MAX_BYTES", capacity,
+                ),
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "maintenance"])
+
+            self.assertEqual(result, 0, output.getvalue())
+            restored = knowledge_github._read_candidate_handoff(
+                output_path, shared, runtime,
+            )
+
+        self.assertEqual(
+            set(restored),
+            {candidate_a["candidate_id"], candidate_c["candidate_id"]},
+        )
+        self.assertEqual(
+            set(pipeline_result["handoff_held_candidate_ids"]),
+            {invalid["candidate_id"], incomplete_child["candidate_id"]},
+        )
+        self.assertEqual(
+            {row["candidate_id"]: row["reason"]
+             for row in pipeline_result["handoff_holds"]},
+            {
+                invalid["candidate_id"]: "handoff_dependency_invalid",
+                incomplete_child["candidate_id"]: "handoff_dependency_invalid",
+            },
+        )
+
     def test_discovery_caches_failed_link_fetch_for_same_run(self):
         endpoint_type = self.require_endpoint()
         seed = make_candidate()
@@ -2044,7 +2366,11 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         index_id = seed["source_id"]
         index_url = context["sources"][index_id]["url"]
         linked_url = index_url.rstrip("/") + "/guide"
-        text = "Official docs identify gpt-7 and gpt-8 as separate models."
+        text = (
+            "Official documentation identifies gpt-7 and gpt-8 as separate "
+            "models and describes their supported registration and lifecycle "
+            "details for developers using these products."
+        )
         digest = knowledge_github.compass.digest(text)
         index = {
             "id": index_id, "url": index_url, "format": "text",
@@ -2061,8 +2387,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                     "sha256": digest, "checked_at": "2026-12-05T00:00:00Z",
                 },
                 text=text, kind="MODEL_REGISTER", value=model,
-                target_id=seed["target"],
-                target_name=context["targets"][seed["target"]]["name"],
+                target_id=model,
+                target_name=model,
                 source_id=f"discovered-{model}",
                 source_url=linked_url,
                 registry_digest="1" * 64,
@@ -2083,8 +2409,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint = endpoint_type(api=RecordingAPI({}), env={}, source_fetcher=fetch)
         providers = knowledge_github.build_providers(endpoint, env={})
         pairs = {
-            discovery.identity("model-mention", model): ("model-mention", model)
-            for model in ("gpt-7", "gpt-8")
+            discovery.identity("link", linked_url): ("link", linked_url),
+            **{
+                discovery.identity("model-mention", model): (
+                    "model-mention", model,
+                )
+                for model in ("gpt-7", "gpt-8")
+            },
         }
         with (
             mock.patch.object(discovery, "load_indexes", return_value={index_id: index}),
@@ -2730,6 +3061,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         runtime = {"run_id": 101, "run_attempt": 2}
         endpoint = mock.Mock()
         endpoint.root = None
+        endpoint._discovery_group_order = ()
         endpoint.runtime_context.return_value = runtime
         endpoint._pipeline_context = None
         store = mock.Mock()
