@@ -598,7 +598,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             run, pull, 123, branch, head,
         ))
 
-    def _existing_batch_fixture(self, existing_tree_sha=None, parents=None):
+    def _existing_batch_fixture(
+        self, existing_tree_sha=None, parents=None, *,
+        pull_number=72, existing_ref_error=False, create_batch=False,
+    ):
         endpoint_type = self.require_endpoint()
         base = "a" * 40
         batch_id = "c" * 64
@@ -625,10 +628,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "ref": "refs/heads/master",
                 "object": {"type": "commit", "sha": base},
             },
-            "repos/yohi/agent-compass/git/ref/heads/" + branch: {
-                "ref": "refs/heads/" + branch,
-                "object": {"type": "commit", "sha": commit_sha},
-            },
+            "repos/yohi/agent-compass/git/ref/heads/" + branch: (
+                knowledge_github.GitHubAPIError(404)
+                if existing_ref_error else {
+                    "ref": "refs/heads/" + branch,
+                    "object": {"type": "commit", "sha": commit_sha},
+                }
+            ),
             f"repos/yohi/agent-compass/git/commits/{base}": {
                 "sha": base,
                 "tree": {"sha": "b" * 40},
@@ -636,13 +642,36 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "repos/yohi/agent-compass/git/trees": {
                 "sha": tree_sha,
             },
-            f"repos/yohi/agent-compass/git/commits/{commit_sha}": {
+            (
+                "repos/yohi/agent-compass/git/commits"
+                if create_batch else
+                f"repos/yohi/agent-compass/git/commits/{commit_sha}"
+            ): {
                 "sha": commit_sha,
-                "tree": {"sha": existing_tree_sha},
-                "parents": parents,
+                "tree": {"sha": tree_sha if create_batch else existing_tree_sha},
+                "parents": (
+                    [{
+                        "sha": base,
+                        "url": (
+                            "https://api.github.com/repos/"
+                            f"yohi/agent-compass/git/commits/{base}"
+                        ),
+                        "html_url": (
+                            "https://github.com/yohi/agent-compass/"
+                            f"commit/{base}"
+                        ),
+                    }]
+                    if create_batch else parents
+                ),
             },
+            **({
+                "repos/yohi/agent-compass/git/refs": {
+                    "ref": "refs/heads/" + branch,
+                    "object": {"type": "commit", "sha": commit_sha},
+                },
+            } if create_batch else {}),
             "repos/yohi/agent-compass/pulls": {
-                "number": 72,
+                "number": pull_number,
                 "state": "open",
                 "draft": False,
                 "head": {
@@ -4900,67 +4929,12 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
     def test_create_batch_writes_only_allowlisted_commit_and_normal_pr(self):
         endpoint_type = self.require_endpoint()
-        base = "a" * 40
-        batch_id = "c" * 64
-        branch = f"knowledge-batches/{batch_id}"
-        tree_sha, commit_sha = "d" * 40, "e" * 40
-        files = {
-            "registry/sources.json": "[]\n",
-            f"adoptions/{batch_id}.json": "{}\n",
-        }
-        file_digests = {
-            path: hashlib.sha256(value.encode("utf-8")).hexdigest()
-            for path, value in files.items()
-        }
-        expected_tree = hashlib.sha256(canonical({
-            "base": base,
-            "files": file_digests,
-        })).hexdigest()
-        api = RecordingAPI({
-            "repos/yohi/agent-compass/git/ref/heads/master": {
-                "ref": "refs/heads/master",
-                "object": {"type": "commit", "sha": base},
-            },
-            "repos/yohi/agent-compass/git/ref/heads/" + branch: (
-                knowledge_github.GitHubAPIError(404)
-            ),
-            f"repos/yohi/agent-compass/git/commits/{base}": {
-                "sha": base,
-                "tree": {"sha": "b" * 40},
-            },
-            "repos/yohi/agent-compass/git/trees": {
-                "sha": tree_sha,
-            },
-            "repos/yohi/agent-compass/git/commits": {
-                "sha": commit_sha,
-                "tree": {"sha": tree_sha},
-                "parents": [{
-                    "sha": base,
-                    "url": f"https://api.github.com/repos/yohi/agent-compass/git/commits/{base}",
-                    "html_url": f"https://github.com/yohi/agent-compass/commit/{base}",
-                }],
-            },
-            "repos/yohi/agent-compass/git/refs": {
-                "ref": "refs/heads/" + branch,
-                "object": {"type": "commit", "sha": commit_sha},
-            },
-            "repos/yohi/agent-compass/pulls": {
-                "number": 71,
-                "state": "open",
-                "draft": False,
-                "head": {
-                    "ref": branch,
-                    "sha": commit_sha,
-                    "repo": {"full_name": "yohi/agent-compass"},
-                },
-                "base": {
-                    "ref": "master",
-                    "sha": base,
-                    "repo": {"full_name": "yohi/agent-compass"},
-                },
-            },
-        })
-        endpoint = endpoint_type(api=api, env={})
+        (
+            endpoint, api, batch_id, base, branch, files, expected_tree,
+            commit_sha,
+        ) = self._existing_batch_fixture(
+            pull_number=71, existing_ref_error=True, create_batch=True,
+        )
 
         result = endpoint.create_batch(
             batch_id, base, branch, files, expected_tree,
