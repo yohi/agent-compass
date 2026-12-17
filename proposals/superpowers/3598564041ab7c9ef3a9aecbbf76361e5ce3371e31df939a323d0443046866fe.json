@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 0,
+  "identity": "3598564041ab7c9ef3a9aecbbf76361e5ce3371e31df939a323d0443046866fe",
+  "model": "gemini-4-hydrogen",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 11334,
+        "chunk_normalized_line": 118,
+        "quote_length": 100,
+        "quote_sha256": "57ef105262aae1b199c7804074cf0659e852f1ff936cd4cb2f6c107dc25314c9"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "skills",
+        "en": "Keep SKILL.md files under 20,000 characters and place step-specific guidance in separate reference files read from disk when needed, because Claude Code truncates re-attached skills at 20,000 characters after compaction.",
+        "evidence": [
+          "superpowers"
+        ],
+        "ja": "Claude Codeはコンパクション後に再アタッチするスキルを20,000文字で切り捨てるため、SKILL.mdは20,000文字未満に保ち、手順固有のガイダンスは必要なときにディスクから読み込む別ファイル（references/）へ分離する。",
+        "local_eval": "not_verified",
+        "reason": "Superpowers v7.0.1 documents that Claude Code cuts off re-attached skills at 20,000 characters after compaction, causing trailing rules like loop limits to be lost unless moved into on-demand reference files.",
+        "scope": "Agent skills deployed in harnesses that truncate re-attached skill files after context compaction (such as Claude Code).",
+        "status": "candidate",
+        "target": "common"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 5323,
+        "chunk_normalized_line": 48,
+        "quote_length": 88,
+        "quote_sha256": "a897d7c9a9981c15db2916c919821fe1f906d9caed08248edd5a427bfa95c876"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "context",
+        "en": "Include consistent session bootstrap instructions on every prompt—including compaction and generation requests—rather than stripping them after the first turn, to preserve the prompt prefix and avoid invalidating LLM prompt caches.",
+        "evidence": [
+          "superpowers"
+        ],
+        "ja": "プロンプトのプレフィックスを維持しLLMのプロンプトキャッシュ無効化を防ぐため、初回ターン後にブートストラップ指示を削除せず、コンパクションや生成リクエストを含むすべてのプロンプトに一貫して含める。",
+        "local_eval": "not_verified",
+        "reason": "Superpowers v7.0.2 reports from Pi and OpenCode fixes that omitting the bootstrap on follow-up or compaction requests changes the prompt prefix and causes cache misses or full cache rewrites.",
+        "scope": "Agent harnesses and plugins using provider prompt caching across multi-turn sessions and compaction calls.",
+        "status": "candidate",
+        "target": "common"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 7805,
+        "chunk_normalized_line": 58,
+        "quote_length": 94,
+        "quote_sha256": "101c3c38ecc14de31417d235ed4c6a990ddc09727b407b243c5b27fb5ce56afe"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "skills",
+        "en": "Keep test scenarios, pressure-test prompts, and creation logs out of installed skill directories (for example under tests/ instead of beside SKILL.md) so agents do not discover and act on evaluation prompts mid-task.",
+        "evidence": [
+          "superpowers"
+        ],
+        "ja": "エージェントがタスク途中で評価用プロンプトを読み込んで誤作動するのを防ぐため、テストシナリオや作成ログはSKILL.mdと同じ配布用スキルディレクトリに置かず、tests/配下などに分離する。",
+        "local_eval": "not_verified",
+        "reason": "Superpowers v7.0.2 moved test prompts and creation logs out of skill directories into tests/ because files installed next to SKILL.md could be discovered by an agent during a real task.",
+        "scope": "Packaged skill directories and agent instruction bundles distributed to coding agents.",
+        "status": "candidate",
+        "target": "common"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "adbdd23cb95c43970e02d0a5099530a4b67d0440ac54740fb537deb4ccabda56",
+  "source_id": "superpowers",
+  "source_sha256": "b0cad507f1f96ade212b01e302e8250659fc2152998089249841d8e7eae3cdde",
+  "source_url": "https://github.com/obra/superpowers/releases"
+}
