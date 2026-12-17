@@ -692,6 +692,23 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             commit_sha,
         )
 
+    def _registration_index_observation(
+        self, seed, context, index_id, index_url, text,
+    ):
+        index = {
+            "id": index_id, "url": index_url, "format": "text",
+            "publisher": context["sources"][index_id]["publisher"],
+            "target": seed["target"], "prefixes": ["/"],
+            "model_prefixes": ["gpt"],
+        }
+        observation = {
+            "id": index_id, "normalized_content": text, "complete": True,
+            "final_url": index_url,
+            "sha256": knowledge_github.compass.digest(text),
+            "checked_at": "2026-12-05T00:00:00Z",
+        }
+        return index, observation
+
     def test_state_ref_reader_uses_exact_repository_ref(self):
         endpoint_type = self.require_endpoint()
         api = RecordingAPI({
@@ -1902,18 +1919,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         index_url = context["sources"][index_id]["url"]
         linked_url = index_url.rstrip("/") + "/guide"
         text = "The official docs list gpt-7 and link to this guide."
-        digest = knowledge_github.compass.digest(text)
-        index = {
-            "id": index_id, "url": index_url, "format": "text",
-            "publisher": context["sources"][index_id]["publisher"],
-            "target": seed["target"], "prefixes": ["/"],
-            "model_prefixes": ["gpt"],
-        }
-        observation = {
-            "id": index_id, "normalized_content": text, "complete": True,
-            "final_url": index_url, "sha256": digest,
-            "checked_at": "2026-12-05T00:00:00Z",
-        }
+        index, observation = self._registration_index_observation(
+            seed, context, index_id, index_url, text,
+        )
         parent = knowledge_domains._registration_candidate(
             index=index, observation=observation, text=text,
             kind="SOURCE_REGISTER", value=linked_url,
@@ -1971,18 +1979,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "This synthetic official documentation provides enough surrounding "
             "content to verify the exact excerpt and linked registration evidence."
         )
-        digest = knowledge_github.compass.digest(text)
-        index = {
-            "id": index_id, "url": index_url, "format": "text",
-            "publisher": context["sources"][index_id]["publisher"],
-            "target": seed["target"], "prefixes": ["/"],
-            "model_prefixes": ["gpt"],
-        }
-        observation = {
-            "id": index_id, "normalized_content": text, "complete": True,
-            "final_url": index_url, "sha256": digest,
-            "checked_at": "2026-12-05T00:00:00Z",
-        }
+        index, observation = self._registration_index_observation(
+            seed, context, index_id, index_url, text,
+        )
         parent = knowledge_domains._registration_candidate(
             index=index, observation=observation, text=text,
             kind="SOURCE_REGISTER", value=linked_url,
