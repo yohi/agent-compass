@@ -2115,8 +2115,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     Provider callback contracts (positional arguments in call order):
 
-    * ``discover_candidates(snapshot, today)`` returns candidate dictionaries;
-      the pipeline validates them before curation.
+    * ``discover_candidates(snapshot, today, *, resume_candidates=())`` returns
+      candidate dictionaries; ``resume_candidates`` is keyword-only and
+      defaults to an empty sequence of ``(priority, saved_candidate)`` pairs.
+      The pipeline validates discovered candidates before curation.
     * ``fetch_source(source_copy, today)`` returns fetched source material;
       the pipeline validates/normalizes it into observations and candidates.
     * ``maintain(candidate, observation, context, fenced_store,

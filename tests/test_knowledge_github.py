@@ -2239,12 +2239,23 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertNotIn(saved["candidate_id"], context["candidate_contexts"])
 
     def test_cli_handoff_isolates_invalid_component_from_independent_groups(self):
-        candidates = [
-            make_candidate(candidate_id=ident * 64)
-            for ident in ("a", "b", "c")
-        ]
-        candidate_a, invalid, candidate_c = candidates
+        candidate_a = make_candidate(
+            candidate_id="a" * 64,
+            kind="PRACTICE_UPDATE",
+            practice_id="BP-003",
+            expected_record_digest="8" * 64,
+        )
+        invalid = make_candidate(candidate_id="b" * 64)
+        candidate_c = make_candidate(candidate_id="c" * 64)
+        candidates = [candidate_a, invalid, candidate_c]
         invalid["dependencies"] = ["d" * 64]
+        terminal_same_record = make_candidate(
+            candidate_id="9" * 64,
+            kind="PRACTICE_UPDATE",
+            practice_id="BP-003",
+            expected_record_digest="7" * 64,
+        )
+        terminal_same_record["state"] = "MERGED"
         incomplete_parent = make_candidate(candidate_id="d" * 64)
         incomplete_child = make_candidate(
             candidate_id="e" * 64,
@@ -2252,7 +2263,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         )
         historical_cycle = make_candidate(candidate_id="f" * 64)
         historical_cycle["dependencies"] = [historical_cycle["candidate_id"]]
-        state_candidates = candidates + [
+        state_candidates = candidates + [terminal_same_record,
             incomplete_parent, incomplete_child, historical_cycle,
         ]
         shared = make_shared_context()
@@ -2770,6 +2781,71 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             )
             self.assertEqual(limited, pair)
             self.assertEqual(set(limited["candidate_contexts"]), {ident, second})
+
+    def test_normalize_handoff_groups_rejects_overlap_and_missing_ids(self):
+        contexts = {"a": {"value": 1}, "b": {"value": 2}, "c": {"value": 3}}
+
+        self.assertEqual(
+            knowledge_github._normalize_handoff_groups(None, contexts),
+            [("a",), ("b",), ("c",)],
+        )
+        self.assertEqual(
+            knowledge_github._normalize_handoff_groups(
+                [("a", "b"), ("b", "c"), ("missing",), ("c",)],
+                contexts,
+            ),
+            [("a", "b"), ("c",)],
+        )
+
+    def test_fit_groups_keeps_dependency_groups_whole(self):
+        contexts = {"a": {"value": "a"}, "b": {"value": "b"}}
+        fitted = {"candidate_contexts": {}}
+
+        result = knowledge_github._fit_groups(
+            fitted, contexts, [("a", "b")],
+        )
+
+        self.assertIs(result, fitted)
+        self.assertEqual(result["candidate_contexts"], contexts)
+
+    def test_expand_optional_snapshots_adds_only_fitting_entries(self):
+        fitted = {
+            "candidate_contexts": {
+                "a": {"source_snapshots": {}},
+            },
+        }
+        snapshots = {"a": {"optional": {"sha256": "a" * 64}}}
+
+        result = knowledge_github._expand_optional_snapshots(fitted, snapshots)
+
+        self.assertIs(result, fitted)
+        self.assertEqual(
+            result["candidate_contexts"]["a"]["source_snapshots"],
+            snapshots["a"],
+        )
+
+    def test_collect_resume_priorities_validates_and_keeps_best_priority(self):
+        saved = make_candidate(candidate_id="a" * 64)
+        later_revision = {**saved, "revision": 2}
+
+        valid_by_id, priority_by_id = knowledge_github._collect_resume_priorities(
+            [(2, saved), (1, later_revision), ("1", make_candidate()), (0, None)],
+        )
+
+        self.assertEqual(set(valid_by_id), {saved["candidate_id"]})
+        self.assertEqual(valid_by_id[saved["candidate_id"]]["revision"], 2)
+        self.assertEqual(priority_by_id, {saved["candidate_id"]: 1})
+
+    def test_rotate_groups_without_date_preserves_priority_order(self):
+        grouped = {
+            2: [(("c",), ["c"])],
+            0: [(("a",), ["a"]), (("b",), ["b"])],
+        }
+
+        self.assertEqual(
+            knowledge_github._rotate_groups(grouped, None),
+            [(("a",), ["a"]), (("b",), ["b"]), (("c",), ["c"])],
+        )
 
     def test_handoff_capacity_defers_incomplete_component_without_starving_independent(self):
         parent_id, child_id, independent_id = "a" * 64, "b" * 64, "c" * 64

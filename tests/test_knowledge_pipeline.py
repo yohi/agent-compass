@@ -3106,16 +3106,17 @@ class KnowledgePipelineTests(unittest.TestCase):
                 endpoint.runtime["master_sha"] = "c" * 40
                 endpoint.snapshot["context"]["master_sha"] = "c" * 40
                 fetched = []
-                side_effect = (
-                    recovery_result if isinstance(recovery_result, Exception)
-                    else recovery_result
+                recovery_patch = patch.object(
+                    knowledge_state,
+                    "recover_maintenance_receipt_for_candidate",
+                    **(
+                        {"side_effect": recovery_result}
+                        if isinstance(recovery_result, Exception)
+                        else {"return_value": recovery_result}
+                    ),
                 )
                 with (
-                    patch.object(
-                        knowledge_state,
-                        "recover_maintenance_receipt_for_candidate",
-                        side_effect=side_effect,
-                    ),
+                    recovery_patch as recovery_mock,
                     patch.object(
                         knowledge_domains, "select_revalidation",
                         return_value=[{"source_id": source_id}],
@@ -3136,6 +3137,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                     result["maintenance_recovery"][0]["statuses"], ["UNAVAILABLE"],
                 )
                 self.assertEqual(fetched, [source_id])
+                if isinstance(recovery_result, Exception):
+                    self.assertIs(recovery_mock.side_effect, recovery_result)
+                else:
+                    self.assertIs(recovery_mock.return_value, recovery_result)
 
     def test_changed_master_and_workflow_allow_reobservation_reaching_maintainer(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

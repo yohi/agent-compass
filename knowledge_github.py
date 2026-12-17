@@ -225,14 +225,7 @@ def _candidate_handoff_path(env, root):
     return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
 
 
-def _fit_handoff_payload(
-    payload, expansion_snapshots=None, *, candidate_groups=None,
-):
-    """Fit every mandatory binding before spending capacity on optional evidence."""
-    contexts = payload["candidate_contexts"]
-    fitted = {**payload, "candidate_contexts": {}}
-    if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
-        raise ValueError("handoff_size")
+def _normalize_handoff_groups(candidate_groups, contexts):
     groups = []
     seen = set()
     if candidate_groups is None:
@@ -241,11 +234,17 @@ def _fit_handoff_payload(
         for group in candidate_groups:
             if not isinstance(group, (list, tuple)) or not group \
                     or any(not isinstance(ident, str) for ident in group) \
+                    or not all(ident in contexts for ident in group) \
                     or len(set(group)) != len(group) \
                     or seen.intersection(group):
                 continue
             groups.append(tuple(group))
             seen.update(group)
+
+    return groups
+
+
+def _fit_groups(fitted, contexts, groups):
     for group in groups:
         if not all(candidate_id in contexts for candidate_id in group) \
                 or len(fitted["candidate_contexts"]) + len(group) \
@@ -261,6 +260,11 @@ def _fit_handoff_payload(
         if size > _HANDOFF_MAX_BYTES:
             for candidate_id in group:
                 fitted["candidate_contexts"].pop(candidate_id, None)
+
+    return fitted
+
+
+def _expand_optional_snapshots(fitted, expansion_snapshots):
     # Keep the optional pool out of the serialized envelope. Only selected
     # complete snapshots enter the existing map, without changing the schema.
     remaining = _HANDOFF_MAX_BYTES - (
@@ -292,7 +296,67 @@ def _fit_handoff_payload(
                 continue
             snapshots[source_id] = snapshot
             remaining -= cost
+
     return fitted
+
+
+def _fit_handoff_payload(
+    payload, expansion_snapshots=None, *, candidate_groups=None,
+):
+    """Fit every mandatory binding before spending capacity on optional evidence."""
+    contexts = payload["candidate_contexts"]
+    fitted = {**payload, "candidate_contexts": {}}
+    if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
+        raise ValueError("handoff_size")
+    groups = _normalize_handoff_groups(candidate_groups, contexts)
+    _fit_groups(fitted, contexts, groups)
+    _expand_optional_snapshots(fitted, expansion_snapshots)
+
+    return fitted
+
+
+def _collect_resume_priorities(resume_candidates):
+    valid_by_id = {}
+    priority_by_id = {}
+    for entry in resume_candidates if isinstance(resume_candidates, (list, tuple)) else ():
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            continue
+        priority, candidate = entry
+        if type(priority) is not int or priority not in {0, 1, 2}:
+            continue
+        try:
+            checked = validate_candidate(candidate)
+        except (KeyError, TypeError, ValueError):
+            continue
+        ident = checked.get("candidate_id")
+        if isinstance(ident, str):
+            valid_by_id[ident] = checked
+            priority_by_id[ident] = min(priority, priority_by_id.get(ident, priority))
+
+    return valid_by_id, priority_by_id
+
+
+def _rotate_groups(grouped, today):
+    classes = sorted(grouped)
+    if not classes:
+        return []
+    for priority in classes:
+        grouped[priority].sort(key=lambda row: row[0])
+    if today is None:
+        return [
+            group for priority in classes for group in grouped[priority]
+        ]
+
+    day = date.fromisoformat(today).toordinal()
+    phase = day % len(classes)
+    rotation = day // len(classes)
+    class_order = []
+    for offset in range(len(classes)):
+        priority = classes[(phase + offset) % len(classes)]
+        rows = grouped[priority]
+        start = rotation % len(rows)
+        class_order.extend(rows[start:] + rows[:start])
+    return class_order
 
 
 def _write_candidate_handoff(path, payload):
@@ -1454,22 +1518,9 @@ class GitHubPipelineEndpoint:
         """Select whole dependency components with bounded daily rotation."""
         if not isinstance(candidates, list) or type(limit) is not int or limit < 1:
             return []
-        valid_by_id = {}
-        priority_by_id = {}
-        for entry in resume_candidates if isinstance(resume_candidates, (list, tuple)) else ():
-            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-                continue
-            priority, candidate = entry
-            if type(priority) is not int or priority not in {0, 1, 2}:
-                continue
-            try:
-                checked = validate_candidate(candidate)
-            except (KeyError, TypeError, ValueError):
-                continue
-            ident = checked.get("candidate_id")
-            if isinstance(ident, str):
-                valid_by_id[ident] = checked
-                priority_by_id[ident] = min(priority, priority_by_id.get(ident, priority))
+        valid_by_id, priority_by_id = _collect_resume_priorities(
+            resume_candidates,
+        )
         for candidate in candidates:
             try:
                 checked = validate_candidate(candidate)
@@ -1500,25 +1551,7 @@ class GitHubPipelineEndpoint:
                 for candidate in ordered
             )
             grouped.setdefault(priority, []).append((key, ordered))
-        classes = sorted(grouped)
-        if not classes:
-            return []
-        for priority in classes:
-            grouped[priority].sort(key=lambda row: row[0])
-        class_order = []
-        if today is None:
-            class_order = [
-                group for priority in classes for group in grouped[priority]
-            ]
-        else:
-            day = date.fromisoformat(today).toordinal()
-            phase = day % len(classes)
-            rotation = day // len(classes)
-            for offset in range(len(classes)):
-                priority = classes[(phase + offset) % len(classes)]
-                rows = grouped[priority]
-                start = rotation % len(rows)
-                class_order.extend(rows[start:] + rows[:start])
+        class_order = _rotate_groups(grouped, today)
         selected = []
         for _key, ordered in class_order:
             if len(selected) + len(ordered) <= limit:
@@ -5117,6 +5150,10 @@ def main(argv=None):
             )
             relevant_ids = set(selected_candidate_ids)
             relevant_keys = set()
+            dependency_eligible_states = {
+                "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                "CURATED", "READY",
+            }
             changed = True
             while changed:
                 changed = False
@@ -5145,6 +5182,7 @@ def main(argv=None):
                         except (KeyError, TypeError):
                             continue
                         if record_key in relevant_keys \
+                                and candidate.get("state") in dependency_eligible_states \
                                 and candidate_id not in relevant_ids:
                             relevant_ids.add(candidate_id)
                             changed = True
