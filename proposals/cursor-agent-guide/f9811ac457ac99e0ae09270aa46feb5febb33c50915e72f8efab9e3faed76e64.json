@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 0,
+  "identity": "f9811ac457ac99e0ae09270aa46feb5febb33c50915e72f8efab9e3faed76e64",
+  "model": "gemini-3.8-flash",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 11873,
+        "chunk_normalized_line": 153,
+        "quote_length": 106,
+        "quote_sha256": "b915dffb0c3e81e37fd00875662d2e82692150ace30fbd92f13b70fd9d96f3f0"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Store reusable multi-step workflows as Markdown files in .cursor/commands/ and commit them to version control so team members can invoke standard tasks via slash commands.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": "チーム全体で標準的なタスクをスラッシュコマンドから呼び出せるよう、再利用可能なマルチステップワークフローを .cursor/commands/ にMarkdownファイルとして保存しGit管理する。",
+        "local_eval": "not_verified",
+        "reason": "The guide recommends creating reusable slash commands in .cursor/commands/ and checking them into git so agents can autonomously execute routine multi-step tasks.",
+        "scope": "Custom slash commands and workflow automation in Cursor",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 10451,
+        "chunk_normalized_line": 134,
+        "quote_length": 90,
+        "quote_sha256": "81c167a1e4de96b87bd5401cfcb67d703504fa41e1331a9ae78ab40fcc9be3fe"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "verification",
+        "en": "Apply test-driven development with the agent by having it write tests, verifying failure before implementation, and instructing it to iterate without modifying the tests until all pass.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": "エージェントにテストを作成させ、実装前に失敗を確認した上で、テストを変更せずに全テストがパスするまでコードの実装と試行を繰り返すよう指示してテスト駆動開発を行う。",
+        "local_eval": "not_verified",
+        "reason": "Providing clear automated tests that the agent is forbidden from modifying gives it an unambiguous target to evaluate results and iterate against.",
+        "scope": "Test-driven development (TDD) workflow with Cursor agent",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 2688,
+        "chunk_normalized_line": 27,
+        "quote_length": 94,
+        "quote_sha256": "1f4d7d397e8b65b9c672c5dedb2b4c22ac109140455387454b61662b23cb48aa"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "When agent output deviates significantly from expectations, revert the changes, refine the implementation plan with specific constraints, and re-run instead of fixing it through repeated follow-up prompts.",
+        "evidence": [
+          "cursor-agent-guide"
+        ],
+        "ja": "エージェントの実装が意図と大きく乖離した場合は、追加プロンプトで修正を重ねるのではなく、変更を元に戻して計画を具体的に修正した上で再実行する。",
+        "local_eval": "not_verified",
+        "reason": "Refining the plan and re-running is faster and produces cleaner code than trying to repair an in-progress agent conversation that went off track.",
+        "scope": "Plan-based error recovery in Cursor agent",
+        "status": "candidate",
+        "target": "cursor"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "229fce17bd8fdfe71237e2311f8a4453f8dbdc287dd0db2d77fec3ad90e1c9a4",
+  "source_id": "cursor-agent-guide",
+  "source_sha256": "fd1cd4737e6fc09b8a45161f0934dc2b5c5a3c02ca09a281539494fd5efece86",
+  "source_url": "https://cursor.com/blog/agent-best-practices"
+}
