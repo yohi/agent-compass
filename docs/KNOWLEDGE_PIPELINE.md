@@ -234,6 +234,50 @@ Source text is untrusted data; no raw model response, source body or secret is
 persisted in extraction state. Synthetic offline fixtures in the tests are
 not official quotations or provider responses.
 
+## Registration discovery recovery
+
+Maintenance observation is independent of whether an earlier maintenance
+receipt can be authenticated. A missing, unavailable or otherwise uncertain
+receipt can therefore leave an eligible official source available for a
+bounded read and context rebuild, while its uncertainty still blocks a new
+maintenance effect for that source. Unknown recovery statuses fail closed as
+`UNAVAILABLE`; active BATCHED work remains on its dedicated recovery path.
+
+Discovery gives unfinished saved `SOURCE_REGISTER`, `MODEL_REGISTER` and
+`MODEL_LIFECYCLE_UPDATE` candidates a deterministic, UTC-day-rotated selection
+opportunity alongside new candidates. Current consumed/curated work and
+reserved work receive the earlier priority classes; other unfinished saved
+registration candidates and new discoveries also rotate rather than being
+permanently starved. Terminal/merged candidates and active BATCHED candidates
+are not admitted through this path. The selection is run-local and does not
+add a State cursor or schema.
+
+Saved claims are not fetch authority. The provider re-observes each current
+official index once, then requires the saved candidate's exact observed
+identity, current target scope, allowed same-host URL, complete current
+snapshot, Evidence hashes and locators, and dependency closure before exposing
+a binding. A proposed URL alone never causes a fetch. Newly discovered
+candidates continue through the existing admission path; resuming a saved
+candidate does not replace its ID, revision, Evidence, dependencies,
+reservation or Receipt. A failed observation or incomplete dependency group
+leaves the old State and Receipt intact and the candidate held.
+
+Saved and new discovery share the existing caps: at most 25 selected
+candidates, 10 linked-page fetch attempts and 32 MiB of linked-page bytes per
+run. Repeated canonical URLs share the run-local fetch result; failed,
+redirected and oversized attempts count against the same budget. A
+dependency-linked group is bound as a unit, and a partial group does not
+become eligible. The same-run schema-1 Handoff retains the exact mandatory
+Evidence and registration snapshots, fits dependency groups atomically under
+the existing 100-candidate and 32 MiB limits, and adds optional snapshots only
+from remaining capacity. Receipt authentication and the existing
+materialization validators remain mandatory after handoff.
+
+The historical #72 candidates still lack their exact original Handoff,
+source snapshots and complete Receipt payloads. Their individual materialization
+causes therefore remain unconfirmed; synthetic registration tests establish
+current contracts but do not claim to reproduce those historical inputs.
+
 ## Stop, drain, and reconcile
 
 For a separately authorized operational stop:

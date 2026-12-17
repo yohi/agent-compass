@@ -636,6 +636,25 @@ class KnowledgeBatchPlanningTests(unittest.TestCase):
         )
         self.assertEqual(len(plan["omitted_components"]), 1)
 
+    def test_materialization_reason_allowlist_never_leaks_exception_text(self):
+        candidate, context = batch_fixture(1)
+        marker = "untrusted-url-and-secret-marker"
+
+        for error in (
+            ValueError(marker), TypeError(marker), KeyError(marker),
+        ):
+            with self.subTest(error=type(error).__name__), patch.object(
+                knowledge_batch, "_materialize_component", side_effect=error,
+            ):
+                plan = knowledge_batch.plan_batch(candidate, context)
+
+            self.assertEqual(plan["status"], "NO_ELIGIBLE_COMPONENTS")
+            self.assertEqual(
+                plan["omission_reasons"][0]["reason"],
+                "component_materialization_rejected",
+            )
+            self.assertNotIn(marker, json.dumps(plan))
+
     def test_mixed_independent_components_validate_component_wise(self):
         practice_candidates, practice_context = batch_fixture(1)
         practice = practice_candidates[0]

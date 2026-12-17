@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 import hashlib
 import io
 import json
@@ -225,22 +225,45 @@ def _candidate_handoff_path(env, root):
     return temporary / f"agent-compass-knowledge-{run_id}-{run_attempt}.json"
 
 
-def _fit_handoff_payload(payload, expansion_snapshots=None):
+def _fit_handoff_payload(
+    payload, expansion_snapshots=None, *, candidate_groups=None,
+):
     """Fit every mandatory binding before spending capacity on optional evidence."""
     contexts = payload["candidate_contexts"]
     fitted = {**payload, "candidate_contexts": {}}
     if len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1 > _HANDOFF_MAX_BYTES:
         raise ValueError("handoff_size")
-    for candidate_id in sorted(contexts):
-        if len(fitted["candidate_contexts"]) >= _HANDOFF_MAX_CANDIDATES:
-            break
-        fitted["candidate_contexts"][candidate_id] = contexts[candidate_id]
+    groups = []
+    seen = set()
+    if candidate_groups is None:
+        groups = [(candidate_id,) for candidate_id in sorted(contexts)]
+    else:
+        for group in candidate_groups:
+            if not isinstance(group, (list, tuple)) or not group \
+                    or any(not isinstance(ident, str) for ident in group) \
+                    or len(set(group)) != len(group) \
+                    or seen.intersection(group):
+                continue
+            groups.append(tuple(group))
+            seen.update(group)
+        groups.extend(
+            (candidate_id,) for candidate_id in sorted(set(contexts) - seen)
+        )
+    for group in groups:
+        if not all(candidate_id in contexts for candidate_id in group) \
+                or len(fitted["candidate_contexts"]) + len(group) \
+                > _HANDOFF_MAX_CANDIDATES:
+            continue
+        fitted["candidate_contexts"].update({
+            candidate_id: contexts[candidate_id] for candidate_id in group
+        })
         try:
             size = len(canonical(fitted, max_text_chars=compass.MAX_BYTES)) + 1
         except (TypeError, ValueError, UnicodeError):
             size = _HANDOFF_MAX_BYTES + 1
         if size > _HANDOFF_MAX_BYTES:
-            del fitted["candidate_contexts"][candidate_id]
+            for candidate_id in group:
+                fitted["candidate_contexts"].pop(candidate_id, None)
     # Keep the optional pool out of the serialized envelope. Only selected
     # complete snapshots enter the existing map, without changing the schema.
     remaining = _HANDOFF_MAX_BYTES - (
@@ -586,7 +609,7 @@ def build_providers(endpoint, *, env=None):
         except (TypeError, ValueError):
             extractor = None
 
-    def discover_candidates(snapshot, today):
+    def discover_candidates(snapshot, today, *, resume_candidates=()):
         if not isinstance(snapshot, dict) \
                 or not isinstance(snapshot.get("context"), dict):
             return []
@@ -604,8 +627,39 @@ def build_providers(endpoint, *, env=None):
         }
         observations = []
         observed_candidates = {}
-        source_snapshots = context.setdefault("source_snapshots", {})
-        registration_snapshots = context.setdefault("registration_snapshots", {})
+        source_snapshots = deepcopy(context.get("source_snapshots", {}))
+        registration_snapshots = deepcopy(context.get("registration_snapshots", {}))
+        if not isinstance(source_snapshots, dict):
+            source_snapshots = {}
+        if not isinstance(registration_snapshots, dict):
+            registration_snapshots = {}
+        resume_by_id = {}
+        resume_priorities = []
+        for entry in resume_candidates if isinstance(
+            resume_candidates, (list, tuple),
+        ) else ():
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            priority, saved_candidate = entry
+            if type(priority) is not int or priority not in {0, 1, 2}:
+                continue
+            try:
+                checked = validate_candidate(saved_candidate)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if checked.get("type") not in {
+                "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+            } or checked.get("state") not in {
+                "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                "CURATED", "READY",
+            }:
+                continue
+            ident = checked.get("candidate_id")
+            if not isinstance(ident, str) or ident in resume_by_id:
+                continue
+            saved_copy = deepcopy(checked)
+            resume_by_id[ident] = saved_copy
+            resume_priorities.append((priority, saved_copy))
         for index_id, index in sorted(indexes.items()):
             host = urlsplit(index["url"]).hostname
             try:
@@ -613,11 +667,19 @@ def build_providers(endpoint, *, env=None):
                 if final_url != index["url"]:
                     continue
                 content = compass.normalize(raw, fmt)
-                pairs = discovery.extract(
-                    raw, fmt, index["url"], index, known_urls,
-                )
+                all_pairs = discovery.extract(raw, fmt, index["url"], index, set())
+                pairs = {
+                    ident: pair for ident, pair in all_pairs.items()
+                    if not (
+                        pair[0] == "link"
+                        and pair[1].rstrip("/") in known_urls
+                    )
+                }
                 normalized_pairs = sorted(
                     set(pairs.values()), key=lambda pair: (pair[0], pair[1]),
+                )
+                normalized_all_pairs = sorted(
+                    set(all_pairs.values()), key=lambda pair: (pair[0], pair[1]),
                 )
                 source_hash = compass.digest(content)
             except Exception:
@@ -644,11 +706,24 @@ def build_providers(endpoint, *, env=None):
             })
             observed_candidates[index_id] = {
                 discovery.identity(kind, value): [kind, value]
-                for kind, value in normalized_pairs
+                for kind, value in normalized_all_pairs
             }
 
         context["discovery_indexes"] = deepcopy(indexes)
         context["observed_candidates"] = observed_candidates
+        candidate_contexts = context.get("candidate_contexts")
+        if not isinstance(candidate_contexts, dict):
+            candidate_contexts = {}
+            context["candidate_contexts"] = candidate_contexts
+        for entry in resume_candidates if isinstance(
+            resume_candidates, (list, tuple),
+        ) else ():
+            saved_candidate = entry[1] if isinstance(entry, (list, tuple)) \
+                and len(entry) == 2 else None
+            ident = saved_candidate.get("candidate_id") \
+                if isinstance(saved_candidate, dict) else None
+            if isinstance(ident, str):
+                candidate_contexts.pop(ident, None)
         canonical_registry = {
             "sources": sources,
             "targets": targets,
@@ -664,31 +739,147 @@ def build_providers(endpoint, *, env=None):
         selected = []
         page_fetches = 0
         page_bytes = 0
+        failed_link_urls = set()
         admitted_candidate_ids = set()
+        candidates_by_id = {
+            candidate["candidate_id"]: candidate
+            for candidate in candidates if isinstance(candidate, dict)
+            and isinstance(candidate.get("candidate_id"), str)
+        }
+        candidates_by_id.update({
+            ident: candidate for ident, candidate in resume_by_id.items()
+        })
         selected_candidates = endpoint._select_dependency_closed_candidates(
-            candidates, knowledge_batch.MAX_BATCH_CANDIDATES,
+            list(candidates_by_id.values()),
+            knowledge_batch.MAX_BATCH_CANDIDATES,
+            today=today,
+            resume_candidates=resume_priorities,
         )
+        selected_by_id = {
+            candidate["candidate_id"]: candidate
+            for candidate in selected_candidates
+            if isinstance(candidate, dict)
+            and isinstance(candidate.get("candidate_id"), str)
+        }
+        group_members = {}
+        selected_positions = {
+            ident: position for position, ident in enumerate(selected_by_id)
+        }
+        try:
+            components = knowledge_domains.dependency_groups(
+                selected_candidates, {},
+            )
+        except (TypeError, ValueError):
+            return []
+        for component in components:
+            try:
+                ordered_component = knowledge_domains._ordered_group(component)
+            except (TypeError, ValueError):
+                continue
+            member_ids = {
+                candidate["candidate_id"] for candidate in ordered_component
+                if isinstance(candidate, dict)
+                and isinstance(candidate.get("candidate_id"), str)
+            }
+            if member_ids:
+                group_members[tuple(sorted(member_ids))] = member_ids
+        ordered_group_ids = sorted(
+            group_members,
+            key=lambda group: min(selected_positions.get(ident, 0) for ident in group),
+        )
+        endpoint._discovery_group_order = tuple(ordered_group_ids)
+        restored_ids = set()
+        verified_bindings = {}
+        selected_candidate_ids = set(selected_by_id)
+        for ident in selected_candidate_ids:
+            candidate_contexts.pop(ident, None)
         for candidate in selected_candidates:
             try:
                 candidate = validate_candidate(candidate)
             except (KeyError, TypeError, ValueError):
                 continue
-            if not set(candidate["dependencies"]) <= admitted_candidate_ids:
+            ident = candidate["candidate_id"]
+            saved_candidate = resume_by_id.get(ident)
+            is_saved = saved_candidate is not None
+            if not is_saved:
+                candidate = deepcopy(candidate)
+            prior_bound_ids = admitted_candidate_ids | restored_ids
+            if not set(candidate["dependencies"]) <= prior_bound_ids:
                 continue
             proposed = candidate.get("proposed", {})
             index = indexes.get(proposed.get("index"))
             source_url = proposed.get("source_url")
             if not isinstance(index, dict) or not isinstance(source_url, str):
                 continue
+            target_id = proposed.get("target_id")
+            target_row = targets.get(target_id)
+            registration_type = candidate.get("type")
+            expected_target = index.get("target")
+            if registration_type == "MODEL_LIFECYCLE_UPDATE":
+                expected_target = proposed.get("candidate_value")
+            if registration_type in {
+                "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+            } and (
+                not isinstance(target_row, dict)
+                or target_row.get("id") != target_id
+                or candidate.get("target") != expected_target
+                or (
+                    registration_type != "MODEL_LIFECYCLE_UPDATE"
+                    and target_id != index.get("target")
+                )
+                or (
+                    registration_type == "MODEL_LIFECYCLE_UPDATE"
+                    and target_row.get("kind") != "model"
+                )
+                or proposed.get("target_name") != target_row.get("name")
+            ):
+                continue
+            if is_saved:
+                pair = (proposed.get("candidate_kind"), proposed.get("candidate_value"))
+                if not all(isinstance(value, str) for value in pair):
+                    continue
+                expected_kind = (
+                    "link" if candidate["type"] == "SOURCE_REGISTER"
+                    else "model-mention"
+                )
+                if pair[0] != expected_kind:
+                    continue
+                if observed_candidates.get(index.get("id"), {}).get(
+                    discovery.identity(*pair),
+                ) != list(pair):
+                    continue
             if source_url != index["url"] and (
                 discovery.candidate_url(source_url, index["url"], index) != source_url
                 or urlsplit(source_url).hostname
                 != urlsplit(index["url"]).hostname
             ):
                 continue
+            proposed_source_id = proposed.get("source_id")
+            if isinstance(proposed_source_id, str) \
+                    and proposed_source_id != candidate.get("source_id"):
+                registered_source = sources.get(proposed_source_id)
+                if isinstance(registered_source, dict) \
+                        and (
+                            registered_source.get("id") != proposed_source_id
+                            or registered_source.get("url") != source_url
+                            or registered_source.get("target") != target_id
+                        ):
+                    continue
+                if any(
+                    isinstance(row, dict)
+                    and isinstance(row.get("url"), str)
+                    and row.get("url", "").rstrip("/") == source_url.rstrip("/")
+                    and (
+                        row.get("id") != proposed_source_id
+                        or row.get("target") != target_id
+                    )
+                    for row in sources.values()
+                ):
+                    continue
             if source_url != index["url"] \
                     and source_url not in registration_snapshots:
-                if page_fetches >= 10:
+                if page_fetches >= 10 or page_bytes >= 32 * 1024 * 1024 \
+                        or source_url in failed_link_urls:
                     continue
                 page_host = urlsplit(source_url).hostname
                 page_fetches += 1
@@ -697,13 +888,24 @@ def build_providers(endpoint, *, env=None):
                         {"url": source_url, "format": index["format"]},
                         {page_host},
                     )
+                    raw_size = (
+                        len(raw.encode("utf-8")) if isinstance(raw, str)
+                        else len(raw) if isinstance(raw, bytes)
+                        else None
+                    )
+                    if raw_size is None:
+                        failed_link_urls.add(source_url)
+                        continue
+                    page_bytes += raw_size
+                    if page_bytes > 32 * 1024 * 1024:
+                        failed_link_urls.add(source_url)
+                        continue
                     if final_url != source_url:
+                        failed_link_urls.add(source_url)
                         continue
                     linked_content = compass.normalize(raw, fmt)
                 except Exception:
-                    continue
-                page_bytes += len(linked_content.encode("utf-8"))
-                if page_bytes > 32 * 1024 * 1024:
+                    failed_link_urls.add(source_url)
                     continue
                 registration_snapshots[source_url] = {
                     "final_url": source_url,
@@ -717,38 +919,34 @@ def build_providers(endpoint, *, env=None):
             linked_snapshot = registration_snapshots.get(source_url)
             if not isinstance(linked_snapshot, dict):
                 continue
-            candidate = deepcopy(candidate)
-            proposed_source_id = proposed.get("source_id")
             if isinstance(proposed_source_id, str) \
                     and proposed_source_id != candidate.get("source_id"):
-                registered_source = sources.get(proposed_source_id)
-                if isinstance(registered_source, dict) \
-                        and registered_source.get("url") != source_url:
-                    continue
                 content = linked_snapshot.get("normalized_content")
                 if not isinstance(content, str) or len(content) < 8:
                     continue
-                end = min(len(content), 1500)
-                additional_evidence = {
-                    "source_id": proposed_source_id,
-                    "source_sha256": linked_snapshot["sha256"],
-                    "locator": {
-                        "unit": "unicode-codepoint",
-                        "start": 0,
-                        "end": end,
-                        "excerpt_sha256": compass.digest(content[:end]),
-                    },
-                }
-                if not any(
-                    item.get("source_id") == proposed_source_id
-                    for item in candidate["evidence"]
-                    if isinstance(item, dict)
-                ):
-                    candidate["evidence"].append(additional_evidence)
-                try:
-                    candidate = validate_candidate(candidate)
-                except (KeyError, TypeError, ValueError):
-                    continue
+                if not is_saved:
+                    end = min(len(content), 1500)
+                    additional_evidence = {
+                        "source_id": proposed_source_id,
+                        "source_sha256": linked_snapshot["sha256"],
+                        "locator": {
+                            "unit": "unicode-codepoint",
+                            "start": 0,
+                            "end": end,
+                            "excerpt_sha256": compass.digest(content[:end]),
+                        },
+                    }
+                    if not any(
+                        item.get("source_id") == proposed_source_id
+                        for item in candidate["evidence"]
+                        if isinstance(item, dict)
+                    ):
+                        candidate = deepcopy(candidate)
+                        candidate["evidence"].append(additional_evidence)
+                    try:
+                        candidate = validate_candidate(candidate)
+                    except (KeyError, TypeError, ValueError):
+                        continue
                 source_snapshots[proposed_source_id] = linked_snapshot
 
             evidence = deepcopy(candidate["evidence"])
@@ -822,7 +1020,7 @@ def build_providers(endpoint, *, env=None):
             if not evidence_context_valid or not source_context:
                 continue
 
-            if candidate["state"] == "DISCOVERED":
+            if candidate["state"] == "DISCOVERED" and not is_saved:
                 candidate["state"] = "VALIDATED"
                 candidate = validate_candidate(candidate)
             current_practices = [
@@ -863,10 +1061,32 @@ def build_providers(endpoint, *, env=None):
                 "targets": deepcopy(targets),
                 "practices": deepcopy(practices),
             }
-            context["candidate_contexts"][candidate["candidate_id"]] = candidate_context
-            selected.append(candidate)
-            admitted_candidate_ids.add(candidate["candidate_id"])
-        return selected
+            if is_saved and not knowledge_pipeline._staged_evidence_matches(
+                saved_candidate, candidate_context, context,
+            ):
+                continue
+            verified_bindings[candidate["candidate_id"]] = candidate_context
+            if is_saved:
+                restored_ids.add(candidate["candidate_id"])
+            else:
+                selected.append(candidate)
+                admitted_candidate_ids.add(candidate["candidate_id"])
+        complete_group_ids = set()
+        complete_candidates = []
+        for group in ordered_group_ids:
+            members = group_members[group]
+            if not members <= set(verified_bindings):
+                continue
+            complete_group_ids.update(members)
+            complete_candidates.extend(
+                candidate for candidate in selected
+                if candidate["candidate_id"] in members
+            )
+        for ident in complete_group_ids:
+            candidate_contexts[ident] = verified_bindings[ident]
+        context["source_snapshots"] = source_snapshots
+        context["registration_snapshots"] = registration_snapshots
+        return complete_candidates
 
     def maintain(candidate, observation, context, _store, fenced_endpoint,
                  _clock, authority):
@@ -1204,26 +1424,79 @@ class GitHubPipelineEndpoint:
             self._api_limit = {"kind": "PRIMARY", **self._api_remaining}
 
     @staticmethod
-    def _select_dependency_closed_candidates(candidates, limit):
-        """Select whole valid dependency components within the candidate cap."""
+    def _select_dependency_closed_candidates(
+        candidates, limit, *, today=None, resume_candidates=(),
+    ):
+        """Select whole dependency components with bounded daily rotation."""
         if not isinstance(candidates, list) or type(limit) is not int or limit < 1:
             return []
-        valid = []
-        for candidate in candidates:
+        valid_by_id = {}
+        priority_by_id = {}
+        for entry in resume_candidates if isinstance(resume_candidates, (list, tuple)) else ():
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                continue
+            priority, candidate = entry
+            if type(priority) is not int or priority not in {0, 1, 2}:
+                continue
             try:
-                valid.append(validate_candidate(candidate))
+                checked = validate_candidate(candidate)
             except (KeyError, TypeError, ValueError):
                 continue
+            ident = checked.get("candidate_id")
+            if isinstance(ident, str):
+                valid_by_id[ident] = checked
+                priority_by_id[ident] = min(priority, priority_by_id.get(ident, priority))
+        for candidate in candidates:
+            try:
+                checked = validate_candidate(candidate)
+            except (KeyError, TypeError, ValueError):
+                continue
+            ident = checked.get("candidate_id")
+            if isinstance(ident, str) and ident not in valid_by_id:
+                valid_by_id[ident] = checked
         try:
-            groups = knowledge_domains.dependency_groups(valid, {})
+            groups = knowledge_domains.dependency_groups(
+                list(valid_by_id.values()), {},
+            )
         except (TypeError, ValueError):
             return []
-        selected = []
+        grouped = {}
         for group in groups:
             try:
                 ordered = knowledge_domains._ordered_group(group)
             except (TypeError, ValueError):
                 continue
+            if not ordered:
+                continue
+            key = tuple(sorted(
+                candidate["candidate_id"] for candidate in ordered
+            ))
+            priority = min(
+                priority_by_id.get(candidate["candidate_id"], 3)
+                for candidate in ordered
+            )
+            grouped.setdefault(priority, []).append((key, ordered))
+        classes = sorted(grouped)
+        if not classes:
+            return []
+        for priority in classes:
+            grouped[priority].sort(key=lambda row: row[0])
+        class_order = []
+        if today is None:
+            class_order = [
+                group for priority in classes for group in grouped[priority]
+            ]
+        else:
+            day = date.fromisoformat(today).toordinal()
+            phase = day % len(classes)
+            rotation = day // len(classes)
+            for offset in range(len(classes)):
+                priority = classes[(phase + offset) % len(classes)]
+                rows = grouped[priority]
+                start = rotation % len(rows)
+                class_order.extend(rows[start:] + rows[:start])
+        selected = []
+        for _key, ordered in class_order:
             if len(selected) + len(ordered) <= limit:
                 selected.extend(ordered)
         return selected
@@ -4804,8 +5077,47 @@ def main(argv=None):
                 "policy_identity": context["policy_identity"],
                 "candidate_contexts": selected_contexts,
             }
+            handoff_groups = []
+            try:
+                semantic_candidates = [
+                    candidate for candidate in candidates.values()
+                    if isinstance(candidate, dict)
+                    and candidate.get("operation_kind") == "SEMANTIC"
+                ]
+                components = knowledge_domains.dependency_groups(
+                    semantic_candidates,
+                    state.get("migration", {}).get("canonical_records", {}),
+                )
+                for component in components:
+                    ordered = knowledge_domains._ordered_group(component)
+                    group_ids = tuple(
+                        candidate["candidate_id"] for candidate in ordered
+                        if isinstance(candidate, dict)
+                        and isinstance(candidate.get("candidate_id"), str)
+                    )
+                    if group_ids and set(group_ids) & set(selected_contexts):
+                        handoff_groups.append(group_ids)
+                selected_group_order = {
+                    group: position
+                    for position, group in enumerate(
+                        getattr(endpoint, "_discovery_group_order", ()),
+                    )
+                }
+                handoff_groups.sort(key=lambda group: (
+                    selected_group_order.get(tuple(sorted(group)), len(selected_group_order)),
+                    tuple(sorted(group)),
+                ))
+            except (KeyError, TypeError, ValueError):
+                # Fail closed for uncertain dependency structure: retain only
+                # a single atomic component rather than risk partial authority.
+                handoff_groups = [
+                    tuple(sorted(selected_contexts)),
+                ] if selected_contexts else []
             operation = "maintenance_handoff_fit"
-            payload = _fit_handoff_payload(payload, expansion_contexts)
+            payload = _fit_handoff_payload(
+                payload, expansion_contexts,
+                candidate_groups=handoff_groups,
+            )
             # Reuse strict binding validation on the final fitted map before write.
             for candidate_id, binding in payload["candidate_contexts"].items():
                 _validate_handoff_binding(candidate_id, binding, context)
