@@ -1,0 +1,89 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 0,
+  "identity": "a13f1bda533f72f08b632b7f142fcae451b64e77529ce377995639f1061885c0",
+  "model": "gemini-3.8-flash",
+  "origin": "changed",
+  "partial_source": false,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 5395,
+        "chunk_normalized_line": 175,
+        "quote_length": 81,
+        "quote_sha256": "1e25da18b33fa0cad99b25a4680350f58c80fa78dfbaaecbea03be9e7a3b5e8b"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "migration",
+        "en": "Migrate from the archived legacy Python Kimi CLI to the active Kimi Code CLI for development workflows.",
+        "evidence": [
+          "moonshot-discovery"
+        ],
+        "ja": "アーカイブされた従来のPython版Kimi CLIから、現行のKimi Code CLIへ開発ワークフローを移行します。",
+        "local_eval": "not_verified",
+        "reason": "Moonshot AI has archived the legacy Python Kimi CLI and superseded it with Kimi Code CLI.",
+        "scope": "cli tooling migration",
+        "status": "candidate",
+        "target": "kimi"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 2472,
+        "chunk_normalized_line": 22,
+        "quote_length": 111,
+        "quote_sha256": "25c80fe2ccd9a9dce108f75a4c7a28f8924b1a7bd88b614d2054bb4eeda079d5"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "workflow",
+        "en": "Adopt Kimi Code CLI as an extensible AI coding agent integrated directly into project development workflows.",
+        "evidence": [
+          "moonshot-discovery"
+        ],
+        "ja": "プロジェクトの開発ワークフローに直接統合される拡張可能なAIコーディングエージェントとしてKimi Code CLIを採用します。",
+        "local_eval": "not_verified",
+        "reason": "Moonshot AI provides Kimi Code as the starting agent interface for project and development workflow tasks.",
+        "scope": "agent workflow integration",
+        "status": "candidate",
+        "target": "kimi"
+      }
+    },
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 2836,
+        "chunk_normalized_line": 26,
+        "quote_length": 73,
+        "quote_sha256": "91016868a9cab4d262cb5bde9b762104b19efdd406276508d11148c003914730"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "verification",
+        "en": "Use Kimi-Vendor-Verifier to monitor and verify output precision when consuming Kimi model APIs across different providers.",
+        "evidence": [
+          "moonshot-discovery"
+        ],
+        "ja": "異なるプロバイダー間でKimiモデルAPIを利用する際は、Kimi-Vendor-Verifierを使用して出力精度を監視および検証します。",
+        "local_eval": "not_verified",
+        "reason": "Moonshot AI provides dedicated tooling to evaluate precision consistency across multi-vendor Kimi API deployments.",
+        "scope": "cross-vendor api evaluation",
+        "status": "candidate",
+        "target": "kimi"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "2d90ef58d2f81dd6ceb1620a0ba02460b644218d3a74cf8f2af852ede0139096",
+  "source_id": "moonshot-discovery",
+  "source_sha256": "cd2277a3455a44911d6870eddb03feb14ac902adc6dcaacca64f77d9846807d2",
+  "source_url": "https://github.com/MoonshotAI"
+}
