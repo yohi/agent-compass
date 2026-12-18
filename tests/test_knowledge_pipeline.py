@@ -2030,7 +2030,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertTrue(knowledge_pipeline._staged_evidence_matches(candidate, binding, endpoint.snapshot["context"]))
     def _run_autonomous_flow(self, *, mode="autonomous", endpoint_setup=None,
                              runtime_budget=None, curator_result=None,
-                             additional_candidates=None):
+                             additional_candidates=None,
+                             prior_attempt_status=None):
         candidate = make_candidate()
         candidate["state"] = "VALIDATED"
         candidate_context = make_context(candidate)
@@ -2044,6 +2045,24 @@ class KnowledgePipelineTests(unittest.TestCase):
             ] = make_context(extra)
         candidate_context["receipts"] = {}
         store = CountingStore()
+        if prior_attempt_status is not None:
+            candidate["attempts"]["curation"] = 1
+            head, state = store.load()
+            state["candidates"][candidate["candidate_id"]] = copy.deepcopy(
+                candidate,
+            )
+            state["attempts"]["a" * 64] = {
+                "reservation_id": "a" * 64,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "provider": "fixture",
+                "model": "fixture-model",
+                "purpose": "decision",
+                "role": "classify",
+                "reserved_at": "2026-12-05T00:00:00Z",
+                "status": prior_attempt_status,
+            }
+            store.commit(head, state)
         endpoint = BatchPipelineEndpoint(candidate_context, store)
         endpoint.control = control_snapshot(mode=mode)
         endpoint.runtime["pipeline_mode"] = mode
@@ -2224,6 +2243,46 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertIn(
             deferred_candidate["candidate_id"], state["candidates"],
         )
+
+    def test_prior_curator_attempt_budget_deferral_persists_unprocessed_candidates(self):
+        for status in ("RESERVED", "CONSUMED"):
+            with self.subTest(status=status):
+                candidate = make_candidate()
+                candidate["state"] = "VALIDATED"
+                deferred_candidate = copy.deepcopy(candidate)
+                deferred_candidate["candidate_id"] = "c" * 64
+                budget = knowledge_runtime_budget.RuntimeBudget(
+                    5400.0, monotonic=lambda: 5400.0,
+                )
+
+                result, store, endpoint = self._run_autonomous_flow(
+                    runtime_budget=budget,
+                    additional_candidates=[deferred_candidate],
+                    prior_attempt_status=status,
+                )
+
+                _, state = store.load()
+                self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+                self.assertIn(
+                    deferred_candidate["candidate_id"], state["candidates"],
+                )
+                endpoint.runtime_budget = None
+                curated_ids = []
+                knowledge_pipeline.run(
+                    "autonomous",
+                    store,
+                    {
+                        "discover_candidates": lambda *_, **__: [],
+                        "curate": lambda value, *_: curated_ids.append(
+                            value["candidate_id"],
+                        ) or {"state": "WAIT_QUOTA"},
+                    },
+                    endpoint,
+                    Clock(),
+                )
+                self.assertIn(
+                    deferred_candidate["candidate_id"], curated_ids,
+                )
 
     def test_validated_maintenance_candidate_is_reobserved_on_next_run(self):
         candidate, observation, store, endpoint = (

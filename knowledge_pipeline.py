@@ -3312,6 +3312,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             if has_prior_curator_attempt \
                     and not runtime_budget.can_start_finalization(600):
                 deferred = _unprocessed_candidate_ids(work, work_index)
+                _persist_deferred_candidates(
+                    _FencedStore(store, endpoint, control["epoch"], runtime),
+                    work[work_index:],
+                )
                 _record_time_budget_deferral(result, deferred)
                 result["held_candidate_ids"] = sorted(set(
                     result["held_candidate_ids"] + deferred,
