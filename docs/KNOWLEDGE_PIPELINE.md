@@ -151,12 +151,21 @@ also defer when their bounded work does not fit.
 Planned stops report `TIME_BUDGET_DEFERRED`, bounded counts and up to 100
 candidate identities in the ordinary summary and operation-status records, and exit
 successfully after emitting API metrics and the normal attestation end marker.
-Unprocessed candidates retain their existing State identity and recovery
-progress for the next normal run. This status does not mask control, API,
-quota, State or uncertain-effect failures. The budget grants no authority,
-does not interrupt a started inference, and never settles, deletes or refunds a
-reservation. Receipt authentication and canceled-run evidence requirements are
-unchanged.
+Unprocessed candidates already in State retain their identity and recovery
+progress. When a stop occurs while processing newly observed maintenance entries,
+the complete candidate records in the unprocessed suffix are committed to State
+with their existing lifecycle state before the deferral is reported. The next
+normal run requeues these State-backed candidates; recovery does not depend on
+rediscovering the same IDs from a later source snapshot. Other `stage="all"` work
+candidates are also State-backed, and their deferral summary includes the
+unprocessed work suffix.
+This status does not mask control, API, quota, State or uncertain-effect failures.
+The budget grants no authority, does not interrupt a started inference, and does
+not settle, delete or refund reservations for sent or uncertain requests.
+Confirmed-unsent requests may be released by restoring the exact pre-reservation
+State, which removes the new reservation and its quota increment; if restoration
+cannot be confirmed, the reservation remains unresolved. Receipt authentication
+and canceled-run evidence requirements are unchanged.
 
 The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
 Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).

@@ -642,6 +642,22 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         store.commit(latest_head, state_before_reservation)
         return True
 
+    def defer_if_unsent():
+        try:
+            restored = release_unsent()
+        except Exception:  # noqa: BLE001 - preserve unresolved State failures
+            restored = False
+        if restored:
+            original = state_before_reservation["candidates"][candidate["candidate_id"]]
+            return _result(
+                original, original["state"], "time_budget_deferred",
+                time_budget_deferred=True,
+            )
+        return _result(
+            candidate, "RECOVERABLE", "inference_reservation_unresolved",
+            reservation_id=reservation["reservation_id"],
+        )
+
     def enough_post_spacing_budget():
         return runtime_budget is None or runtime_budget.can_start_before_soft(
             knowledge_runtime_budget.PROVIDER_TIMEOUT_SECONDS
@@ -655,16 +671,7 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         if remaining_spacing > 0:
             time.sleep(remaining_spacing)
         if not enough_post_spacing_budget():
-            if release_unsent():
-                return _result(
-                    state_before_reservation["candidates"][candidate["candidate_id"]],
-                    state_before_reservation["candidates"][candidate["candidate_id"]]["state"],
-                    "time_budget_deferred", time_budget_deferred=True,
-                )
-            return _result(
-                candidate, "RECOVERABLE", "inference_reservation_unresolved",
-                reservation_id=reservation["reservation_id"],
-            )
+            return defer_if_unsent()
         failure_stage = "transport"
         raw = _answer_with_spacing(
             provider, route, prompt, before_send=enough_post_spacing_budget,
@@ -675,16 +682,7 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         decisions = parse_decisions(raw, [candidate])
         decision = decisions[0]
     except PreSendBudgetExpired:
-        if release_unsent():
-            original = state_before_reservation["candidates"][candidate["candidate_id"]]
-            return _result(
-                original, original["state"], "time_budget_deferred",
-                time_budget_deferred=True,
-            )
-        return _result(
-            candidate, "RECOVERABLE", "inference_reservation_unresolved",
-            reservation_id=reservation["reservation_id"],
-        )
+        return defer_if_unsent()
     except InferenceEffectUnresolved as exc:
         # Reservation and RECOVERABLE state precede the send. Do not write
         # under expired control, retry, or mistake reconciliation for a decision.

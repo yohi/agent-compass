@@ -123,6 +123,91 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(state["budgets"]["curator"]["daily"], 0)
         self.assertEqual(state["budgets"]["curator"]["monthly"], 0)
 
+    def test_failed_unsent_reservation_release_is_unresolved_not_transport(self):
+        for decisions in ((True, False, False), (True, True, False)):
+            with self.subTest(decisions=decisions):
+                self._fake_monotonic[0] = 1000.0
+                base_state = empty_state()
+                base_state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+                    self.candidate,
+                )
+                self.store = InMemoryStore(base_state)
+                budget_decisions = iter(decisions)
+                self.provider.calls = 0
+                self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+                    5000.0, monotonic=lambda: self._fake_monotonic[0],
+                )
+                self.provider.runtime_budget.can_start_before_soft = (
+                    lambda *_: next(budget_decisions)
+                )
+
+                class FailingRestoreStore(InMemoryStore):
+                    def __init__(inner_self, state):
+                        super().__init__(state)
+                        inner_self.commits = 0
+
+                    def commit(inner_self, *args):
+                        inner_self.commits += 1
+                        if inner_self.commits == 2:
+                            raise OSError("state restore unavailable")
+                        return super().commit(*args)
+
+                self.store = FailingRestoreStore(self.store.load()[1])
+                result = self.run_curate(run_id=910)
+
+                _, state = self.store.load()
+                self.assertEqual(result["reason"], "inference_reservation_unresolved")
+                self.assertEqual(self.provider.calls, 0)
+                self.assertEqual(self.store.commits, 2)
+                self.assertEqual(len(state["attempts"]), 1)
+                self.assertEqual(state["budgets"]["curator"]["daily"], 1)
+                self.assertEqual(state["budgets"]["curator"]["monthly"], 1)
+
+    def test_unsent_release_with_concurrent_state_change_stays_unresolved(self):
+        class ConcurrentStore(InMemoryStore):
+            def __init__(inner_self, state):
+                super().__init__(state)
+                inner_self.commits = 0
+                inner_self.raced = False
+
+            def commit(inner_self, *args):
+                result = super().commit(*args)
+                inner_self.commits += 1
+                return result
+
+            def load(inner_self):
+                head, state = super().load()
+                if inner_self.commits == 1 and not inner_self.raced:
+                    state["candidates"][self.candidate["candidate_id"]]["state"] = (
+                        "RECOVERABLE"
+                    )
+                    inner_self.raced = True
+                    super().commit(head, state)
+                    return super().load()
+                return head, state
+
+        base_state = empty_state()
+        base_state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+            self.candidate,
+        )
+        self.store = ConcurrentStore(base_state)
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            5000.0, monotonic=lambda: self._fake_monotonic[0],
+        )
+        budget_decisions = iter((True, False))
+        self.provider.runtime_budget.can_start_before_soft = (
+            lambda *_: next(budget_decisions)
+        )
+
+        result = self.run_curate(run_id=911)
+
+        _, state = self.store.load()
+        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["state"],
+                         "RECOVERABLE")
+        self.assertEqual(len(state["attempts"]), 1)
+
     def test_budget_expiry_during_spacing_leaves_candidate_unreserved_and_retryable(self):
         ticks = self._fake_monotonic
         ticks[0] = 4485.0

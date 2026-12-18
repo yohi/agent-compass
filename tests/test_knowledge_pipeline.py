@@ -2070,6 +2070,89 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
         return result, store, endpoint
 
+    def test_time_budget_source_deferral_excludes_processed_sources(self):
+        due = [
+            {"source_id": "processed"},
+            {"source_id": "current"},
+            {"source_id": "later"},
+            {"source_id": "later"},
+        ]
+        result = {}
+        identities = set()
+
+        knowledge_pipeline._record_time_budget_source_deferral(
+            result, due, 1, identities,
+        )
+
+        self.assertEqual(
+            result["time_budget_deferred_source_ids"],
+            ["current", "later"],
+        )
+        self.assertEqual(result["time_budget_deferred_source_count"], 2)
+
+        knowledge_pipeline._record_time_budget_source_deferral(
+            result, due, 0, identities,
+        )
+        self.assertEqual(
+            result["time_budget_deferred_source_ids"],
+            ["current", "later", "processed"],
+        )
+        self.assertEqual(result["time_budget_deferred_source_count"], 3)
+
+    def test_stage_all_deferred_candidate_ids_use_unprocessed_work_suffix(self):
+        work = [
+            {"candidate_id": "processed"},
+            {"candidate_id": "current"},
+            {"candidate_id": "later"},
+        ]
+
+        deferred = knowledge_pipeline._unprocessed_candidate_ids(work, 1)
+
+        self.assertEqual(deferred, ["current", "later"])
+
+    def test_deferred_maintenance_observation_candidates_are_persisted(self):
+        semantic = make_candidate()
+        context = shared_pipeline_context(make_context(semantic))
+        source_row = context["sources"][semantic["source_id"]]
+        items = knowledge_domains.observe_source(
+            source_row,
+            {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+            context,
+            "2026-12-05",
+        )
+        deferred = next(
+            row for row in items
+            if row["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        store = CountingStore()
+
+        knowledge_pipeline._persist_deferred_maintenance_candidates(
+            store, items, items.index(deferred),
+        )
+
+        _, saved = store.load()
+        self.assertEqual(
+            saved["candidates"][deferred["candidate"]["candidate_id"]],
+            deferred["candidate"],
+        )
+
+    def test_quota_unknown_preserves_known_state_when_extractor_was_not_called(self):
+        self.assertFalse(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, False, extractor_invoked=False,
+            ),
+        )
+        self.assertTrue(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, True, extractor_invoked=False,
+            ),
+        )
+        self.assertTrue(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, False, extractor_invoked=True,
+            ),
+        )
+
     def test_time_budget_deferred_candidate_identity_is_preserved(self):
         candidate = make_candidate()
         candidate["state"] = "VALIDATED"
@@ -3089,9 +3172,10 @@ class KnowledgePipelineTests(unittest.TestCase):
             ),
         ):
             maintained = []
+            store = CountingStore()
             result = knowledge_pipeline.run(
                 "assisted",
-                CountingStore(),
+                store,
                 {
                     "fetch_source": lambda *_: {
                         "status": "UNAVAILABLE",
@@ -3107,7 +3191,12 @@ class KnowledgePipelineTests(unittest.TestCase):
                 stage="maintenance",
             )
 
+        _, saved = store.load()
         self.assertEqual(maintained, [maintenance_candidate["candidate_id"]])
+        self.assertEqual(
+            saved["candidates"][deferred_candidate["candidate_id"]],
+            deferred_candidate,
+        )
         self.assertEqual(result["time_budget_deferred_candidate_ids"], [
             deferred_candidate["candidate_id"],
         ])
