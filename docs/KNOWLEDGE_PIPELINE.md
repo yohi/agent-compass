@@ -131,6 +131,47 @@ reader may bring counters within the old bound; no direct State edits,
 forced rollover or reset. Legacy restoration requires its existing
 ledger transfer and reconciliation proof.
 
+### Shared workflow runtime budget
+
+The `curate` job has a 90-minute hard timeout. It initializes one monotonic
+deadline at job start and passes that absolute deadline through the runner
+environment to both Maintenance and Curate; Curate never resets the budget.
+New processing stops at 70 minutes, retaining the final 20 minutes for
+authenticated receipt recovery and safe completion. A new inference is admitted
+only when its bounded 180-second provider request, 15-second spacing and
+120-second receipt operation fit before the soft cutoff. The existing one-shot
+technical fallback is checked independently before its reservation. GitHub
+requests are bounded at 60 seconds (120 seconds for the longest fetch); trusted
+CI validation observes status without polling. Publication build and Git fetch
+operations are bounded at 600 and 120 seconds respectively. Batch preparation
+or publication is not started unless the full 20-minute finalization reserve
+remains; pending historical reconciliation and optional Operational Advisory
+also defer when their bounded work does not fit.
+
+Planned stops report `TIME_BUDGET_DEFERRED`, bounded counts and up to 100
+candidate identities in the ordinary summary and operation-status records, and exit
+successfully after emitting API metrics and the normal attestation end marker.
+Unprocessed candidates already in State retain their identity and recovery
+progress. When a stop occurs while processing newly observed maintenance entries,
+the complete candidate records in the unprocessed suffix are committed to State
+with their existing lifecycle state before the deferral is reported. The next
+normal run requeues these State-backed candidates; recovery does not depend on
+rediscovering the same IDs from a later source snapshot. Other `stage="all"` work
+candidates in an unprocessed suffix are committed to State before a time-budget
+deferral is reported, both when the curator returns a deferral and when a prior
+curator attempt requires finalization reserve before another inference can start.
+A `VALIDATED` maintenance candidate saved this way causes its source to be
+selected for the next normal observation; the fresh observation and existing
+receipt checks still gate maintenance. Existing source eligibility,
+runtime-budget and authority fences continue to apply.
+This status does not mask control, API, quota, State or uncertain-effect failures.
+The budget grants no authority, does not interrupt a started inference, and does
+not settle, delete or refund reservations for sent or uncertain requests.
+Confirmed-unsent requests may be released by restoring the exact pre-reservation
+State, which removes the new reservation and its quota increment; if restoration
+cannot be confirmed, the reservation remains unresolved. Receipt authentication
+and canceled-run evidence requirements are unchanged.
+
 The nominal JST schedule is Monitor 02:47, Knowledge Pipeline 03:47,
 Portal Health 05:23 (UTC 17:47, 18:47, 20:23 on the preceding day).
 The Knowledge Pipeline nightly schedule, Pages, and Portal Health schedules

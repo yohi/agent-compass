@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import auto_adoption
 import knowledge_pipeline
+import knowledge_runtime_budget
 import knowledge_batch
 import knowledge_curator
 import knowledge_domains
@@ -2027,18 +2028,45 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(calls, ["fetch"])
         binding = endpoint.snapshot["context"]["candidate_contexts"][candidate["candidate_id"]]
         self.assertTrue(knowledge_pipeline._staged_evidence_matches(candidate, binding, endpoint.snapshot["context"]))
-    def _run_autonomous_flow(self, *, mode="autonomous", endpoint_setup=None):
+    def _run_autonomous_flow(self, *, mode="autonomous", endpoint_setup=None,
+                             runtime_budget=None, curator_result=None,
+                             additional_candidates=None,
+                             prior_attempt_status=None):
         candidate = make_candidate()
         candidate["state"] = "VALIDATED"
         candidate_context = make_context(candidate)
         candidate_context["candidate_contexts"] = {
             candidate["candidate_id"]: copy.deepcopy(candidate_context),
         }
+        additional_candidates = additional_candidates or []
+        for extra in additional_candidates:
+            candidate_context["candidate_contexts"][
+                extra["candidate_id"]
+            ] = make_context(extra)
         candidate_context["receipts"] = {}
         store = CountingStore()
+        if prior_attempt_status is not None:
+            candidate["attempts"]["curation"] = 1
+            head, state = store.load()
+            state["candidates"][candidate["candidate_id"]] = copy.deepcopy(
+                candidate,
+            )
+            state["attempts"]["a" * 64] = {
+                "reservation_id": "a" * 64,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "provider": "fixture",
+                "model": "fixture-model",
+                "purpose": "decision",
+                "role": "classify",
+                "reserved_at": "2026-12-05T00:00:00Z",
+                "status": prior_attempt_status,
+            }
+            store.commit(head, state)
         endpoint = BatchPipelineEndpoint(candidate_context, store)
         endpoint.control = control_snapshot(mode=mode)
         endpoint.runtime["pipeline_mode"] = mode
+        endpoint.runtime_budget = runtime_budget
         if endpoint_setup is not None:
             endpoint_setup(endpoint)
         receipt = make_curator_result(candidate, candidate_context)
@@ -2057,13 +2085,278 @@ class KnowledgePipelineTests(unittest.TestCase):
                 mode,
                 store,
                 {
-                    "discover_candidates": lambda *_, **__: [candidate],
-                    "curate": lambda *_args: copy.deepcopy(receipt),
+                    "discover_candidates": lambda *_, **__: [
+                        candidate, *additional_candidates,
+                    ],
+                    "curate": lambda *_args: copy.deepcopy(
+                        receipt if curator_result is None else curator_result,
+                    ),
                 },
                 endpoint,
                 Clock(),
             )
         return result, store, endpoint
+
+    def test_time_budget_source_deferral_excludes_processed_sources(self):
+        due = [
+            {"source_id": "processed"},
+            {"source_id": "current"},
+            {"source_id": "later"},
+            {"source_id": "later"},
+        ]
+        result = {}
+        identities = set()
+
+        knowledge_pipeline._record_time_budget_source_deferral(
+            result, due, 1, identities,
+        )
+
+        self.assertEqual(
+            result["time_budget_deferred_source_ids"],
+            ["current", "later"],
+        )
+        self.assertEqual(result["time_budget_deferred_source_count"], 2)
+
+        knowledge_pipeline._record_time_budget_source_deferral(
+            result, due, 0, identities,
+        )
+        self.assertEqual(
+            result["time_budget_deferred_source_ids"],
+            ["current", "later", "processed"],
+        )
+        self.assertEqual(result["time_budget_deferred_source_count"], 3)
+
+    def test_stage_all_deferred_candidate_ids_use_unprocessed_work_suffix(self):
+        work = [
+            {"candidate_id": "processed"},
+            {"candidate_id": "current"},
+            {"candidate_id": "later"},
+        ]
+
+        deferred = knowledge_pipeline._unprocessed_candidate_ids(work, 1)
+
+        self.assertEqual(deferred, ["current", "later"])
+
+    def test_time_budget_deferred_count_is_independent_of_display_cap(self):
+        result = {}
+        first_batch = [f"candidate-{index:03}" for index in range(102)]
+
+        knowledge_pipeline._record_time_budget_deferral(result, first_batch)
+        knowledge_pipeline._record_time_budget_deferral(
+            result, ["candidate-102"],
+        )
+
+        self.assertEqual(result["time_budget_deferred_count"], 103)
+        self.assertEqual(
+            len(result["time_budget_deferred_candidate_ids"]),
+            knowledge_pipeline.MAX_TIME_BUDGET_DEFERRED_IDENTITIES,
+        )
+
+    def test_deferred_maintenance_observation_candidates_are_persisted(self):
+        semantic = make_candidate()
+        context = shared_pipeline_context(make_context(semantic))
+        source_row = context["sources"][semantic["source_id"]]
+        items = knowledge_domains.observe_source(
+            source_row,
+            {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+            context,
+            "2026-12-05",
+        )
+        deferred = next(
+            row for row in items
+            if row["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        store = CountingStore()
+
+        knowledge_pipeline._persist_deferred_maintenance_candidates(
+            store, items, items.index(deferred),
+        )
+
+        _, saved = store.load()
+        self.assertEqual(
+            saved["candidates"][deferred["candidate"]["candidate_id"]],
+            deferred["candidate"],
+        )
+
+    def test_quota_unknown_preserves_known_state_when_extractor_was_not_called(self):
+        self.assertFalse(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, False, extractor_invoked=False,
+            ),
+        )
+        self.assertTrue(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, True, extractor_invoked=False,
+            ),
+        )
+        self.assertTrue(
+            knowledge_pipeline._quota_unknown_after_extraction(
+                None, False, extractor_invoked=True,
+            ),
+        )
+
+    def test_time_budget_deferred_candidate_identity_is_preserved(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        deferred = {
+            "candidate": copy.deepcopy(candidate),
+            "state": "VALIDATED",
+            "reason": "time_budget_deferred",
+        }
+        budget = knowledge_runtime_budget.RuntimeBudget(
+            5400.0, monotonic=lambda: 5400.0,
+        )
+
+        result, store, _ = self._run_autonomous_flow(
+            runtime_budget=budget, curator_result=deferred,
+        )
+
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+        self.assertNotIn(
+            "_time_budget_deferred_candidate_id_set", result,
+        )
+        self.assertEqual(
+            result["time_budget_deferred_candidate_ids"],
+            [candidate["candidate_id"]],
+        )
+        _, state = store.load()
+        self.assertEqual(state["batches"], {})
+
+    def test_stage_all_persists_unprocessed_candidates_after_curator_deferral(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        deferred_candidate = copy.deepcopy(candidate)
+        deferred_candidate["candidate_id"] = "b" * 64
+        deferred = {
+            "candidate": copy.deepcopy(candidate),
+            "state": "VALIDATED",
+            "reason": "time_budget_deferred",
+        }
+
+        result, store, _ = self._run_autonomous_flow(
+            curator_result=deferred,
+            additional_candidates=[deferred_candidate],
+        )
+
+        _, state = store.load()
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+        self.assertIn(
+            deferred_candidate["candidate_id"], state["candidates"],
+        )
+
+    def test_prior_curator_attempt_budget_deferral_persists_unprocessed_candidates(self):
+        for status in ("RESERVED", "CONSUMED"):
+            with self.subTest(status=status):
+                candidate = make_candidate()
+                candidate["state"] = "VALIDATED"
+                deferred_candidate = copy.deepcopy(candidate)
+                deferred_candidate["candidate_id"] = "c" * 64
+                budget = knowledge_runtime_budget.RuntimeBudget(
+                    5400.0, monotonic=lambda: 5400.0,
+                )
+
+                result, store, endpoint = self._run_autonomous_flow(
+                    runtime_budget=budget,
+                    additional_candidates=[deferred_candidate],
+                    prior_attempt_status=status,
+                )
+
+                _, state = store.load()
+                self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+                self.assertIn(
+                    deferred_candidate["candidate_id"], state["candidates"],
+                )
+                endpoint.runtime_budget = None
+                curated_ids = []
+                knowledge_pipeline.run(
+                    "autonomous",
+                    store,
+                    {
+                        "discover_candidates": lambda *_, **__: [],
+                        "curate": lambda value, *_: curated_ids.append(
+                            value["candidate_id"],
+                        ) or {"state": "WAIT_QUOTA"},
+                    },
+                    endpoint,
+                    Clock(),
+                )
+                self.assertIn(
+                    deferred_candidate["candidate_id"], curated_ids,
+                )
+
+    def test_validated_maintenance_candidate_is_reobserved_on_next_run(self):
+        candidate, observation, store, endpoint = (
+            saved_pending_maintenance_fixture()
+        )
+        endpoint.snapshot["sources"] = [
+            endpoint.context["sources"][candidate["source_id"]],
+        ]
+        candidate["state"] = "VALIDATED"
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        store.commit(head, state)
+        maintained = []
+
+        def maintain(value, observed, context, *args):
+            maintained.append(value["candidate_id"])
+            return publish_maintenance(
+                endpoint, value, observed, context, args[-1],
+            )
+
+        with patch(
+            "knowledge_domains.observe_source",
+            return_value=[{
+                "candidate": copy.deepcopy(candidate),
+                "observation": copy.deepcopy(observation),
+            }],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": lambda *_: {
+                        "status": "UNAVAILABLE",
+                        "error": "fixture_unavailable",
+                    },
+                    "discover_candidates": lambda *_, **__: [],
+                    "maintain": maintain,
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        self.assertEqual(maintained, [candidate["candidate_id"]], result)
+        _, state = store.load()
+        self.assertEqual(
+            state["candidates"][candidate["candidate_id"]]["state"],
+            "RECOVERABLE",
+        )
+
+    def test_time_budget_operation_status_waits_for_next_schedule(self):
+        observation = knowledge_pipeline.operation_status({
+            "status": "TIME_BUDGET_DEFERRED",
+            "time_budget_deferred_count": 2,
+        })
+
+        self.assertEqual(observation["classification"], "TIME_BUDGET_DEFERRED")
+        self.assertEqual(observation["action"], "WAIT_NEXT_SCHEDULE")
+        self.assertFalse(observation["owner_required"])
+
+    def test_batch_effects_do_not_start_without_finalization_reserve(self):
+        budget = knowledge_runtime_budget.RuntimeBudget(
+            5400.0, monotonic=lambda: 4300.0,
+        )
+
+        result, store, endpoint = self._run_autonomous_flow(
+            runtime_budget=budget,
+        )
+
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+        self.assertEqual(endpoint.created, {})
+        _, state = store.load()
+        self.assertEqual(state["batches"], {})
+        self.assertEqual(result["time_budget_deferred_count"], 1)
 
     def test_unset_manual_zero_inference_and_state_writes(self):
         endpoint = PipelineEndpoint(
@@ -2910,6 +3203,161 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertIn(candidate["candidate_id"], result["ready_candidate_ids"])
         self.assertEqual(result["status"], "MAINTENANCE_STAGED")
+
+    def test_maintenance_receipt_recovery_defers_without_authentication_or_state_write(self):
+        _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            100.0, monotonic=lambda: 100.0,
+        )
+        commits_before = store.commit_calls
+        with patch(
+            "knowledge_state.recover_maintenance_receipt_for_candidate",
+            wraps=knowledge_state.recover_maintenance_receipt_for_candidate,
+        ) as recover:
+            result = knowledge_pipeline.run(
+                "assisted", store, {"discover_candidates": lambda *_, **__: []},
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(recover.call_count, 0)
+        self.assertEqual(store.commit_calls, commits_before)
+        self.assertEqual(result["time_budget_deferred_count"], 1)
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+
+    def test_maintenance_receipt_recovery_keeps_completed_candidate_and_defers_rest(self):
+        first, observation, store, endpoint = saved_pending_maintenance_fixture()
+        second = copy.deepcopy(first)
+        second["candidate_id"] = "b" * 64
+        head, state = store.load()
+        state["candidates"][second["candidate_id"]] = second
+        store.commit(head, state)
+
+        class Budget:
+            def __init__(self):
+                self.checks = iter((True, True, True, False))
+
+            def can_start_finalization(self, _seconds):
+                return next(self.checks)
+
+            def can_start_before_soft(self, _seconds):
+                return True
+
+        endpoint.runtime_budget = Budget()
+
+        def recover(candidate, *_args):
+            return (
+                {"candidate": copy.deepcopy(candidate), "authenticated": True},
+                copy.deepcopy(observation),
+                copy.deepcopy(endpoint.context["candidate_contexts"].get(
+                    first["candidate_id"], {},
+                )),
+            )
+
+        with (
+            patch(
+                "knowledge_state.recover_maintenance_receipt_for_candidate",
+                return_value={"status": "AUTHENTICATED"},
+            ),
+            patch(
+                "knowledge_pipeline._recover_ready_maintenance",
+                side_effect=recover,
+            ) as recover_ready,
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store, {"discover_candidates": lambda *_, **__: []},
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        _, saved = store.load()
+        self.assertEqual(recover_ready.call_count, 1)
+        self.assertEqual(saved["candidates"][first["candidate_id"]]["state"], "READY")
+        self.assertEqual(saved["candidates"][second["candidate_id"]]["state"], "RECOVERABLE")
+        self.assertEqual(result["time_budget_deferred_candidate_ids"], [
+            second["candidate_id"],
+        ])
+        self.assertEqual(result["time_budget_deferred_count"], 1)
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+
+    def test_maintenance_time_budget_deferral_reports_nested_candidate_identity(self):
+        semantic = make_candidate()
+        context = shared_pipeline_context(make_context(semantic))
+        source_row = context["sources"][semantic["source_id"]]
+        entries = knowledge_domains.observe_source(
+            source_row,
+            {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
+            context,
+            "2026-12-05",
+        )
+        maintenance_candidate = next(
+            row["candidate"] for row in entries
+            if row["candidate"]["type"] == "SOURCE_UPDATE"
+        )
+        deferred_candidate = copy.deepcopy(maintenance_candidate)
+        deferred_candidate["candidate_id"] = "b" * 64
+        endpoint = PipelineEndpoint(sources=[source_row])
+        endpoint.snapshot["context"].update(context)
+
+        class Budget:
+            def __init__(self):
+                self.checks = iter((True, True, False))
+
+            def can_start_before_soft(self, _seconds):
+                return next(self.checks)
+
+            def can_start_finalization(self, _seconds):
+                return True
+
+        endpoint.runtime_budget = Budget()
+        with (
+            patch(
+                "knowledge_domains.select_revalidation",
+                return_value=[{"source_id": maintenance_candidate["source_id"]}],
+            ),
+            patch(
+                "knowledge_domains.observe_source",
+                return_value=[
+                    {
+                        "candidate": copy.deepcopy(maintenance_candidate),
+                        "observation": {"operation_kind": "REFRESH"},
+                    },
+                    {
+                        "candidate": deferred_candidate,
+                        "observation": {"operation_kind": "REFRESH"},
+                    },
+                ],
+            ),
+        ):
+            maintained = []
+            store = CountingStore()
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {
+                    "fetch_source": lambda *_: {
+                        "status": "UNAVAILABLE",
+                        "error": "fixture_unavailable",
+                    },
+                    "discover_candidates": lambda *_, **__: [],
+                    "maintain": lambda candidate, *_: maintained.append(
+                        candidate["candidate_id"],
+                    ) or {},
+                },
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        _, saved = store.load()
+        self.assertEqual(maintained, [maintenance_candidate["candidate_id"]])
+        self.assertEqual(
+            saved["candidates"][deferred_candidate["candidate_id"]],
+            deferred_candidate,
+        )
+        self.assertEqual(result["time_budget_deferred_candidate_ids"], [
+            deferred_candidate["candidate_id"],
+        ])
+        self.assertEqual(result["time_budget_deferred_count"], 1)
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
 
     def test_stale_authenticated_maintenance_receipt_allows_new_observation(self):
         candidate, observation, store, endpoint = saved_pending_maintenance_fixture()

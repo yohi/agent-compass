@@ -15,6 +15,7 @@ import subprocess
 
 import knowledge_batch
 import knowledge_domains
+import knowledge_runtime_budget
 import knowledge_state
 from knowledge_types import canonical, revision_digest, validate_candidate
 
@@ -33,6 +34,7 @@ MAX_CONTROL_BYTES = 4096
 MAX_DRAIN_OBLIGATIONS = knowledge_state.MAX_DRAIN_OBLIGATIONS
 GIT_SHA = re.compile(r"[0-9a-f]{40}\Z")
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+MAX_TIME_BUDGET_DEFERRED_IDENTITIES = 100
 CONTROL_FIELDS = {
     "schema_version", "epoch", "writer_authority", "pipeline_mode",
 }
@@ -665,11 +667,12 @@ class _FencedStore:
 
 
 class _FencedProvider:
-    def __init__(self, provider, endpoint, expected_epoch, runtime):
+    def __init__(self, provider, endpoint, expected_epoch, runtime, runtime_budget=None):
         self._provider = provider
         self._endpoint = endpoint
         self._expected_epoch = expected_epoch
         self._runtime = runtime
+        self.runtime_budget = runtime_budget
         self._fenced_endpoint = _FencedEndpoint(endpoint, expected_epoch, runtime)
 
     @property
@@ -1032,6 +1035,89 @@ def _summary(status, **fields):
     }
 
 
+def _record_time_budget_deferral(result, candidate_ids):
+    identities = result.get("_time_budget_deferred_candidate_id_set")
+    if not isinstance(identities, set):
+        identities = {
+            ident for ident in result.get(
+                "time_budget_deferred_candidate_ids", [],
+            )
+            if isinstance(ident, str)
+        }
+        result["_time_budget_deferred_candidate_id_set"] = identities
+    identities.update(
+        ident for ident in candidate_ids if isinstance(ident, str)
+    )
+    result["time_budget_deferred_count"] = len(identities)
+    result["time_budget_deferred_candidate_ids"] = sorted(identities)[
+        :MAX_TIME_BUDGET_DEFERRED_IDENTITIES
+    ]
+
+
+def _finalize_time_budget_deferral_summary(result):
+    result.pop("_time_budget_deferred_candidate_id_set", None)
+    return result
+
+
+def _unprocessed_candidate_ids(work, start_index):
+    return [
+        row["candidate_id"] for row in work[start_index:]
+        if isinstance(row, dict) and isinstance(row.get("candidate_id"), str)
+    ]
+
+
+def _record_time_budget_source_deferral(result, due, start_index, identities):
+    identities.update(
+        row["source_id"] for row in due[start_index:]
+        if isinstance(row, dict) and isinstance(row.get("source_id"), str)
+    )
+    ordered = sorted(identities)
+    result["time_budget_deferred_source_count"] = len(ordered)
+    result["time_budget_deferred_source_ids"] = ordered[
+        :MAX_TIME_BUDGET_DEFERRED_IDENTITIES
+    ]
+
+
+def _persist_deferred_candidates(store, candidates):
+    head, state = store.load()
+    pending = {}
+    for candidate in candidates:
+        checked = validate_candidate(candidate)
+        ident = checked["candidate_id"]
+        existing = pending.get(ident, state["candidates"].get(ident))
+        if existing is not None:
+            if revision_digest(existing) != revision_digest(checked):
+                raise ValueError("deferred_candidate_revision_conflict")
+            continue
+        available = {**state["candidates"], **pending}
+        if not _persisted_dependency_closure_available(checked, available):
+            raise ValueError("deferred_candidate_dependency_unavailable")
+        pending[ident] = checked
+    if pending:
+        state["candidates"].update(pending)
+        store.commit(head, state)
+
+
+def _persist_deferred_maintenance_candidates(store, items, start_index):
+    _persist_deferred_candidates(
+        store,
+        [
+            item["candidate"] for item in items[start_index:]
+            if isinstance(item, dict) and isinstance(item.get("candidate"), dict)
+        ],
+    )
+
+
+def _quota_unknown_after_extraction(saved_state, known_quota_unknown, *,
+                                    extractor_invoked):
+    if isinstance(saved_state, dict):
+        return (
+            saved_state["budgets"]["curator"]["reconciliation_required"]
+            or saved_state["budgets"]["extractor"]["reconciliation_required"]
+        )
+    return True if extractor_invoked else known_quota_unknown
+
+
 def operation_status(summary, metrics=None, *, mode="assisted"):
     """Deterministic operational decision, never an effect authorization.
 
@@ -1041,6 +1127,14 @@ def operation_status(summary, metrics=None, *, mode="assisted"):
     """
     summary = summary if isinstance(summary, dict) else {}
     metrics = metrics if isinstance(metrics, dict) else {}
+    deferred_count = summary.get("time_budget_deferred_count", 0)
+    if type(deferred_count) is not int or deferred_count < 0:
+        deferred_count = 0
+    deferred_count = min(deferred_count, 1000)
+    deferred_source_count = summary.get("time_budget_deferred_source_count", 0)
+    if type(deferred_source_count) is not int or deferred_source_count < 0:
+        deferred_source_count = 0
+    deferred_source_count = min(deferred_source_count, 1000)
     status = summary.get("status")
     validation = summary.get("validation_reason")
     limit = metrics.get("rate_limit")
@@ -1066,6 +1160,8 @@ def operation_status(summary, metrics=None, *, mode="assisted"):
             classification, action = "RECONCILIATION_REQUIRED", "OWNER_REQUIRED"
     elif status in {"WAIT_QUOTA"}:
         classification, action = "PROVIDER_QUOTA", "WAIT_NEXT_SCHEDULE"
+    elif status == "TIME_BUDGET_DEFERRED":
+        classification, action = "TIME_BUDGET_DEFERRED", "WAIT_NEXT_SCHEDULE"
     elif status == "VALIDATION_HELD":
         if validation in {"CI_NOT_OBSERVED", "CI_WAIT"}:
             classification, action = "CI_PENDING_OR_NOT_OBSERVED", "WAIT_NEXT_SCHEDULE"
@@ -1101,6 +1197,8 @@ def operation_status(summary, metrics=None, *, mode="assisted"):
         "allowed_actions": [action] if action == "NO_ACTION" else sorted({action, "HOLD"}),
         "owner_required": action == "OWNER_REQUIRED",
         "effect_authorized": False,
+        "time_budget_deferred_count": deferred_count,
+        "time_budget_deferred_source_count": deferred_source_count,
     }
 
 
@@ -1782,7 +1880,20 @@ def _batch_context(context, curated_results):
 
 
 def _prepare_and_publish(ready, curated_results, context, store, endpoint,
-                         control, runtime, mode, result, *, expected_batch_id=None):
+                         control, runtime, mode, result, *, expected_batch_id=None,
+                         runtime_budget=None):
+    if runtime_budget is not None \
+            and not runtime_budget.can_start_finalization(
+                knowledge_runtime_budget.FINALIZATION_RESERVE_SECONDS,
+            ):
+        deferred = sorted({
+            candidate["candidate_id"] for candidate in ready
+            if isinstance(candidate, dict)
+            and isinstance(candidate.get("candidate_id"), str)
+        })
+        _record_time_budget_deferral(result, deferred)
+        result["status"] = "TIME_BUDGET_DEFERRED"
+        return
     batch_context = _batch_context(context, curated_results)
     if batch_context is None:
         return
@@ -2132,6 +2243,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     Callback results are never copied verbatim into the public summary.
     """
+    runtime_budget = getattr(endpoint, "runtime_budget", None)
     if mode == "manual":
         return _summary("DISABLED")
     if mode not in {"offline", "assisted", "autonomous"} \
@@ -2173,6 +2285,24 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 and batch.get("base") != control["master_sha"]
             ):
                 continue
+            if runtime_budget is not None \
+                    and not runtime_budget.can_start_finalization(
+                        knowledge_runtime_budget.FINALIZATION_RESERVE_SECONDS,
+                    ):
+                return _summary(
+                    "TIME_BUDGET_DEFERRED",
+                    time_budget_deferred_count=len({
+                        item["candidate_id"] for item in batch.get("items", [])
+                        if isinstance(item, dict)
+                        and isinstance(item.get("candidate_id"), str)
+                    }),
+                    time_budget_deferred_candidate_ids=sorted({
+                        item["candidate_id"] for item in batch.get("items", [])
+                        if isinstance(item, dict)
+                        and isinstance(item.get("candidate_id"), str)
+                    })[:MAX_TIME_BUDGET_DEFERRED_IDENTITIES],
+                    deferred_batch_id=batch_id,
+                )
             settled = _reconcile_assisted_batch(
                 deepcopy(batch), endpoint, store, control, runtime,
             )
@@ -2312,6 +2442,14 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
             }
+            candidate_context_pending.update({
+                candidate["candidate_id"]: {candidate["source_id"]}
+                for candidate in state["candidates"].values()
+                if candidate["operation_kind"] in {
+                    "SUPPRESS", "REFRESH", "RESTORE",
+                }
+                and candidate["state"] == "VALIDATED"
+            })
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
@@ -2332,6 +2470,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         control_epoch=control["epoch"],
         source_commit=control["master_sha"],
         quota_reconciliation_required=quota_unknown,
+        time_budget_deferred_count=0,
+        time_budget_deferred_candidate_ids=[],
+        time_budget_deferred_source_count=0,
+        time_budget_deferred_source_ids=[],
     )
     if retired_batches:
         result["batch_retirements"] = retired_batches
@@ -2354,6 +2496,19 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         ]
         for batch in pending:
             batch_id = batch["batch_id"]
+            if runtime_budget is not None \
+                    and not runtime_budget.can_start_finalization(
+                        knowledge_runtime_budget.FINALIZATION_RESERVE_SECONDS,
+                    ):
+                deferred_ids = sorted({
+                    item["candidate_id"] for item in batch.get("items", [])
+                    if isinstance(item, dict)
+                    and isinstance(item.get("candidate_id"), str)
+                })
+                _record_time_budget_deferral(result, deferred_ids)
+                result["deferred_batch_id"] = batch_id
+                result["status"] = "TIME_BUDGET_DEFERRED"
+                return _finalize_time_budget_deferral_summary(result)
             try:
                 if batch.get("status") == "PREPARED":
                     proof = endpoint.canonical_merge(batch_id)
@@ -2403,7 +2558,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             result.setdefault("publication_reconciliations", []).append(outcome)
             if outcome.get("status") != "PUBLISHED":
                 result["status"] = "AUTONOMOUS_RECONCILIATION_HOLD"
-                return result
+                return _finalize_time_budget_deferral_summary(result)
 
     work = []
     batched_candidate_ids = set()
@@ -2465,6 +2620,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
         "PENDING_ATTESTATION", "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
     }
+    maintenance_recovery_started = set()
+    maintenance_recovery_budget_exhausted = False
     for source_id in sorted(recovery_sources):
         saved = [
             candidate for candidate in work
@@ -2476,7 +2633,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         ]
         statuses = []
-        for candidate in saved:
+        for candidate_index, candidate in enumerate(saved):
+            if runtime_budget is not None \
+                    and not runtime_budget.can_start_finalization(600):
+                deferred = [
+                    row["candidate_id"] for row in work
+                    if isinstance(row, dict)
+                    and row.get("candidate_id") not in maintenance_recovery_started
+                    and row.get("state") in {"RECOVERABLE", "READY", "BATCHED"}
+                    and row.get("operation_kind") in {
+                        "SUPPRESS", "REFRESH", "RESTORE",
+                    }
+                    and isinstance(row.get("candidate_id"), str)
+                ]
+                _record_time_budget_deferral(result, deferred)
+                result["status"] = "TIME_BUDGET_DEFERRED"
+                maintenance_recovery_budget_exhausted = True
+                statuses.extend(
+                    "UNAVAILABLE" for _ in saved[candidate_index:]
+                )
+                break
+            maintenance_recovery_started.add(candidate["candidate_id"])
             bindings = context.get("candidate_contexts", {})
             scoped = bindings.get(candidate["candidate_id"]) if isinstance(bindings, dict) else None
             receipt_context = deepcopy(context)
@@ -2502,6 +2679,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             "source_id": source_id,
             "statuses": list(statuses),
         })
+        if maintenance_recovery_budget_exhausted:
+            break
         if any(candidate["state"] == "BATCHED" for candidate in saved):
             observation_blocked_source_ids.add(source_id)
             maintenance_protected_source_ids.add(source_id)
@@ -2552,7 +2731,22 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     and isinstance(row.get("id"), str)}
     extraction_fetches = []
     observed_source_ids = set()
-    for selected in due:
+    deferred_source_identities = set()
+    maintenance_time_budget_exhausted = maintenance_recovery_budget_exhausted
+    for due_index, selected in enumerate(due):
+        if maintenance_time_budget_exhausted:
+            _record_time_budget_source_deferral(
+                result, due, due_index, deferred_source_identities,
+            )
+            result["status"] = "TIME_BUDGET_DEFERRED"
+            break
+        if runtime_budget is not None \
+                and not runtime_budget.can_start_before_soft(20):
+            _record_time_budget_source_deferral(
+                result, due, due_index, deferred_source_identities,
+            )
+            result["status"] = "TIME_BUDGET_DEFERRED"
+            break
         if selected["source_id"] in observation_blocked_source_ids:
             # A durable READY maintenance candidate is replayed from its
             # attested observation; do not refetch or reapply maintenance.
@@ -2593,10 +2787,16 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 extraction_fetches.append((
                     selected, deepcopy(source_row), deepcopy(fetched),
                 ))
-        for item in items:
+        for item_index, item in enumerate(items):
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids \
-                    and candidate["candidate_id"] not in stale_maintenance_ids:
+                    and candidate["candidate_id"] not in stale_maintenance_ids \
+                    and not (
+                        candidate.get("operation_kind") in {
+                            "SUPPRESS", "REFRESH", "RESTORE",
+                        }
+                        and candidate.get("state") == "VALIDATED"
+                    ):
                 # The saved revision is the source of truth for this operation.
                 continue
             if candidate["candidate_id"] in stale_maintenance_ids:
@@ -2612,6 +2812,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if not callable(maintainer):
                     result["held_candidate_ids"].append(candidate["candidate_id"])
                     continue
+                if runtime_budget is not None \
+                        and not runtime_budget.can_start_before_soft(60):
+                    _persist_deferred_maintenance_candidates(
+                        _FencedStore(store, endpoint, control["epoch"], runtime),
+                        items, item_index,
+                    )
+                    _record_time_budget_deferral(
+                        result,
+                        [
+                            row["candidate"]["candidate_id"]
+                            for row in items[item_index:]
+                            if isinstance(row, dict)
+                            and isinstance(row.get("candidate"), dict)
+                            and isinstance(
+                                row["candidate"].get("candidate_id"), str,
+                            )
+                        ],
+                    )
+                    result["status"] = "TIME_BUDGET_DEFERRED"
+                    maintenance_time_budget_exhausted = True
+                    break
                 authority = _receipt_authority(providers, endpoint, control, runtime)
                 fenced_endpoint = _FencedEndpoint(endpoint, control["epoch"], runtime)
                 maintenance_context = _maintenance_candidate_context(
@@ -2779,7 +3000,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             if not callable(extractor) else
             {"status": "NOT_SELECTED", "reason": "no_eligible_verified_source"}
         )
-    if stage != "curate" and not quota_unknown and callable(extractor):
+    if stage != "curate" and not quota_unknown and callable(extractor) \
+            and not maintenance_time_budget_exhausted:
         progress_rows = state.get("extraction_progress", {}) \
             if isinstance(state, dict) else {}
         extraction_eligible = [
@@ -2805,7 +3027,21 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if extraction_pick is not None:
             selected, source_row, fetched = extraction_pick
             saved_state = None
+            extractor_invoked = False
             try:
+                if runtime_budget is not None \
+                        and not runtime_budget.can_start_inference():
+                    result["extractor"] = {
+                        "source_id": selected["source_id"],
+                        "status": "TIME_BUDGET_DEFERRED",
+                    }
+                    deferred_source_identities.add(selected["source_id"])
+                    _record_time_budget_source_deferral(
+                        result, [], 0, deferred_source_identities,
+                    )
+                    result["status"] = "TIME_BUDGET_DEFERRED"
+                    raise StopIteration
+                extractor_invoked = True
                 extraction = extractor(
                     deepcopy(source_row), fetched["normalized_content"], context,
                     store, endpoint, runtime, control["epoch"], _now_utc(clock),
@@ -2839,6 +3075,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     if checked["candidate_id"] not in persisted_work_ids:
                         work.append(checked)
                         persisted_work_ids.add(checked["candidate_id"])
+            except StopIteration:
+                pass
             except Exception:
                 result["extractor"] = {
                     "source_id": selected["source_id"], "status": "FAILED",
@@ -2850,16 +3088,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     _, saved_state = store.load()
                 except Exception:  # noqa: BLE001 - fail closed if quota state is unavailable
                     saved_state = None
-            if isinstance(saved_state, dict):
-                quota_unknown = (
-                    saved_state["budgets"]["curator"]["reconciliation_required"]
-                    or saved_state["budgets"]["extractor"]["reconciliation_required"]
-                )
-            else:
-                quota_unknown = True
+            quota_unknown = _quota_unknown_after_extraction(
+                saved_state, quota_unknown,
+                extractor_invoked=extractor_invoked,
+            )
             result["quota_reconciliation_required"] = quota_unknown
 
-    for candidate in work:
+    for work_index, candidate in enumerate(work):
         if not isinstance(candidate, dict) \
                 or (candidate.get("state") not in {"RECOVERABLE", "READY"}
                     and not (candidate.get("state") == "BATCHED"
@@ -2871,6 +3106,24 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         ident = candidate.get("candidate_id")
         if not isinstance(ident, str):
             continue
+        if runtime_budget is not None \
+                and not runtime_budget.can_start_finalization(600):
+            deferred = [
+                row.get("candidate_id") for row in work[work_index:]
+                if isinstance(row, dict)
+                and isinstance(row.get("candidate_id"), str)
+                and row.get("state") in {"RECOVERABLE", "READY", "BATCHED"}
+                and row.get("operation_kind") in {
+                    "SUPPRESS", "REFRESH", "RESTORE",
+                }
+                and not (
+                    row.get("state") == "BATCHED"
+                    and row.get("candidate_id") not in batched_candidate_ids
+                )
+            ]
+            _record_time_budget_deferral(result, deferred)
+            result["status"] = "TIME_BUDGET_DEFERRED"
+            break
         recovered = _recover_ready_maintenance(
             candidate,
             context,
@@ -2999,11 +3252,12 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                         )
                     except Exception:
                         reconciled = False
-                candidate_id = (
-                    checked["candidate_id"] if checked is not None else
-                    candidate.get("candidate_id", "unknown")
-                    if isinstance(candidate, dict) else "unknown"
-                )
+                if checked is not None:
+                    candidate_id = checked["candidate_id"]
+                elif isinstance(candidate, dict):
+                    candidate_id = candidate.get("candidate_id", "unknown")
+                else:
+                    candidate_id = "unknown"
                 if reconciled:
                     staged.append(candidate_id)
                 else:
@@ -3012,6 +3266,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["held_candidate_ids"] = sorted(set(result["held_candidate_ids"]))
         result["status"] = (
             "QUOTA_RECONCILIATION_REQUIRED" if quota_unknown else
+            "TIME_BUDGET_DEFERRED" if result["time_budget_deferred_count"]
+            or result["time_budget_deferred_source_count"] else
             "MAINTENANCE_STAGED" if staged or result.get(
                 "attestation_pending_candidate_ids",
             ) or result["ready_candidate_ids"] or result["suppressed"]
@@ -3019,12 +3275,12 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             "HELD" if result["held_candidate_ids"] or result["exceptions"]
             else "MAINTENANCE_COMPLETE"
         )
-        return result
+        return _finalize_time_budget_deferral_summary(result)
 
     context["maintenance_observations"] = maintenance_observations
     curator = providers.get("curate")
     seen = set(curated_results)
-    for candidate in work:
+    for work_index, candidate in enumerate(work):
         ident = candidate.get("candidate_id") if isinstance(candidate, dict) else None
         if not isinstance(ident, str) or ident in seen:
             continue
@@ -3044,6 +3300,28 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             result["quota_holds"] += 1
             result["held_candidate_ids"].append(ident)
             continue
+        if runtime_budget is not None \
+                and not runtime_budget.can_start_inference():
+            has_prior_curator_attempt = any(
+                isinstance(attempt, dict)
+                and attempt.get("candidate_id") == ident
+                and attempt.get("kind") == "curator"
+                and attempt.get("status") in {"RESERVED", "CONSUMED"}
+                for attempt in state.get("attempts", {}).values()
+            )
+            if has_prior_curator_attempt \
+                    and not runtime_budget.can_start_finalization(600):
+                deferred = _unprocessed_candidate_ids(work, work_index)
+                _persist_deferred_candidates(
+                    _FencedStore(store, endpoint, control["epoch"], runtime),
+                    work[work_index:],
+                )
+                _record_time_budget_deferral(result, deferred)
+                result["held_candidate_ids"] = sorted(set(
+                    result["held_candidate_ids"] + deferred,
+                ))
+                result["status"] = "TIME_BUDGET_DEFERRED"
+                break
         if not callable(curator):
             result["held_candidate_ids"].append(ident)
             continue
@@ -3080,6 +3358,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     endpoint,
                     control["epoch"],
                     runtime,
+                    runtime_budget,
                 ),
                 providers.get("fetch_evidence"),
                 clock,
@@ -3095,6 +3374,19 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             })
             result["held_candidate_ids"].append(ident)
             continue
+        if isinstance(curated, dict) \
+                and curated.get("reason") == "time_budget_deferred":
+            deferred = _unprocessed_candidate_ids(work, work_index)
+            _persist_deferred_candidates(
+                _FencedStore(store, endpoint, control["epoch"], runtime),
+                work[work_index:],
+            )
+            _record_time_budget_deferral(result, deferred)
+            result["held_candidate_ids"] = sorted(set(
+                result["held_candidate_ids"] + deferred,
+            ))
+            result["status"] = "TIME_BUDGET_DEFERRED"
+            break
         if isinstance(curated, dict) and (
             curated.get("state") == "WAIT_QUOTA"
             or (curated.get("state") == "RECOVERABLE"
@@ -3166,14 +3458,14 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             # Other observations and candidates may progress, but never add
             # another merge while an older active identity is unresolved.
             result["status"] = "STALE_BATCH_HOLD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
         if len(active) != 1:
             result["status"] = "ACTIVE_BATCH_HELD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
         expected_batch_id = next(iter(active))
         if not batched_candidate_ids_by_batch[expected_batch_id] <= set(result["ready_candidate_ids"]):
             result["status"] = "ACTIVE_BATCH_HELD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
     if result["ready_candidate_ids"] and mode in {"assisted", "autonomous"}:
         ready_for_batch = [
             validate_candidate(curated_results[ident]["candidate"])
@@ -3201,18 +3493,35 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 candidate for candidate in ready_for_batch
                 if candidate["candidate_id"] in first_batch_candidates
             ]
-        _prepare_and_publish(
-            ready_for_batch,
-            curated_results,
-            context,
-            store,
-            endpoint,
-            control,
-            runtime,
-            mode,
-            result,
-            expected_batch_id=expected_batch_id,
-        )
+        if runtime_budget is not None \
+                and not runtime_budget.can_start_finalization(
+                    knowledge_runtime_budget.FINALIZATION_RESERVE_SECONDS,
+                ):
+            deferred = sorted({
+                candidate["candidate_id"] for candidate in ready_for_batch
+            })
+            _record_time_budget_deferral(result, deferred)
+            result["status"] = "TIME_BUDGET_DEFERRED"
+        else:
+            budget_options = (
+                {"runtime_budget": runtime_budget}
+                if runtime_budget is not None else {}
+            )
+            _prepare_and_publish(
+                ready_for_batch,
+                curated_results,
+                context,
+                store,
+                endpoint,
+                control,
+                runtime,
+                mode,
+                result,
+                expected_batch_id=expected_batch_id,
+                **budget_options,
+            )
+    elif result["status"] == "TIME_BUDGET_DEFERRED":
+        result["status"] = "TIME_BUDGET_DEFERRED"
     elif quota_unknown:
         result["status"] = "QUOTA_RECONCILIATION_REQUIRED"
     elif result["ready_candidate_ids"]:
@@ -3225,7 +3534,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["status"] = "NO_ELIGIBLE_CANDIDATES"
     else:
         result["status"] = "HELD"
-    return result
+    return _finalize_time_budget_deferral_summary(result)
 
 
 def migration_report(observations, canonical_registry, ledgers):

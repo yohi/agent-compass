@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import knowledge_curator
+import knowledge_runtime_budget
 from knowledge_curator import (
     CuratorProvider,
     advance_state,
@@ -48,6 +49,227 @@ def raw_envelope(*decisions):
 
 
 class KnowledgeCuratorTests(unittest.TestCase):
+    def test_time_budget_defers_every_inference_purpose_before_reservation(self):
+        for purpose in ("initial", "technical", "evidence", "confirmation"):
+            with self.subTest(purpose=purpose):
+                candidate_value = candidate()
+                state = empty_state()
+                state["candidates"][candidate_value["candidate_id"]] = copy.deepcopy(
+                    candidate_value,
+                )
+                store = InMemoryStore(state)
+                endpoint = ReceiptEndpoint()
+                provider = MockProvider(endpoint)
+                provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+                    5400.0, monotonic=lambda: 5400.0,
+                )
+
+                result = knowledge_curator._infer_one(
+                    candidate_value, context_for(candidate_value), purpose, store,
+                    provider, TestClock(), trusted_authority(),
+                )
+
+                _, saved = store.load()
+                self.assertEqual(result["reason"], "time_budget_deferred")
+                self.assertEqual(saved["attempts"], {})
+                self.assertEqual(provider.calls, 0)
+
+    def test_fallback_does_not_reserve_after_started_request_uses_budget(self):
+        now = [3000.0]
+        self.provider.routes.append({
+            "provider": "nvidia", "model": "fixture/fallback", "max_tokens": 1024,
+        })
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            10000.0, monotonic=lambda: now[0],
+        )
+        self.provider.responses = [ValueError("synthetic transport failure")]
+        self.provider.on_answer = lambda: now.__setitem__(0, 9400.0)
+
+        result = self.run_curate()
+
+        _, state = self.store.load()
+        reservations = [
+            row for row in state["attempts"].values()
+            if row["candidate_id"] == self.candidate["candidate_id"]
+        ]
+        self.assertEqual(result["reason"], "time_budget_deferred")
+        self.assertEqual(self.provider.calls, 1)
+        self.assertEqual(len(reservations), 1)
+        self.assertEqual(reservations[0]["status"], "RESERVED")
+
+    def test_budget_expiry_after_reservation_releases_confirmed_unsent_request(self):
+        ticks = self._fake_monotonic
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            3000.0, monotonic=lambda: ticks[0],
+        )
+
+        class SlowStore(InMemoryStore):
+            def commit(inner_self, *args):
+                ticks[0] += 1000.0
+                return super().commit(*args)
+
+        self.store = SlowStore(self.store.load()[1])
+
+        result = self.run_curate()
+
+        _, state = self.store.load()
+        reservations = [
+            row for row in state["attempts"].values()
+            if row["candidate_id"] == self.candidate["candidate_id"]
+        ]
+        self.assertEqual(result["reason"], "time_budget_deferred")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(reservations, [])
+        self.assertEqual(state["budgets"]["curator"]["daily"], 0)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 0)
+
+    def test_failed_unsent_reservation_release_is_unresolved_not_transport(self):
+        for decisions in ((True, False, False), (True, True, False)):
+            with self.subTest(decisions=decisions):
+                self._fake_monotonic[0] = 1000.0
+                base_state = empty_state()
+                base_state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+                    self.candidate,
+                )
+                self.store = InMemoryStore(base_state)
+                budget_decisions = iter(decisions)
+                self.provider.calls = 0
+                self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+                    5000.0, monotonic=lambda: self._fake_monotonic[0],
+                )
+                self.provider.runtime_budget.can_start_before_soft = (
+                    lambda *_: next(budget_decisions)
+                )
+
+                class FailingRestoreStore(InMemoryStore):
+                    def __init__(inner_self, state):
+                        super().__init__(state)
+                        inner_self.commits = 0
+
+                    def commit(inner_self, *args):
+                        inner_self.commits += 1
+                        if inner_self.commits == 2:
+                            raise OSError("state restore unavailable")
+                        return super().commit(*args)
+
+                self.store = FailingRestoreStore(self.store.load()[1])
+                result = self.run_curate(run_id=910)
+
+                _, state = self.store.load()
+                self.assertEqual(result["reason"], "inference_reservation_unresolved")
+                self.assertEqual(self.provider.calls, 0)
+                self.assertEqual(self.store.commits, 2)
+                self.assertEqual(len(state["attempts"]), 1)
+                self.assertEqual(state["budgets"]["curator"]["daily"], 1)
+                self.assertEqual(state["budgets"]["curator"]["monthly"], 1)
+
+    def test_unsent_release_with_concurrent_state_change_stays_unresolved(self):
+        class ConcurrentStore(InMemoryStore):
+            def __init__(inner_self, state):
+                super().__init__(state)
+                inner_self.commits = 0
+                inner_self.raced = False
+
+            def commit(inner_self, *args):
+                result = super().commit(*args)
+                inner_self.commits += 1
+                return result
+
+            def load(inner_self):
+                head, state = super().load()
+                if inner_self.commits == 1 and not inner_self.raced:
+                    state["candidates"][self.candidate["candidate_id"]]["state"] = (
+                        "RECOVERABLE"
+                    )
+                    inner_self.raced = True
+                    super().commit(head, state)
+                    return super().load()
+                return head, state
+
+        base_state = empty_state()
+        base_state["candidates"][self.candidate["candidate_id"]] = copy.deepcopy(
+            self.candidate,
+        )
+        self.store = ConcurrentStore(base_state)
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            5000.0, monotonic=lambda: self._fake_monotonic[0],
+        )
+        budget_decisions = iter((True, False))
+        self.provider.runtime_budget.can_start_before_soft = (
+            lambda *_: next(budget_decisions)
+        )
+
+        result = self.run_curate(run_id=911)
+
+        _, state = self.store.load()
+        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["state"],
+                         "RECOVERABLE")
+        self.assertEqual(len(state["attempts"]), 1)
+
+    def test_budget_expiry_during_spacing_leaves_candidate_unreserved_and_retryable(self):
+        ticks = self._fake_monotonic
+        ticks[0] = 4485.0
+        class FixedClock:
+            instant = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+            def __call__(self):
+                return self.instant
+
+        self.clock = FixedClock()
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            6000.0, monotonic=lambda: ticks[0],
+        )
+        self._sleep_patch.stop()
+        self._sleep_patch = patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: ticks.__setitem__(
+                0, ticks[0] + seconds + 1,
+            ),
+        )
+        self._sleep_patch.start()
+
+        deferred = self.run_curate()
+
+        _, state = self.store.load()
+        self.assertEqual(deferred["reason"], "time_budget_deferred")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(state["attempts"], {})
+        self.assertEqual(state["budgets"]["curator"]["daily"], 0)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 0)
+
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            10000.0, monotonic=lambda: ticks[0],
+        )
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        resumed = self.run_curate(deferred["candidate"], run_id=902)
+
+        self.assertEqual(resumed["reason"], "attestation_pending")
+        self.assertEqual(self.provider.calls, 1)
+
+    def test_unreserved_time_budget_deferral_resumes_on_next_run(self):
+        now = [5400.0]
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            5400.0, monotonic=lambda: now[0],
+        )
+
+        deferred = self.run_curate()
+
+        self.assertEqual(deferred["reason"], "time_budget_deferred")
+        self.assertEqual(self.provider.calls, 0)
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            11000.0, monotonic=lambda: now[0],
+        )
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+
+        resumed = self.run_curate(
+            deferred["candidate"], run_id=901,
+        )
+
+        self.assertEqual(resumed["reason"], "attestation_pending")
+        self.assertEqual(self.provider.calls, 1)
+
     def test_extractor_revision_cannot_launder_provenance(self):
         original = typed_candidate()
         original["provenance"]["origin"] = "gemini-extractor"
