@@ -1036,7 +1036,10 @@ def _summary(status, **fields):
 
 
 def _record_time_budget_deferral(result, candidate_ids):
+    prior = result.get("time_budget_deferred_candidate_ids", [])
     identities = sorted({
+        ident for ident in prior if isinstance(ident, str)
+    } | {
         ident for ident in candidate_ids if isinstance(ident, str)
     })
     result["time_budget_deferred_count"] = len(identities)
@@ -2539,6 +2542,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
         "PENDING_ATTESTATION", "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
     }
+    maintenance_recovery_started = set()
+    maintenance_recovery_budget_exhausted = False
     for source_id in sorted(recovery_sources):
         saved = [
             candidate for candidate in work
@@ -2550,7 +2555,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         ]
         statuses = []
-        for candidate in saved:
+        for candidate_index, candidate in enumerate(saved):
+            if runtime_budget is not None \
+                    and not runtime_budget.can_start_finalization(600):
+                deferred = [
+                    row["candidate_id"] for row in work
+                    if isinstance(row, dict)
+                    and row.get("candidate_id") not in maintenance_recovery_started
+                    and row.get("state") in {"RECOVERABLE", "READY", "BATCHED"}
+                    and row.get("operation_kind") in {
+                        "SUPPRESS", "REFRESH", "RESTORE",
+                    }
+                    and isinstance(row.get("candidate_id"), str)
+                ]
+                _record_time_budget_deferral(result, deferred)
+                result["status"] = "TIME_BUDGET_DEFERRED"
+                maintenance_recovery_budget_exhausted = True
+                statuses.extend(
+                    "UNAVAILABLE" for _ in saved[candidate_index:]
+                )
+                break
+            maintenance_recovery_started.add(candidate["candidate_id"])
             bindings = context.get("candidate_contexts", {})
             scoped = bindings.get(candidate["candidate_id"]) if isinstance(bindings, dict) else None
             receipt_context = deepcopy(context)
@@ -2576,6 +2601,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             "source_id": source_id,
             "statuses": list(statuses),
         })
+        if maintenance_recovery_budget_exhausted:
+            break
         if any(candidate["state"] == "BATCHED" for candidate in saved):
             observation_blocked_source_ids.add(source_id)
             maintenance_protected_source_ids.add(source_id)
@@ -2626,7 +2653,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     and isinstance(row.get("id"), str)}
     extraction_fetches = []
     observed_source_ids = set()
+    maintenance_time_budget_exhausted = maintenance_recovery_budget_exhausted
     for selected in due:
+        if maintenance_time_budget_exhausted:
+            break
         if runtime_budget is not None \
                 and not runtime_budget.can_start_before_soft(20):
             result["time_budget_deferred_source_ids"] = sorted({
@@ -2704,12 +2734,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     _record_time_budget_deferral(
                         result,
                         [
-                            row.get("candidate_id")
+                            row["candidate"]["candidate_id"]
                             for row in items[item_index:]
                             if isinstance(row, dict)
+                            and isinstance(row.get("candidate"), dict)
+                            and isinstance(
+                                row["candidate"].get("candidate_id"), str,
+                            )
                         ],
                     )
                     result["status"] = "TIME_BUDGET_DEFERRED"
+                    maintenance_time_budget_exhausted = True
                     break
                 authority = _receipt_authority(providers, endpoint, control, runtime)
                 fenced_endpoint = _FencedEndpoint(endpoint, control["epoch"], runtime)
@@ -2878,7 +2913,8 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             if not callable(extractor) else
             {"status": "NOT_SELECTED", "reason": "no_eligible_verified_source"}
         )
-    if stage != "curate" and not quota_unknown and callable(extractor):
+    if stage != "curate" and not quota_unknown and callable(extractor) \
+            and not maintenance_time_budget_exhausted:
         progress_rows = state.get("extraction_progress", {}) \
             if isinstance(state, dict) else {}
         extraction_eligible = [
@@ -2984,6 +3020,24 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         ident = candidate.get("candidate_id")
         if not isinstance(ident, str):
             continue
+        if runtime_budget is not None \
+                and not runtime_budget.can_start_finalization(600):
+            deferred = [
+                row.get("candidate_id") for row in work[work_index:]
+                if isinstance(row, dict)
+                and isinstance(row.get("candidate_id"), str)
+                and row.get("state") in {"RECOVERABLE", "READY", "BATCHED"}
+                and row.get("operation_kind") in {
+                    "SUPPRESS", "REFRESH", "RESTORE",
+                }
+                and not (
+                    row.get("state") == "BATCHED"
+                    and row.get("candidate_id") not in batched_candidate_ids
+                )
+            ]
+            _record_time_budget_deferral(result, deferred)
+            result["status"] = "TIME_BUDGET_DEFERRED"
+            break
         recovered = _recover_ready_maintenance(
             candidate,
             context,

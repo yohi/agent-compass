@@ -3027,6 +3027,51 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             self.assertEqual(diagnostic["run_attempt"], 2)
             self.assertNotIn(secret, output.getvalue())
 
+    def test_cli_github_actions_without_deadline_fails_closed_before_pipeline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary) / "checkout"
+            checkout.mkdir()
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_ACTIONS": "true",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": temporary,
+            }
+            output = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint",
+                    return_value=endpoint,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_state, "GitStateBackend",
+                ),
+                mock.patch.object(
+                    knowledge_github, "build_providers", return_value={},
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline, "run",
+                ) as pipeline_run,
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "curate"])
+
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "status": "ADAPTER_UNAVAILABLE",
+            "stage": "curate",
+            "operation": "runtime_budget",
+            "error_code": "VALUE_ERROR",
+            "exception_type": "ValueError",
+            "run_id": 101,
+            "run_attempt": 2,
+        })
+        pipeline_run.assert_not_called()
+
     def test_curate_snapshot_failure_retains_handoff_and_fails(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -3038,6 +3083,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
             environment = {
                 "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC": "9999999999",
                 "GITHUB_RUN_ID": "101",
                 "GITHUB_RUN_ATTEMPT": "2",
                 "RUNNER_TEMP": temporary,

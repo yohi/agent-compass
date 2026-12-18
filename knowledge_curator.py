@@ -7,6 +7,7 @@ import threading
 import time
 
 import advisory
+import knowledge_runtime_budget
 from knowledge_state import (
     DEFAULT_CURATOR_QUOTA,
     curator_quota_from_environment,
@@ -54,7 +55,11 @@ class InferenceEffectUnresolved(ValueError):
         super().__init__(reasons.get(status, "inference_reconcile_required"))
 
 
-def _answer_with_spacing(provider, route, prompt):
+class PreSendBudgetExpired(Exception):
+    """The request is still known to be unsent because budget expired."""
+
+
+def _answer_with_spacing(provider, route, prompt, *, before_send=None):
     """Serialize provider calls and space their actual start times."""
     global _last_provider_request_at
     with _provider_request_lock:
@@ -64,6 +69,8 @@ def _answer_with_spacing(provider, route, prompt):
             )
             if remaining > 0:
                 time.sleep(remaining)
+        if callable(before_send) and not before_send():
+            raise PreSendBudgetExpired()
         _last_provider_request_at = time.monotonic()
         return provider.answer_items(route, prompt)
 
@@ -581,6 +588,7 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
              "candidate_state_changed")
     current = validate_candidate(current)
     state["candidates"][candidate["candidate_id"]] = current
+    state_before_reservation = deepcopy(state)
     now = clock()
     reservation = reserve(
         state,
@@ -619,8 +627,26 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         state_candidate["attempts"]["recovery"] = min(4, state_candidate["attempts"]["recovery"] + 1)
     state_candidate["state"] = "RECOVERABLE"
     request_window_started = now.timestamp()
-    store.commit(head, state)
+    reservation_head = store.commit(head, state)
     candidate = deepcopy(state_candidate)
+
+    def release_unsent():
+        latest_head, latest = store.load()
+        if latest_head != reservation_head:
+            return False
+        latest_reservation = latest["attempts"].get(reservation["reservation_id"])
+        if not isinstance(latest_reservation, dict) \
+                or latest_reservation.get("status") != "RESERVED" \
+                or latest_reservation.get("candidate_id") != candidate["candidate_id"]:
+            return False
+        store.commit(latest_head, state_before_reservation)
+        return True
+
+    def enough_post_spacing_budget():
+        return runtime_budget is None or runtime_budget.can_start_before_soft(
+            knowledge_runtime_budget.PROVIDER_TIMEOUT_SECONDS
+            + knowledge_runtime_budget.RECEIPT_TIMEOUT_SECONDS,
+        )
 
     failure_stage = "transport"
     try:
@@ -628,18 +654,37 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         remaining_spacing = 15 - (sent_at.timestamp() - request_window_started)
         if remaining_spacing > 0:
             time.sleep(remaining_spacing)
-        if runtime_budget is not None and not runtime_budget.can_start_inference():
+        if not enough_post_spacing_budget():
+            if release_unsent():
+                return _result(
+                    state_before_reservation["candidates"][candidate["candidate_id"]],
+                    state_before_reservation["candidates"][candidate["candidate_id"]]["state"],
+                    "time_budget_deferred", time_budget_deferred=True,
+                )
             return _result(
                 candidate, "RECOVERABLE", "inference_reservation_unresolved",
                 reservation_id=reservation["reservation_id"],
             )
         failure_stage = "transport"
-        raw = _answer_with_spacing(provider, route, prompt)
+        raw = _answer_with_spacing(
+            provider, route, prompt, before_send=enough_post_spacing_budget,
+        )
         failure_stage = "decision"
         if isinstance(raw, dict):
             raw = canonical(raw).decode("utf-8")
         decisions = parse_decisions(raw, [candidate])
         decision = decisions[0]
+    except PreSendBudgetExpired:
+        if release_unsent():
+            original = state_before_reservation["candidates"][candidate["candidate_id"]]
+            return _result(
+                original, original["state"], "time_budget_deferred",
+                time_budget_deferred=True,
+            )
+        return _result(
+            candidate, "RECOVERABLE", "inference_reservation_unresolved",
+            reservation_id=reservation["reservation_id"],
+        )
     except InferenceEffectUnresolved as exc:
         # Reservation and RECOVERABLE state precede the send. Do not write
         # under expired control, retry, or mistake reconciliation for a decision.

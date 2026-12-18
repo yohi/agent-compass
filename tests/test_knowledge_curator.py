@@ -97,7 +97,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(len(reservations), 1)
         self.assertEqual(reservations[0]["status"], "RESERVED")
 
-    def test_budget_expiry_after_reservation_holds_without_refund_or_send(self):
+    def test_budget_expiry_after_reservation_releases_confirmed_unsent_request(self):
         ticks = self._fake_monotonic
         self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
             3000.0, monotonic=lambda: ticks[0],
@@ -117,10 +117,51 @@ class KnowledgeCuratorTests(unittest.TestCase):
             row for row in state["attempts"].values()
             if row["candidate_id"] == self.candidate["candidate_id"]
         ]
-        self.assertEqual(result["reason"], "inference_reservation_unresolved")
+        self.assertEqual(result["reason"], "time_budget_deferred")
         self.assertEqual(self.provider.calls, 0)
-        self.assertEqual(len(reservations), 1)
-        self.assertEqual(reservations[0]["status"], "RESERVED")
+        self.assertEqual(reservations, [])
+        self.assertEqual(state["budgets"]["curator"]["daily"], 0)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 0)
+
+    def test_budget_expiry_during_spacing_leaves_candidate_unreserved_and_retryable(self):
+        ticks = self._fake_monotonic
+        ticks[0] = 4485.0
+        class FixedClock:
+            instant = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
+
+            def __call__(self):
+                return self.instant
+
+        self.clock = FixedClock()
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            6000.0, monotonic=lambda: ticks[0],
+        )
+        self._sleep_patch.stop()
+        self._sleep_patch = patch(
+            "knowledge_curator.time.sleep",
+            side_effect=lambda seconds: ticks.__setitem__(
+                0, ticks[0] + seconds + 1,
+            ),
+        )
+        self._sleep_patch.start()
+
+        deferred = self.run_curate()
+
+        _, state = self.store.load()
+        self.assertEqual(deferred["reason"], "time_budget_deferred")
+        self.assertEqual(self.provider.calls, 0)
+        self.assertEqual(state["attempts"], {})
+        self.assertEqual(state["budgets"]["curator"]["daily"], 0)
+        self.assertEqual(state["budgets"]["curator"]["monthly"], 0)
+
+        self.provider.runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+            10000.0, monotonic=lambda: ticks[0],
+        )
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        resumed = self.run_curate(deferred["candidate"], run_id=902)
+
+        self.assertEqual(resumed["reason"], "attestation_pending")
+        self.assertEqual(self.provider.calls, 1)
 
     def test_unreserved_time_budget_deferral_resumes_on_next_run(self):
         now = [5400.0]
