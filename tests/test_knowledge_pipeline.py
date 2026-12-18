@@ -2110,6 +2110,21 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(deferred, ["current", "later"])
 
+    def test_time_budget_deferred_count_is_independent_of_display_cap(self):
+        result = {}
+        first_batch = [f"candidate-{index:03}" for index in range(102)]
+
+        knowledge_pipeline._record_time_budget_deferral(result, first_batch)
+        knowledge_pipeline._record_time_budget_deferral(
+            result, ["candidate-102"],
+        )
+
+        self.assertEqual(result["time_budget_deferred_count"], 103)
+        self.assertEqual(
+            len(result["time_budget_deferred_candidate_ids"]),
+            knowledge_pipeline.MAX_TIME_BUDGET_DEFERRED_IDENTITIES,
+        )
+
     def test_deferred_maintenance_observation_candidates_are_persisted(self):
         semantic = make_candidate()
         context = shared_pipeline_context(make_context(semantic))

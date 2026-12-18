@@ -1036,16 +1036,27 @@ def _summary(status, **fields):
 
 
 def _record_time_budget_deferral(result, candidate_ids):
-    prior = result.get("time_budget_deferred_candidate_ids", [])
-    identities = sorted({
-        ident for ident in prior if isinstance(ident, str)
-    } | {
+    identities = result.get("_time_budget_deferred_candidate_id_set")
+    if not isinstance(identities, set):
+        identities = {
+            ident for ident in result.get(
+                "time_budget_deferred_candidate_ids", [],
+            )
+            if isinstance(ident, str)
+        }
+        result["_time_budget_deferred_candidate_id_set"] = identities
+    identities.update(
         ident for ident in candidate_ids if isinstance(ident, str)
-    })
+    )
     result["time_budget_deferred_count"] = len(identities)
-    result["time_budget_deferred_candidate_ids"] = identities[
+    result["time_budget_deferred_candidate_ids"] = sorted(identities)[
         :MAX_TIME_BUDGET_DEFERRED_IDENTITIES
     ]
+
+
+def _finalize_time_budget_deferral_summary(result):
+    result.pop("_time_budget_deferred_candidate_id_set", None)
+    return result
 
 
 def _unprocessed_candidate_ids(work, start_index):
@@ -2474,7 +2485,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 _record_time_budget_deferral(result, deferred_ids)
                 result["deferred_batch_id"] = batch_id
                 result["status"] = "TIME_BUDGET_DEFERRED"
-                return result
+                return _finalize_time_budget_deferral_summary(result)
             try:
                 if batch.get("status") == "PREPARED":
                     proof = endpoint.canonical_merge(batch_id)
@@ -2524,7 +2535,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             result.setdefault("publication_reconciliations", []).append(outcome)
             if outcome.get("status") != "PUBLISHED":
                 result["status"] = "AUTONOMOUS_RECONCILIATION_HOLD"
-                return result
+                return _finalize_time_budget_deferral_summary(result)
 
     work = []
     batched_candidate_ids = set()
@@ -3235,7 +3246,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             "HELD" if result["held_candidate_ids"] or result["exceptions"]
             else "MAINTENANCE_COMPLETE"
         )
-        return result
+        return _finalize_time_budget_deferral_summary(result)
 
     context["maintenance_observations"] = maintenance_observations
     curator = providers.get("curate")
@@ -3410,14 +3421,14 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             # Other observations and candidates may progress, but never add
             # another merge while an older active identity is unresolved.
             result["status"] = "STALE_BATCH_HOLD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
         if len(active) != 1:
             result["status"] = "ACTIVE_BATCH_HELD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
         expected_batch_id = next(iter(active))
         if not batched_candidate_ids_by_batch[expected_batch_id] <= set(result["ready_candidate_ids"]):
             result["status"] = "ACTIVE_BATCH_HELD"
-            return result
+            return _finalize_time_budget_deferral_summary(result)
     if result["ready_candidate_ids"] and mode in {"assisted", "autonomous"}:
         ready_for_batch = [
             validate_candidate(curated_results[ident]["candidate"])
@@ -3486,7 +3497,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["status"] = "NO_ELIGIBLE_CANDIDATES"
     else:
         result["status"] = "HELD"
-    return result
+    return _finalize_time_budget_deferral_summary(result)
 
 
 def migration_report(observations, canonical_registry, ledgers):
