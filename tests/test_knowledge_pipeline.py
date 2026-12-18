@@ -638,7 +638,7 @@ def resume_saved_candidates(store, endpoint, provider, *, discover=None):
         "assisted",
         store,
         {
-            "discover_candidates": discover or (lambda *_: []),
+            "discover_candidates": discover or (lambda *_, **__: []),
             "curate": curate,
             "curator_provider": provider,
         },
@@ -731,7 +731,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         first = knowledge_pipeline.run(
             "assisted", store,
-            {"discover_candidates": lambda *_: [child, unrelated]},
+            {"discover_candidates": lambda *_, **__: [child, unrelated]},
             endpoint, Clock(), stage="maintenance",
         )
         _, after_first = store.load()
@@ -741,7 +741,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.runtime.update({"run_id": 301, "job_id": 302})
         second = knowledge_pipeline.run(
             "assisted", store,
-            {"discover_candidates": lambda *_: [child, parent]},
+            {"discover_candidates": lambda *_, **__: [child, parent]},
             endpoint, Clock(), stage="maintenance",
         )
         _, after_second = store.load()
@@ -754,6 +754,69 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertIn("candidate_dependency_unavailable", {
             item["reason"] for item in first.get("exceptions", [])
         })
+
+    def test_discovery_provider_receives_only_persisted_registration_resume_rows(self):
+        _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
+        candidates = []
+        for ident, kind, state_name, status in (
+            ("a", "SOURCE_REGISTER", "READY", "CONSUMED"),
+            ("b", "MODEL_REGISTER", "VALIDATED", "RESERVED"),
+            ("c", "MODEL_LIFECYCLE_UPDATE", "DISCOVERED", None),
+            ("d", "SOURCE_REGISTER", "MERGED", "CONSUMED"),
+            ("e", "MODEL_REGISTER", "BATCHED", "CONSUMED"),
+        ):
+            candidate = make_candidate(candidate_id=ident * 64)
+            candidate["type"] = kind
+            candidate["state"] = state_name
+            candidate["attempts"] = {
+                "extraction": 0, "curation": 1 if status else 0,
+                "recovery": 0, "revision": 0, "evidence": 0,
+            }
+            candidates.append((candidate, status))
+        state = base_store.load()[1]
+        for candidate, status in candidates:
+            state["candidates"][candidate["candidate_id"]] = candidate
+            if status is None:
+                continue
+            reservation_id = "f" * 64 if status == "CONSUMED" \
+                and candidate["candidate_id"].startswith("a") else (
+                    "1" * 64 if status == "RESERVED" else (
+                        "2" * 64 if candidate["candidate_id"].startswith("d")
+                        else "3" * 64
+                    )
+                )
+            state["attempts"][reservation_id] = {
+                "reservation_id": reservation_id,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "provider": "fixture",
+                "model": "fixture-model",
+                "purpose": "decision",
+                "role": "classify",
+                "reserved_at": "2026-12-05T00:00:00Z",
+                "status": status,
+            }
+        store = InMemoryStore(state)
+        received = []
+
+        def discover(_snapshot, _today, *, resume_candidates=()):
+            received.extend(resume_candidates)
+            return []
+
+        knowledge_pipeline.run(
+            "assisted", store, {"discover_candidates": discover},
+            endpoint, Clock(), stage="maintenance",
+        )
+
+        self.assertEqual(
+            [(priority, saved["candidate_id"]) for priority, saved in received],
+            [
+                (0, candidates[0][0]["candidate_id"]),
+                (1, candidates[1][0]["candidate_id"]),
+                (2, candidates[2][0]["candidate_id"]),
+            ],
+        )
+        self.assertEqual(received[0][1], candidates[0][0])
 
     def test_failed_parent_persistence_holds_child_but_saves_unrelated_candidate(self):
         _saved, _observation, base_store, endpoint = saved_pending_maintenance_fixture()
@@ -776,7 +839,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         store = ParentCommitFailsOnce(base_store.load()[1])
         result = knowledge_pipeline.run(
             "assisted", store,
-            {"discover_candidates": lambda *_: [child, unrelated, parent]},
+            {"discover_candidates": lambda *_, **__: [child, unrelated, parent]},
             endpoint, Clock(), stage="maintenance",
         )
 
@@ -798,7 +861,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         result = knowledge_pipeline.run(
             "assisted", store,
-            {"discover_candidates": lambda *_: [child]},
+            {"discover_candidates": lambda *_, **__: [child]},
             endpoint, Clock(), stage="maintenance",
         )
 
@@ -847,7 +910,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         store = ParentCommitResponseLost(base_store.load()[1])
         result = knowledge_pipeline.run(
             "assisted", store,
-            {"discover_candidates": lambda *_: [child, parent]},
+            {"discover_candidates": lambda *_, **__: [child, parent]},
             endpoint, Clock(), stage="maintenance",
         )
 
@@ -1120,7 +1183,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 {
                     "fetch_source": fetch,
                     "extract": extract,
-                    "discover_candidates": lambda *_: discovered.append(True) or [],
+                    "discover_candidates": lambda *_, **__: discovered.append(True) or [],
                 },
                 endpoint,
                 Clock(),
@@ -1774,7 +1837,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         self.assertEqual(selected, ["changed"])
 
-    def test_ready_resume_source_does_not_block_extraction_pick(self):
+    def test_ready_resume_source_can_win_eligible_extraction_pick(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         ready_source = copy.deepcopy(
             endpoint.snapshot["context"]["sources"][candidate["source_id"]],
@@ -1817,7 +1880,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
 
         self.assertEqual(candidate["source_id"], "codex-harness")
-        self.assertEqual(selected, ["aaa"])
+        self.assertEqual(selected, ["codex-harness"])
 
     def test_curator_fence_outcomes_never_trigger_retry_or_replay(self):
         for scenario, expected_calls, reason in (
@@ -1994,7 +2057,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 mode,
                 store,
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_args: copy.deepcopy(receipt),
                 },
                 endpoint,
@@ -2009,7 +2072,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         store = CountingStore()
         calls = []
         providers = {
-            "discover_candidates": lambda *_: calls.append("discover") or [],
+            "discover_candidates": lambda *_, **__: calls.append("discover") or [],
             "fetch_source": lambda *_: calls.append("fetch"),
             "curate": lambda *_: calls.append("curate"),
         }
@@ -2030,7 +2093,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         store = CountingStore()
         calls = []
         providers = {
-            "discover_candidates": lambda *_: [copy.deepcopy(candidate)],
+            "discover_candidates": lambda *_, **__: [copy.deepcopy(candidate)],
             "curate": lambda *_: calls.append("curate"),
         }
 
@@ -2083,7 +2146,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                         "final_url": source_row["url"],
                         "complete": True,
                     },
-                    "discover_candidates": lambda *_: [],
+                    "discover_candidates": lambda *_, **__: [],
                     "curate": lambda *_: self.fail(
                         "maintenance stage must not invoke curation",
                     ),
@@ -2118,7 +2181,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [],
+                    "discover_candidates": lambda *_, **__: [],
                     "fetch_source": lambda *_: {
                         "status": "UNAVAILABLE",
                         "error": "network_or_io_error",
@@ -2166,7 +2229,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: [],
+                "discover_candidates": lambda *_, **__: [],
                 "curate": lambda *_: calls.append(candidate["candidate_id"]),
             },
             endpoint,
@@ -2204,7 +2267,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             return outcome
 
         providers = {
-            "discover_candidates": lambda *_: calls.append("discover") or [],
+            "discover_candidates": lambda *_, **__: calls.append("discover") or [],
             "fetch_source": lambda *_: calls.append("fetch"),
             "curate": curate,
         }
@@ -2299,7 +2362,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         candidate_context = make_context(candidate)
         seen = []
 
-        def discover(snapshot, _today):
+        def discover(snapshot, _today, *, resume_candidates=()):
+            self.assertEqual(resume_candidates, [])
             snapshot["context"]["candidate_contexts"][
                 candidate["candidate_id"]
             ] = copy.deepcopy(candidate_context)
@@ -2390,7 +2454,7 @@ class KnowledgePipelineTests(unittest.TestCase):
 
         calls = []
         providers = {
-            "discover_candidates": lambda *_: calls.append("discover") or [],
+            "discover_candidates": lambda *_, **__: calls.append("discover") or [],
             "fetch_source": lambda *_: calls.append("fetch"),
             "curate": lambda *_: calls.append("curate"),
         }
@@ -2413,7 +2477,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: calls.append("discover") or [],
+                "discover_candidates": lambda *_, **__: calls.append("discover") or [],
                 "fetch_source": lambda *_: calls.append("fetch"),
                 "curate": lambda *_: calls.append("curate"),
             },
@@ -2477,7 +2541,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: self.fail(
+                    "discover_candidates": lambda *_, **__: self.fail(
                         "saved batch recovery must not rediscover",
                     ),
                     "curate": lambda *_: curate_calls.append(candidate["candidate_id"])
@@ -2561,7 +2625,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [],
+                    "discover_candidates": lambda *_, **__: [],
                     "fetch_source": lambda *_: self.fail(
                         "READY maintenance recovery must not refetch",
                     ),
@@ -2841,7 +2905,7 @@ class KnowledgePipelineTests(unittest.TestCase):
     def test_maintenance_stage_reports_recovered_ready_candidate(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         result = knowledge_pipeline.run(
-            "assisted", store, {"discover_candidates": lambda *_: []},
+            "assisted", store, {"discover_candidates": lambda *_, **__: []},
             endpoint, Clock(), stage="maintenance",
         )
         self.assertIn(candidate["candidate_id"], result["ready_candidate_ids"])
@@ -2951,6 +3015,132 @@ class KnowledgePipelineTests(unittest.TestCase):
                 endpoint, Clock(), stage="maintenance",
             )
         self.assertIn(candidate["candidate_id"], maintained)
+
+    def test_uncertain_maintenance_recovery_allows_observation_but_blocks_new_effect(self):
+        candidate, observation, store, endpoint = saved_pending_maintenance_fixture()
+        source_id = candidate["source_id"]
+        source_row = endpoint.snapshot["context"]["sources"][source_id]
+        endpoint.snapshot["sources"] = [source_row]
+        endpoint.control["commit_sha"] = "c" * 40
+        endpoint.runtime["master_sha"] = "c" * 40
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        second_candidate = copy.deepcopy(candidate)
+        second_candidate["candidate_id"] = "c" * 64
+        head, state = store.load()
+        state["candidates"][second_candidate["candidate_id"]] = second_candidate
+        store.commit(head, state)
+        observed_candidate = copy.deepcopy(candidate)
+        observed_candidate["candidate_id"] = "b" * 64
+        observed_candidate["state"] = "DISCOVERED"
+        observed_candidate["provenance"]["checked_at"] = "2026-12-05T12:00:00Z"
+        fetched = []
+        maintained = []
+        extracted = []
+
+        def fetch(row, _today):
+            fetched.append(row["id"])
+            content = "Synthetic complete current source snapshot."
+            return {
+                "complete": True,
+                "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            }
+
+        with (
+            patch.object(
+                knowledge_state, "recover_maintenance_receipt_for_candidate",
+                side_effect=[
+                    {"status": "STALE_MASTER"}, {"status": "UNAVAILABLE"},
+                ],
+            ),
+            patch.object(
+                knowledge_domains, "select_revalidation",
+                return_value=[{"source_id": source_id}],
+            ),
+            patch.object(
+                knowledge_domains, "observe_source",
+                return_value=[{
+                    "candidate": observed_candidate,
+                    "observation": observation,
+                }],
+            ),
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: extracted.append(row["id"]) or {
+                        "status": "CONTINUE", "candidates": [],
+                    },
+                    "maintain": lambda value, *_: maintained.append(
+                        value["candidate_id"],
+                    ),
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(
+            result["maintenance_recovery"][0]["statuses"],
+            ["STALE_MASTER", "UNAVAILABLE"],
+        )
+        self.assertEqual(maintained, [])
+        self.assertEqual(extracted, [source_id])
+        self.assertNotIn(observed_candidate["candidate_id"], store.load()[1]["candidates"])
+
+    def test_unknown_maintenance_recovery_status_is_summarized_as_unavailable(self):
+        malformed = [
+            None, [], {"status": None}, {"status": "NOT_A_STATUS"},
+            {"status": ["UNAVAILABLE"]}, {"status": {"name": "UNAVAILABLE"}},
+            RuntimeError("untrusted receipt response"),
+        ]
+        for recovery_result in malformed:
+            with self.subTest(recovery_result=type(recovery_result).__name__):
+                candidate, _observation, store, endpoint = \
+                    saved_pending_maintenance_fixture()
+                source_id = candidate["source_id"]
+                source_row = endpoint.snapshot["context"]["sources"][source_id]
+                endpoint.snapshot["sources"] = [source_row]
+                endpoint.control["commit_sha"] = "c" * 40
+                endpoint.runtime["master_sha"] = "c" * 40
+                endpoint.snapshot["context"]["master_sha"] = "c" * 40
+                fetched = []
+                recovery_patch = patch.object(
+                    knowledge_state,
+                    "recover_maintenance_receipt_for_candidate",
+                    **(
+                        {"side_effect": recovery_result}
+                        if isinstance(recovery_result, Exception)
+                        else {"return_value": recovery_result}
+                    ),
+                )
+                with (
+                    recovery_patch as recovery_mock,
+                    patch.object(
+                        knowledge_domains, "select_revalidation",
+                        return_value=[{"source_id": source_id}],
+                    ),
+                    patch.object(
+                        knowledge_domains, "observe_source", return_value=[],
+                    ),
+                ):
+                    result = knowledge_pipeline.run(
+                        "assisted", store,
+                        {"fetch_source": lambda row, _: fetched.append(row["id"]) or {
+                            "complete": False,
+                        }},
+                        endpoint, Clock(), stage="maintenance",
+                    )
+
+                self.assertEqual(
+                    result["maintenance_recovery"][0]["statuses"], ["UNAVAILABLE"],
+                )
+                self.assertEqual(fetched, [source_id])
+                if isinstance(recovery_result, Exception):
+                    self.assertIs(recovery_mock.side_effect, recovery_result)
+                else:
+                    self.assertIs(recovery_mock.return_value, recovery_result)
 
     def test_changed_master_and_workflow_allow_reobservation_reaching_maintainer(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
@@ -3203,7 +3393,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(store.load()[1]["candidates"][candidate["candidate_id"]]["state"],
                          "RECOVERABLE")
 
-    def test_maintenance_recovery_outage_never_triggers_new_observation(self):
+    def test_maintenance_recovery_outage_allows_read_only_observation(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         endpoint.snapshot["sources"] = [
             endpoint.snapshot["context"]["sources"][candidate["source_id"]],
@@ -3219,8 +3409,11 @@ class KnowledgePipelineTests(unittest.TestCase):
                 {"fetch_source": lambda source, today: fetched.append(source["id"])},
                 endpoint, Clock(), stage="maintenance",
             )
-        self.assertEqual(fetched, [])
+        self.assertEqual(fetched, [candidate["source_id"]])
         self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertEqual(
+            result["maintenance_recovery"][0]["statuses"], ["UNAVAILABLE"],
+        )
 
     def test_f002_t03_persisted_curated_candidate_survives_prebatch_interruption(self):
         candidates, _contexts, _shared, store, endpoint, provider = \
@@ -3238,7 +3431,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(interrupted["candidates"][candidate_id]["state"], "CURATED")
         self.assertEqual(interrupted["batches"], {})
         resumed = resume_saved_candidates(
-            store, endpoint, provider, discover=lambda *_: [],
+            store, endpoint, provider, discover=lambda *_, **__: [],
         )
         self.assertEqual(resumed["status"], "BATCH_PREPARED", resumed)
         self.assertEqual(provider.calls, inference_calls)
@@ -3425,7 +3618,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                     "assisted",
                     store,
                     {
-                        "discover_candidates": lambda *_: [],
+                        "discover_candidates": lambda *_, **__: [],
                         "curate": should_not_curate,
                         "curator_provider": provider,
                     },
@@ -3569,7 +3762,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             )
 
         providers = {
-            "discover_candidates": lambda *_: [],
+            "discover_candidates": lambda *_, **__: [],
             "fetch_source": fetch_source,
             "maintain": maintain,
         }
@@ -3601,7 +3794,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: [],
+                "discover_candidates": lambda *_, **__: [],
                 "curate": lambda value, *_: calls.append(value["candidate_id"])
                     or {"state": "WAIT_QUOTA", "candidate": value},
             },
@@ -3642,7 +3835,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [],
+                    "discover_candidates": lambda *_, **__: [],
                     "curate": lambda *_: copy.deepcopy(prior_result),
                 },
                 endpoint,
@@ -3709,7 +3902,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [],
+                    "discover_candidates": lambda *_, **__: [],
                     "fetch_source": lambda *_: {
                         "status": "UNAVAILABLE",
                         "error": "network_or_io_error",
@@ -3757,7 +3950,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [semantic],
+                    "discover_candidates": lambda *_, **__: [semantic],
                     "fetch_source": lambda *_: {
                         "status": "UNAVAILABLE",
                         "error": "network_or_io_error",
@@ -3846,7 +4039,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             CountingStore(),
             {
-                "discover_candidates": lambda *_: [],
+                "discover_candidates": lambda *_, **__: [],
                 "fetch_source": lambda *_: {
                     "status": "UNAVAILABLE",
                     "error": "network_or_io_error",
@@ -3880,7 +4073,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: [],
+                "discover_candidates": lambda *_, **__: [],
                 "fetch_source": lambda *_: {
                     "status": "UNAVAILABLE",
                     "error": "network_or_io_error",
@@ -3966,7 +4159,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [accepted, held],
+                    "discover_candidates": lambda *_, **__: [accepted, held],
                     "curate": curate,
                 },
                 endpoint,
@@ -3989,7 +4182,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: [candidate],
+                "discover_candidates": lambda *_, **__: [candidate],
                 "curate": lambda *_: forged,
             },
             endpoint,
@@ -4022,7 +4215,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_: copy.deepcopy(curated),
                 },
                 endpoint,
@@ -4079,7 +4272,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [accepted, rejected],
+                    "discover_candidates": lambda *_, **__: [accepted, rejected],
                     "curate": lambda candidate, *_: curated[candidate["candidate_id"]],
                 },
                 endpoint,
@@ -4096,7 +4289,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         result = knowledge_pipeline.run(
             "assisted",
             CountingStore(),
-            {"discover_candidates": lambda *_: []},
+            {"discover_candidates": lambda *_, **__: []},
             endpoint,
             Clock(),
         )
@@ -4195,7 +4388,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         providers = {
             "curate": lambda *_: self.fail("settled candidate invoked inference"),
             "fetch_source": lambda *_: self.fail("unexpected source fetch"),
-            "discover_candidates": lambda *_: [],
+            "discover_candidates": lambda *_, **__: [],
         }
         result = knowledge_pipeline.run(
             "assisted", store, providers, endpoint, Clock(), stage="curate",
@@ -4309,7 +4502,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 calls = []
                 result = knowledge_pipeline.run(
                     "assisted", store,
-                    {"discover_candidates": lambda *_: calls.append("discover") or []},
+                    {"discover_candidates": lambda *_, **__: calls.append("discover") or []},
                     PipelineEndpoint(sources=[]), Clock(), stage="maintenance",
                 )
                 self.assertEqual(result["quota_reconciliation_required"], budget is not None)
@@ -4725,7 +4918,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         result = knowledge_pipeline.run(
             "autonomous", store, {
                 "curate": lambda *_: self.fail("settlement must precede inference"),
-                "discover_candidates": lambda *_: [],
+                "discover_candidates": lambda *_, **__: [],
                 "fetch_source": lambda *_: self.fail("settlement must not fetch"),
             }, endpoint, Clock(), stage="curate",
         )
@@ -5038,7 +5231,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         result = knowledge_pipeline.run(
             "assisted",
             store,
-            {"discover_candidates": lambda *_: calls.append("discover") or [],
+            {"discover_candidates": lambda *_, **__: calls.append("discover") or [],
              "curate": lambda *_: calls.append("curate")},
             endpoint,
             Clock(),
@@ -5058,7 +5251,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         result = knowledge_pipeline.run(
             "assisted",
             CountingStore(),
-            {"discover_candidates": lambda *_: calls.append("discover") or []},
+            {"discover_candidates": lambda *_, **__: calls.append("discover") or []},
             endpoint,
             Clock(),
         )
@@ -5074,7 +5267,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "assisted",
             store,
             {
-                "discover_candidates": lambda *_: calls.append("discover") or [],
+                "discover_candidates": lambda *_, **__: calls.append("discover") or [],
                 "curate": lambda *_: calls.append("curate"),
             },
             endpoint,
@@ -5093,7 +5286,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         result = make_curator_result(candidate, context)
         result["decision"]["policy_identity"] = "0" * 64
         providers = {
-            "discover_candidates": lambda *_: [candidate],
+            "discover_candidates": lambda *_, **__: [candidate],
             "curate": lambda *_: result,
         }
 
@@ -5121,7 +5314,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 CountingStore(),
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_: make_curator_result(candidate, context),
                 },
                 endpoint,
@@ -5142,7 +5335,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_: mismatch,
                 },
                 endpoint,
@@ -5168,7 +5361,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 CountingStore(),
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_: make_curator_result(candidate, context),
                 },
                 endpoint,
@@ -5195,7 +5388,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "assisted",
                 store,
                 {
-                    "discover_candidates": lambda *_: [candidate],
+                    "discover_candidates": lambda *_, **__: [candidate],
                     "curate": lambda *_: mutated,
                 },
                 endpoint,
@@ -5220,7 +5413,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         ):
             result = knowledge_pipeline.run(
                 "assisted", CountingStore(),
-                {"discover_candidates": lambda *_: candidates, "curate": curate},
+                {"discover_candidates": lambda *_, **__: candidates, "curate": curate},
                 endpoint, Clock(),
             )
         serialized = json.dumps(result, sort_keys=True)
@@ -5261,7 +5454,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             try:
                 result = knowledge_pipeline.run(
                     "assisted", store,
-                    {"discover_candidates": lambda *_: candidates, "curate": curate},
+                    {"discover_candidates": lambda *_, **__: candidates, "curate": curate},
                     endpoint, Clock(),
                 )
             except OSError:

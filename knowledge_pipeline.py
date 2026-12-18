@@ -2115,8 +2115,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     Provider callback contracts (positional arguments in call order):
 
-    * ``discover_candidates(snapshot, today)`` returns candidate dictionaries;
-      the pipeline validates them before curation.
+    * ``discover_candidates(snapshot, today, *, resume_candidates=())`` returns
+      candidate dictionaries; ``resume_candidates`` is keyword-only and
+      defaults to an empty sequence of ``(priority, saved_candidate)`` pairs.
+      The pipeline validates discovered candidates before curation.
     * ``fetch_source(source_copy, today)`` returns fetched source material;
       the pipeline validates/normalizes it into observations and candidates.
     * ``maintain(candidate, observation, context, fenced_store,
@@ -2219,6 +2221,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     extraction_pending = set()
     candidate_context_pending = {}
     eligible = set()
+    registration_resume_candidates = []
     try:
         snapshot = endpoint.pipeline_snapshot()
         if not isinstance(snapshot, dict):
@@ -2247,6 +2250,48 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 if batch["status"] in {"BATCHED", "PREPARED"}
                 for item in batch["items"]
             }
+            terminal_batch_ids = {
+                item["candidate_id"]
+                for batch in state["batches"].values()
+                if batch.get("status") in {"MERGED", "PUBLISHED"}
+                for item in batch.get("items", [])
+                if isinstance(item, dict) and isinstance(item.get("candidate_id"), str)
+            }
+            registration_types = {
+                "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
+            }
+            eligible_registration_states = {
+                "DISCOVERED", "EXTRACTED", "VALIDATED", "RECOVERABLE",
+                "CURATED", "READY",
+            }
+            for saved in state.get("candidates", {}).values():
+                if not isinstance(saved, dict) \
+                        or saved.get("type") not in registration_types \
+                        or saved.get("state") not in eligible_registration_states \
+                        or saved.get("candidate_id") in terminal_batch_ids \
+                        or saved.get("candidate_id") in linked_batch_ids \
+                        or not _persisted_dependency_closure_available(
+                            saved, state.get("candidates", {}),
+                        ):
+                    continue
+                statuses = [
+                    attempt.get("status")
+                    for attempt in state.get("attempts", {}).values()
+                    if isinstance(attempt, dict)
+                    and attempt.get("candidate_id") == saved.get("candidate_id")
+                    and attempt.get("kind") == "curator"
+                ]
+                if saved["state"] in {"CURATED", "READY"} \
+                        and "CONSUMED" in statuses:
+                    priority = 0
+                elif saved["state"] in {"VALIDATED", "RECOVERABLE"} \
+                        and "RESERVED" in statuses:
+                    priority = 1
+                else:
+                    priority = 2
+                registration_resume_candidates.append(
+                    (priority, deepcopy(saved)),
+                )
             candidate_context_pending = {
                 candidate["candidate_id"]: {candidate["source_id"]} | {
                     item["source_id"] for item in candidate["evidence"]
@@ -2401,7 +2446,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if isinstance(candidate, dict)
         and isinstance(candidate.get("candidate_id"), str)
     }
-    ready_resume_source_ids = {
+    recovery_sources = {
         candidate.get("source_id") for candidate in work
         if isinstance(candidate, dict)
         and (candidate.get("state") in {"RECOVERABLE", "READY"}
@@ -2410,11 +2455,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
         and isinstance(candidate.get("source_id"), str)
     }
+    observation_blocked_source_ids = set()
+    maintenance_protected_source_ids = set()
     maintenance_authority = _receipt_authority(
         providers, endpoint, control, runtime,
     )
     stale_maintenance_ids = set()
-    for source_id in sorted(ready_resume_source_ids):
+    recovery_statuses = {
+        "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
+        "PENDING_ATTESTATION", "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
+    }
+    for source_id in sorted(recovery_sources):
         saved = [
             candidate for candidate in work
             if isinstance(candidate, dict)
@@ -2440,27 +2491,44 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 recovery = knowledge_state.recover_maintenance_receipt_for_candidate(
                     candidate, receipt_context, endpoint, maintenance_authority or {},
                 )
-                statuses.append(recovery.get("status") if isinstance(recovery, dict) else None)
+                status = recovery.get("status") if isinstance(recovery, dict) else None
             except Exception:
-                statuses.append(None)
+                status = None
+            statuses.append(
+                status if isinstance(status, str) and status in recovery_statuses
+                else "UNAVAILABLE"
+            )
         result.setdefault("maintenance_recovery", []).append({
             "source_id": source_id,
-            "statuses": [
-                status if status in (
-                    "AUTHENTICATED", "STALE_MASTER", "FAILED_STEP", "CONFLICT",
-                    "PENDING_ATTESTATION", "UNAUTHENTICATED", "MISSING", "UNAVAILABLE",
-                ) else "UNAVAILABLE"
-                for status in statuses
-            ],
+            "statuses": list(statuses),
         })
-        if saved and all(candidate["state"] != "BATCHED" for candidate in saved) \
-                and all(status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses):
-            ready_resume_source_ids.remove(source_id)
+        if any(candidate["state"] == "BATCHED" for candidate in saved):
+            observation_blocked_source_ids.add(source_id)
+            maintenance_protected_source_ids.add(source_id)
+        elif saved and all(
+            status in {"STALE_MASTER", "FAILED_STEP"} for status in statuses
+        ):
             stale_maintenance_ids.update(candidate["candidate_id"] for candidate in saved)
+        elif statuses and all(status == "AUTHENTICATED" for status in statuses):
+            due_source_ids = {
+                row.get("source_id") for row in due if isinstance(row, dict)
+            }
+            pending_context_source_ids = {
+                pending_source_id
+                for source_ids in candidate_context_pending.values()
+                if isinstance(source_ids, set)
+                for pending_source_id in source_ids
+            }
+            if source_id not in due_source_ids \
+                    and source_id not in extraction_pending \
+                    and source_id not in pending_context_source_ids:
+                observation_blocked_source_ids.add(source_id)
+        elif statuses:
+            maintenance_protected_source_ids.add(source_id)
     if stage != "curate" and state is not None:
         due, deferred = _select_resume_sources(
             due, extraction_pending, candidate_context_pending, eligible,
-            ready_resume_source_ids, today,
+            observation_blocked_source_ids, today,
         )
         if deferred:
             result["candidate_context_holds"] = [
@@ -2485,7 +2553,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     extraction_fetches = []
     observed_source_ids = set()
     for selected in due:
-        if selected["source_id"] in ready_resume_source_ids:
+        if selected["source_id"] in observation_blocked_source_ids:
             # A durable READY maintenance candidate is replayed from its
             # attested observation; do not refetch or reapply maintenance.
             continue
@@ -2538,6 +2606,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     result["held_candidate_ids"].append(candidate["candidate_id"])
                     continue
             if candidate["operation_kind"] in {"SUPPRESS", "REFRESH", "RESTORE"}:
+                if candidate["source_id"] in maintenance_protected_source_ids:
+                    result["held_candidate_ids"].append(candidate["candidate_id"])
+                    continue
                 if not callable(maintainer):
                     result["held_candidate_ids"].append(candidate["candidate_id"])
                     continue
@@ -2714,7 +2785,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         extraction_eligible = [
             item for item in extraction_fetches
             if item[0]["source_id"] in eligible
-            and item[0]["source_id"] not in ready_resume_source_ids
+            and item[0]["source_id"] not in observation_blocked_source_ids
             and isinstance(state, dict)
             and knowledge_state.extraction_snapshot_eligible(
                 state, item[0]["source_id"], item[2]["sha256"],
@@ -2839,8 +2910,23 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     discover = providers.get("discover_candidates")
     if stage != "curate" and not quota_unknown and callable(discover):
+        resume_candidate_ids = {
+            candidate.get("candidate_id")
+            for _priority, candidate in registration_resume_candidates
+            if isinstance(candidate, dict)
+            and isinstance(candidate.get("candidate_id"), str)
+        }
+        context_candidate_contexts = context.get("candidate_contexts")
+        if isinstance(context_candidate_contexts, dict):
+            for ident in resume_candidate_ids:
+                context_candidate_contexts.pop(ident, None)
+        for ident in resume_candidate_ids:
+            candidate_contexts.pop(ident, None)
         try:
-            discovered = discover(snapshot, today)
+            discovered = discover(
+                snapshot, today,
+                resume_candidates=registration_resume_candidates,
+            )
             if isinstance(discovered, list):
                 result["discovered"] = len(discovered)
                 admitted, deferred = _dependency_closed_discoveries(
