@@ -5066,6 +5066,7 @@ def main(argv=None):
                 )
             except (TypeError, ValueError, OverflowError):
                 raise ValueError("runtime_budget_unavailable") from None
+        endpoint.runtime_budget = runtime_budget
         operation = "pipeline_run"
         result = knowledge_pipeline.run(
             mode,
@@ -5074,7 +5075,6 @@ def main(argv=None):
             endpoint,
             lambda: datetime.now(timezone.utc),
             stage=args.stage,
-            runtime_budget=runtime_budget,
         )
         if not isinstance(result, dict):
             raise ValueError("pipeline_result")

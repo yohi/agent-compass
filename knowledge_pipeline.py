@@ -1036,9 +1036,9 @@ def _summary(status, **fields):
 
 
 def _record_time_budget_deferral(result, candidate_ids):
-    identities = sorted(set(
+    identities = sorted({
         ident for ident in candidate_ids if isinstance(ident, str)
-    ))
+    })
     result["time_budget_deferred_count"] = len(identities)
     result["time_budget_deferred_candidate_ids"] = identities[
         :MAX_TIME_BUDGET_DEFERRED_IDENTITIES
@@ -2148,8 +2148,7 @@ def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
             "source_commit": merged["merge_sha"], "manifest_sha256": digest}
 
 
-def run(mode, store, providers, endpoint, clock, *, stage="all",
-        runtime_budget=None):
+def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 
     Provider callback contracts (positional arguments in call order):
@@ -2171,6 +2170,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all",
 
     Callback results are never copied verbatim into the public summary.
     """
+    runtime_budget = getattr(endpoint, "runtime_budget", None)
     if mode == "manual":
         return _summary("DISABLED")
     if mode not in {"offline", "assisted", "autonomous"} \
@@ -3112,11 +3112,12 @@ def run(mode, store, providers, endpoint, clock, *, stage="all",
                         )
                     except Exception:
                         reconciled = False
-                candidate_id = (
-                    checked["candidate_id"] if checked is not None else
-                    candidate.get("candidate_id", "unknown")
-                    if isinstance(candidate, dict) else "unknown"
-                )
+                if checked is not None:
+                    candidate_id = checked["candidate_id"]
+                elif isinstance(candidate, dict):
+                    candidate_id = candidate.get("candidate_id", "unknown")
+                else:
+                    candidate_id = "unknown"
                 if reconciled:
                     staged.append(candidate_id)
                 else:
@@ -3380,7 +3381,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all",
                 **budget_options,
             )
     elif result["status"] == "TIME_BUDGET_DEFERRED":
-        pass
+        result["status"] = "TIME_BUDGET_DEFERRED"
     elif quota_unknown:
         result["status"] = "QUOTA_RECONCILIATION_REQUIRED"
     elif result["ready_candidate_ids"]:

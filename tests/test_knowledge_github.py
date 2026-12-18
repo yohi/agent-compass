@@ -2312,6 +2312,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         pipeline_result = {"status": "MAINTENANCE_STAGED"}
         environment = {
             "KNOWLEDGE_PIPELINE_MODE": "assisted",
+            "KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC": "9999999999",
             "GITHUB_RUN_ID": "101",
             "GITHUB_RUN_ATTEMPT": "2",
         }
@@ -2987,6 +2988,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint.runtime_context.return_value = {"run_id": 101, "run_attempt": 2}
             environment = {
                 "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC": "9999999999",
                 "GITHUB_RUN_ID": "101",
                 "GITHUB_RUN_ATTEMPT": "2",
                 "RUNNER_TEMP": str(runner_temp),
@@ -3064,7 +3066,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 checkout.mkdir()
                 runner_temp.mkdir()
                 environment = {"KNOWLEDGE_PIPELINE_MODE": "assisted", "GITHUB_RUN_ID": "101",
-                               "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": str(runner_temp)}
+                               "GITHUB_RUN_ATTEMPT": "2", "RUNNER_TEMP": str(runner_temp),
+                               "KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC": "9999999999"}
                 context = make_shared_context()
                 endpoint = self.require_endpoint()(root=checkout, env=environment)
                 endpoint.runtime_context = mock.Mock(return_value={"run_id": 101, "run_attempt": 2})
@@ -3179,6 +3182,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         pipeline_result = {"status": "MAINTENANCE_STAGED"}
         environment = {
             "KNOWLEDGE_PIPELINE_MODE": "assisted",
+            "KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC": "9999999999",
             "GITHUB_RUN_ID": "101",
             "GITHUB_RUN_ATTEMPT": "2",
         }

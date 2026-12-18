@@ -2041,6 +2041,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint = BatchPipelineEndpoint(candidate_context, store)
         endpoint.control = control_snapshot(mode=mode)
         endpoint.runtime["pipeline_mode"] = mode
+        endpoint.runtime_budget = runtime_budget
         if endpoint_setup is not None:
             endpoint_setup(endpoint)
         receipt = make_curator_result(candidate, candidate_context)
@@ -2066,7 +2067,6 @@ class KnowledgePipelineTests(unittest.TestCase):
                 },
                 endpoint,
                 Clock(),
-                runtime_budget=runtime_budget,
             )
         return result, store, endpoint
 
