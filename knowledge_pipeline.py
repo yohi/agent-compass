@@ -1078,19 +1078,34 @@ def _record_time_budget_source_deferral(result, due, start_index, identities):
     ]
 
 
-def _persist_deferred_maintenance_candidates(store, items, start_index):
+def _persist_deferred_candidates(store, candidates):
     head, state = store.load()
     pending = {}
-    for item in items[start_index:]:
-        if not isinstance(item, dict) or not isinstance(item.get("candidate"), dict):
+    for candidate in candidates:
+        checked = validate_candidate(candidate)
+        ident = checked["candidate_id"]
+        existing = pending.get(ident, state["candidates"].get(ident))
+        if existing is not None:
+            if revision_digest(existing) != revision_digest(checked):
+                raise ValueError("deferred_candidate_revision_conflict")
             continue
-        candidate = item["candidate"]
-        ident = candidate.get("candidate_id")
-        if isinstance(ident, str) and ident not in state["candidates"]:
-            pending[ident] = deepcopy(candidate)
+        available = {**state["candidates"], **pending}
+        if not _persisted_dependency_closure_available(checked, available):
+            raise ValueError("deferred_candidate_dependency_unavailable")
+        pending[ident] = checked
     if pending:
         state["candidates"].update(pending)
         store.commit(head, state)
+
+
+def _persist_deferred_maintenance_candidates(store, items, start_index):
+    _persist_deferred_candidates(
+        store,
+        [
+            item["candidate"] for item in items[start_index:]
+            if isinstance(item, dict) and isinstance(item.get("candidate"), dict)
+        ],
+    )
 
 
 def _quota_unknown_after_extraction(saved_state, known_quota_unknown, *,
@@ -2427,6 +2442,14 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
             }
+            candidate_context_pending.update({
+                candidate["candidate_id"]: {candidate["source_id"]}
+                for candidate in state["candidates"].values()
+                if candidate["operation_kind"] in {
+                    "SUPPRESS", "REFRESH", "RESTORE",
+                }
+                and candidate["state"] == "VALIDATED"
+            })
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
@@ -2767,7 +2790,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         for item_index, item in enumerate(items):
             candidate = item["candidate"]
             if candidate["candidate_id"] in persisted_work_ids \
-                    and candidate["candidate_id"] not in stale_maintenance_ids:
+                    and candidate["candidate_id"] not in stale_maintenance_ids \
+                    and not (
+                        candidate.get("operation_kind") in {
+                            "SUPPRESS", "REFRESH", "RESTORE",
+                        }
+                        and candidate.get("state") == "VALIDATED"
+                    ):
                 # The saved revision is the source of truth for this operation.
                 continue
             if candidate["candidate_id"] in stale_maintenance_ids:
@@ -3344,6 +3373,10 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if isinstance(curated, dict) \
                 and curated.get("reason") == "time_budget_deferred":
             deferred = _unprocessed_candidate_ids(work, work_index)
+            _persist_deferred_candidates(
+                _FencedStore(store, endpoint, control["epoch"], runtime),
+                work[work_index:],
+            )
             _record_time_budget_deferral(result, deferred)
             result["held_candidate_ids"] = sorted(set(
                 result["held_candidate_ids"] + deferred,

@@ -157,8 +157,11 @@ the complete candidate records in the unprocessed suffix are committed to State
 with their existing lifecycle state before the deferral is reported. The next
 normal run requeues these State-backed candidates; recovery does not depend on
 rediscovering the same IDs from a later source snapshot. Other `stage="all"` work
-candidates are also State-backed, and their deferral summary includes the
-unprocessed work suffix.
+candidates in an unprocessed suffix are committed to State before a curator
+deferral is reported. A `VALIDATED` maintenance candidate saved this way causes
+its source to be selected for the next normal observation; the fresh observation
+and existing receipt checks still gate maintenance. Existing source eligibility,
+runtime-budget and authority fences continue to apply.
 This status does not mask control, API, quota, State or uncertain-effect failures.
 The budget grants no authority, does not interrupt a started inference, and does
 not settle, delete or refund reservations for sent or uncertain requests.
