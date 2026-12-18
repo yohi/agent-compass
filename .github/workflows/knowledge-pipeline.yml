@@ -66,7 +66,7 @@ jobs:
           (inputs.mode == 'assisted' || inputs.mode == 'autonomous'))
       )
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
       KNOWLEDGE_CURATOR_DAILY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_DAILY_LIMIT }}
       KNOWLEDGE_CURATOR_MONTHLY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_MONTHLY_LIMIT }}
@@ -81,6 +81,9 @@ jobs:
       pull-requests: write
       statuses: read
     steps:
+      - name: Initialize shared runtime budget
+        run: |
+          python3 -c 'import os,time; p=os.environ["GITHUB_ENV"]; d=time.monotonic()+90*60; f=open(p,"a",encoding="utf-8"); f.write(f"KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC={d:.9f}\n"); f.close()'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: master

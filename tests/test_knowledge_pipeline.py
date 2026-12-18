@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 import auto_adoption
 import knowledge_pipeline
+import knowledge_runtime_budget
 import knowledge_batch
 import knowledge_curator
 import knowledge_domains
@@ -2027,7 +2028,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(calls, ["fetch"])
         binding = endpoint.snapshot["context"]["candidate_contexts"][candidate["candidate_id"]]
         self.assertTrue(knowledge_pipeline._staged_evidence_matches(candidate, binding, endpoint.snapshot["context"]))
-    def _run_autonomous_flow(self, *, mode="autonomous", endpoint_setup=None):
+    def _run_autonomous_flow(self, *, mode="autonomous", endpoint_setup=None,
+                             runtime_budget=None, curator_result=None):
         candidate = make_candidate()
         candidate["state"] = "VALIDATED"
         candidate_context = make_context(candidate)
@@ -2058,12 +2060,64 @@ class KnowledgePipelineTests(unittest.TestCase):
                 store,
                 {
                     "discover_candidates": lambda *_, **__: [candidate],
-                    "curate": lambda *_args: copy.deepcopy(receipt),
+                    "curate": lambda *_args: copy.deepcopy(
+                        receipt if curator_result is None else curator_result,
+                    ),
                 },
                 endpoint,
                 Clock(),
+                runtime_budget=runtime_budget,
             )
         return result, store, endpoint
+
+    def test_time_budget_deferred_candidate_identity_is_preserved(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        deferred = {
+            "candidate": copy.deepcopy(candidate),
+            "state": "VALIDATED",
+            "reason": "time_budget_deferred",
+        }
+        budget = knowledge_runtime_budget.RuntimeBudget(
+            5400.0, monotonic=lambda: 5400.0,
+        )
+
+        result, store, _ = self._run_autonomous_flow(
+            runtime_budget=budget, curator_result=deferred,
+        )
+
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+        self.assertEqual(
+            result["time_budget_deferred_candidate_ids"],
+            [candidate["candidate_id"]],
+        )
+        _, state = store.load()
+        self.assertEqual(state["batches"], {})
+
+    def test_time_budget_operation_status_waits_for_next_schedule(self):
+        observation = knowledge_pipeline.operation_status({
+            "status": "TIME_BUDGET_DEFERRED",
+            "time_budget_deferred_count": 2,
+        })
+
+        self.assertEqual(observation["classification"], "TIME_BUDGET_DEFERRED")
+        self.assertEqual(observation["action"], "WAIT_NEXT_SCHEDULE")
+        self.assertFalse(observation["owner_required"])
+
+    def test_batch_effects_do_not_start_without_finalization_reserve(self):
+        budget = knowledge_runtime_budget.RuntimeBudget(
+            5400.0, monotonic=lambda: 4300.0,
+        )
+
+        result, store, endpoint = self._run_autonomous_flow(
+            runtime_budget=budget,
+        )
+
+        self.assertEqual(result["status"], "TIME_BUDGET_DEFERRED")
+        self.assertEqual(endpoint.created, {})
+        _, state = store.load()
+        self.assertEqual(state["batches"], {})
+        self.assertEqual(result["time_budget_deferred_count"], 1)
 
     def test_unset_manual_zero_inference_and_state_writes(self):
         endpoint = PipelineEndpoint(

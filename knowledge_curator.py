@@ -557,6 +557,12 @@ def _apply_authenticated(candidate, receipt, pointer):
 
 def _infer_one(candidate, context, purpose, store, provider, clock, authority, *,
                technical_retry=False, route_offset=0, prompt_context=None):
+    runtime_budget = getattr(provider, "runtime_budget", None)
+    if runtime_budget is not None and not runtime_budget.can_start_inference():
+        return _result(
+            candidate, candidate["state"], "time_budget_deferred",
+            time_budget_deferred=True,
+        )
     routes = _routes_for(provider)
     if not routes:
         return _save_result(store, candidate, "OWNER_REQUIRED", "no_free_curator_route")
@@ -622,6 +628,11 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         remaining_spacing = 15 - (sent_at.timestamp() - request_window_started)
         if remaining_spacing > 0:
             time.sleep(remaining_spacing)
+        if runtime_budget is not None and not runtime_budget.can_start_inference():
+            return _result(
+                candidate, "RECOVERABLE", "inference_reservation_unresolved",
+                reservation_id=reservation["reservation_id"],
+            )
         failure_stage = "transport"
         raw = _answer_with_spacing(provider, route, prompt)
         failure_stage = "decision"

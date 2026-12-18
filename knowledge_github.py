@@ -29,6 +29,7 @@ import compass
 import knowledge_batch
 import knowledge_domains
 import knowledge_pipeline
+import knowledge_runtime_budget
 import knowledge_state
 from knowledge_types import canonical, revision_digest, validate_candidate
 
@@ -5052,6 +5053,19 @@ def main(argv=None):
         }, sort_keys=True), file=sys.stderr, flush=True)
         operation = "providers"
         providers = build_providers(endpoint, env=environment)
+        operation = "runtime_budget"
+        deadline = environment.get("KNOWLEDGE_PIPELINE_DEADLINE_MONOTONIC")
+        if deadline is None:
+            if environment.get("GITHUB_ACTIONS") == "true":
+                raise ValueError("runtime_budget_unavailable")
+            runtime_budget = None
+        else:
+            try:
+                runtime_budget = knowledge_runtime_budget.RuntimeBudget(
+                    float(deadline),
+                )
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("runtime_budget_unavailable") from None
         operation = "pipeline_run"
         result = knowledge_pipeline.run(
             mode,
@@ -5060,6 +5074,7 @@ def main(argv=None):
             endpoint,
             lambda: datetime.now(timezone.utc),
             stage=args.stage,
+            runtime_budget=runtime_budget,
         )
         if not isinstance(result, dict):
             raise ValueError("pipeline_result")
@@ -5275,10 +5290,21 @@ def main(argv=None):
         if _report_rate_limit_hold(endpoint, result):
             return 1
         if args.stage == "curate" and mode == "autonomous":
-            result["operational_advice"] = knowledge_pipeline.operational_advisory(
-                result, endpoint.api_metrics(), endpoint, store,
-                {**runtime, "mode": mode}, environment, lambda: datetime.now(timezone.utc),
-            )
+            if runtime_budget is None \
+                    or runtime_budget.can_start_finalization(300):
+                result["operational_advice"] = knowledge_pipeline.operational_advisory(
+                    result, endpoint.api_metrics(), endpoint, store,
+                    {**runtime, "mode": mode}, environment, lambda: datetime.now(timezone.utc),
+                )
+            else:
+                result["operational_advice"] = {
+                    "status": "TIME_BUDGET_DEFERRED",
+                    "owner_required": False,
+                    "effect_authorized": False,
+                }
+                result["time_budget_deferred_count"] = (
+                    result.get("time_budget_deferred_count", 0) + 1
+                )
             if _report_rate_limit_hold(endpoint, result):
                 return 1
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
