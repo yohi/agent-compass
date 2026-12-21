@@ -2046,6 +2046,7 @@ def _authenticate_historical_curator(receipt, pointer, candidate, context, endpo
         trusted["context_digest"] == context.get("context_digest")
         and trusted["policy_identity"] == context.get("policy_identity")
         and trusted["workflow_blob_sha"] == authority["workflow_blob_sha"]
+        and trusted["control_epoch"] == authority["control_epoch"]
     )
     return trusted, "AUTHENTICATED" if compatible else "STALE_AUTHENTICATED"
 

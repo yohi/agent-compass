@@ -1022,16 +1022,15 @@ class KnowledgeCuratorTests(unittest.TestCase):
             **self.context,
             "master_sha": "a" * 40,
             "control_epoch": 4,
-            "context_digest": "b" * 64,
         }
 
         result = self.run_curate(
             pending["candidate"], current_context, run_id=950,
         )
 
+        self.assertFalse(result.get("authenticated", False))
         self.assertEqual(result["reason"], "historical_receipt_settled")
         self.assertEqual(result["state"], "RECOVERABLE")
-        self.assertFalse(result.get("authenticated", False))
         self.assertNotIn("decision", result)
         self.assertEqual(self.provider.calls, 1)
         state = self.store.load()[1]
