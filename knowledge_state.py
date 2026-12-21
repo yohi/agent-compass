@@ -2027,6 +2027,7 @@ def _authenticate_historical_curator(receipt, pointer, candidate, context, endpo
              "receipt_current_authority")
     old_master = receipt.get("master_sha")
     _require(old_master != authority["master_sha"], "historical_receipt_master")
+    _git_sha(old_master, "historical_receipt_master")
     _require(context.get("verified_evidence") == candidate["evidence"],
              "historical_evidence_binding")
     old_authority = _historical_maintenance_issuer(
@@ -2132,7 +2133,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
         if str(exc) == "duplicate_authenticated_receipts":
             raise
         return {"status": "UNAVAILABLE"}
-    if authenticated and saw_unusable:
+    if authenticated and (saw_unusable or saw_other_revision):
         return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, status = authenticated[0]

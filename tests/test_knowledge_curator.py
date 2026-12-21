@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import knowledge_curator
 import knowledge_runtime_budget
+import knowledge_state
 from knowledge_curator import (
     CuratorProvider,
     advance_state,
@@ -1001,6 +1002,39 @@ class KnowledgeCuratorTests(unittest.TestCase):
                          "CONSUMED")
         self.assertEqual(state["budgets"]["curator"]["daily"], 1)
 
+    def test_invalid_historical_master_is_unusable_without_history_lookup(self):
+        pending, context = self._historical_fixture()
+        comment_key = (
+            pending["pointer"]["issue_number"], pending["pointer"]["comment_id"],
+        )
+        original_comment = copy.deepcopy(self.endpoint.comments[comment_key])
+        reservation_id = pending["receipt"]["reservation_id"]
+        state = self.store.load()[1]
+
+        for master in (None, "not-a-git-sha"):
+            with self.subTest(master=master):
+                receipt = copy.deepcopy(pending["receipt"])
+                if master is None:
+                    receipt.pop("master_sha")
+                else:
+                    receipt["master_sha"] = master
+                self.endpoint.comments[comment_key]["body"] = (
+                    knowledge_state._comment_body(receipt)
+                )
+                with patch.object(
+                    self.endpoint, "committed_maintenance_issuer_binding",
+                ) as lookup:
+                    recovered = recover_receipt_with_pointer(
+                        pending["candidate"], reservation_id,
+                        {**context, "reservation_id": reservation_id},
+                        self.endpoint, self.authority,
+                        reservation=state["attempts"][reservation_id],
+                    )
+                self.assertEqual(recovered["status"], "UNAUTHENTICATED")
+                lookup.assert_not_called()
+
+        self.endpoint.comments[comment_key] = original_comment
+
     def test_epoch2_receipt_is_settled_not_adopted_under_epoch4_authority(self):
         self.authority["control_epoch"] = 2
         self.context["control_epoch"] = 2
@@ -1179,6 +1213,38 @@ class KnowledgeCuratorTests(unittest.TestCase):
         old_id = old["receipt"]["reservation_id"]
         prior_id = initial["receipt"]["reservation_id"]
         state = self.store.load()[1]
+        recovery_candidate = copy.deepcopy(old["candidate"])
+        recovery_candidate["attempts"]["revision"] = max(
+            1, recovery_candidate["attempts"]["revision"],
+        )
+        recovery_reservation = copy.deepcopy(state["attempts"][old_id])
+        recovery_reservation["status"] = "CONSUMED"
+        other_revision_receipt = {
+            **old["receipt"],
+            "revision_digest": revision_digest(initial["candidate"]),
+        }
+        other_revision_comment = self.endpoint.create_comment(
+            old["pointer"]["issue_number"],
+            knowledge_state._comment_body(other_revision_receipt),
+        )
+        original_key = (
+            old["pointer"]["issue_number"], old["pointer"]["comment_id"],
+        )
+        original_comment = self.endpoint.comments.pop(original_key)
+        other_revision_only = recover_receipt_with_pointer(
+            recovery_candidate, old_id, {**context, "reservation_id": old_id},
+            self.endpoint, self.authority, reservation=recovery_reservation,
+        )
+        self.assertEqual(other_revision_only["status"], "OTHER_REVISION")
+        self.endpoint.comments[original_key] = original_comment
+        conflicting = recover_receipt_with_pointer(
+            recovery_candidate, old_id, {**context, "reservation_id": old_id},
+            self.endpoint, self.authority, reservation=recovery_reservation,
+        )
+        self.assertEqual(conflicting["status"], "CONFLICT")
+        self.endpoint.comments.pop(
+            (old["pointer"]["issue_number"], other_revision_comment["id"]),
+        )
         # The unrelated prior revision must not require historical Git data.
         with patch.object(self.endpoint, "committed_maintenance_issuer_binding",
                           side_effect=OSError("history unavailable")) as lookup:
