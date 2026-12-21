@@ -14,9 +14,34 @@ on:
           - assisted
           - autonomous
           - reconcile-operational
+          - recover-semantic
         default: offline
       reservation_id:
         description: "Exact charged reservation SHA-256 for stopped Owner reconciliation only"
+        required: false
+        type: string
+      batch_id:
+        description: "Exact stale semantic batch ID for Owner recovery only"
+        required: false
+        type: string
+      base_sha:
+        description: "Exact old batch base SHA for Owner recovery only"
+        required: false
+        type: string
+      head_sha:
+        description: "Exact old batch head SHA for Owner recovery only"
+        required: false
+        type: string
+      pr_number:
+        description: "Exact closed unmerged PR number for Owner recovery only"
+        required: false
+        type: number
+      control_epoch:
+        description: "Exact prepared batch Control epoch for Owner recovery only"
+        required: false
+        type: number
+      master_sha:
+        description: "Exact current master SHA for Owner recovery only"
         required: false
         type: string
 
@@ -184,3 +209,42 @@ jobs:
           KNOWLEDGE_OPERATIONAL_RECONCILE: 'true'
           KNOWLEDGE_OPERATIONAL_RESERVATION_ID: ${{ inputs.reservation_id }}
         run: python knowledge_github.py --stage reconcile-operational
+
+  semantic-recovery:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.mode == 'recover-semantic'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: agent-compass-knowledge-writer
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Retire exact Owner-approved stale semantic batch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_RECOVERY_BATCH_ID: ${{ inputs.batch_id }}
+          KNOWLEDGE_RECOVERY_BASE_SHA: ${{ inputs.base_sha }}
+          KNOWLEDGE_RECOVERY_HEAD_SHA: ${{ inputs.head_sha }}
+          KNOWLEDGE_RECOVERY_PR_NUMBER: ${{ inputs.pr_number }}
+          KNOWLEDGE_RECOVERY_CONTROL_EPOCH: ${{ inputs.control_epoch }}
+          KNOWLEDGE_RECOVERY_MASTER_SHA: ${{ inputs.master_sha }}
+        run: python knowledge_github.py --stage recover-semantic

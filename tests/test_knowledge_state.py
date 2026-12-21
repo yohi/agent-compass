@@ -904,6 +904,41 @@ class KnowledgeStateTests(unittest.TestCase):
         )
         self.assertEqual(result["migration"]["source_cursors"], cursors)
 
+    def test_semantic_recovery_approval_binds_exact_batch_identity(self):
+        batch = {
+            "batch_id": "d" * 64,
+            "base": "a" * 40,
+            "head": "b" * 40,
+            "pr_number": 78,
+            "control_epoch": 4,
+        }
+        master = "c" * 40
+        expected = (
+            "KNOWLEDGE_SEMANTIC_RECOVERY_APPROVAL "
+            '{"base":"' + "a" * 40
+            + '","batch_id":"' + "d" * 64
+            + '","control_epoch":4,"head":"' + "b" * 40
+            + '","kind":"RETIRE_STALE_SEMANTIC_BATCH","master_sha":"' + "c" * 40
+            + '","pr_number":78,"schema_version":1}'
+        )
+
+        actual = knowledge_state.semantic_recovery_approval_text(batch, master)
+        self.assertEqual(actual, expected)
+        self.assertNotEqual(actual, knowledge_state.retirement_approval_text(batch, master))
+
+        for invalid_batch, invalid_master in (
+            ({**batch, "batch_id": "bad"}, master),
+            ({**batch, "pr_number": True}, master),
+            ({**batch, "control_epoch": 0}, master),
+            (batch, "bad"),
+            (batch, batch["base"]),
+        ):
+            with self.subTest(batch=invalid_batch, master=invalid_master):
+                with self.assertRaises(ValueError):
+                    knowledge_state.semantic_recovery_approval_text(
+                        invalid_batch, invalid_master,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

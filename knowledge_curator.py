@@ -521,6 +521,36 @@ def _curator_attempt_records(state, candidate_id):
     return sorted(rows, key=lambda row: row["reserved_at"])
 
 
+def _retired_semantic_reservation_ids(state, candidate_id):
+    """Return consumed attempts explicitly retired with a semantic batch."""
+    reservations = set()
+    batches = state.get("batches")
+    if not isinstance(batches, dict):
+        return reservations
+    for batch in batches.values():
+        if not isinstance(batch, dict) or batch.get("status") != "RETIRED":
+            continue
+        marker = batch.get("retirement")
+        if not isinstance(marker, dict) or marker.get("reason") \
+                != "owner_comment_closed_unmerged_semantic_branch_deleted":
+            continue
+        retired = marker.get("retired_reservations")
+        if not isinstance(retired, dict) or candidate_id not in retired:
+            continue
+        ids = retired[candidate_id]
+        if not isinstance(ids, list) or not ids:
+            raise ValueError("retired_semantic_reservations_invalid")
+        for reservation_id in ids:
+            attempt = state["attempts"].get(reservation_id)
+            if (not isinstance(attempt, dict)
+                    or attempt.get("candidate_id") != candidate_id
+                    or attempt.get("kind") != "curator"
+                    or attempt.get("status") != "CONSUMED"):
+                raise ValueError("retired_semantic_reservation_binding")
+            reservations.add(reservation_id)
+    return reservations
+
+
 def _save_result(store, candidate, state, reason=None, **details):
     candidate["state"] = state
     saved = _persist(store, candidate)
@@ -794,6 +824,9 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
     head, state = store.load()
     endpoint = _endpoint_for(provider)
     progress = working["curation_progress"]
+    retired_reservations = _retired_semantic_reservation_ids(
+        state, working["candidate_id"],
+    )
     reservations = _reservation_records(state, working["candidate_id"])
     if progress["pending_operation"] is not None:
         pending_reservation_id = progress["receipt_reservation_id"]
@@ -816,6 +849,9 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
         reservations = _consumed_reservation_records(
             state, working["candidate_id"],
         )
+    reservations = [
+        row for row in reservations if row["reservation_id"] not in retired_reservations
+    ]
     receipts = []
     stale_receipts = []
     other_revision_ids = set()
@@ -1091,7 +1127,10 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
     # none authorizes another inference on resume. Keep the existing charge.
     if reservations:
         return _result(working, "RECOVERABLE", "inference_reservation_unresolved")
-    attempts = _curator_attempt_records(state, working["candidate_id"])
+    attempts = [
+        row for row in _curator_attempt_records(state, working["candidate_id"])
+        if row["reservation_id"] not in retired_reservations
+    ]
     last_purpose = attempts[-1]["purpose"] if attempts else None
     if progress["next_purpose"] is not None:
         next_purpose = progress["next_purpose"]

@@ -2976,6 +2976,101 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             json.loads(result.stdout), {"status": "DISABLED"},
         )
 
+    def test_cli_semantic_recovery_uses_exact_inputs_without_building_providers(self):
+        identity = {
+            "batch_id": "d" * 64,
+            "base": "a" * 40,
+            "head": "b" * 40,
+            "pr_number": 78,
+            "control_epoch": 4,
+            "master_sha": "c" * 40,
+        }
+        environment = {
+            "KNOWLEDGE_PIPELINE_MODE": "assisted",
+            "KNOWLEDGE_RECOVERY_BATCH_ID": identity["batch_id"],
+            "KNOWLEDGE_RECOVERY_BASE_SHA": identity["base"],
+            "KNOWLEDGE_RECOVERY_HEAD_SHA": identity["head"],
+            "KNOWLEDGE_RECOVERY_PR_NUMBER": str(identity["pr_number"]),
+            "KNOWLEDGE_RECOVERY_CONTROL_EPOCH": str(identity["control_epoch"]),
+            "KNOWLEDGE_RECOVERY_MASTER_SHA": identity["master_sha"],
+        }
+        runtime = {
+            "repository": "yohi/agent-compass",
+            "ref": "refs/heads/master",
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "pipeline_mode": "assisted",
+        }
+        endpoint = mock.Mock(root=Path.cwd())
+        endpoint.runtime_context.return_value = runtime
+        store = mock.Mock()
+        output = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(
+                knowledge_github, "GitHubPipelineEndpoint", return_value=endpoint,
+            ),
+            mock.patch.object(
+                knowledge_github.knowledge_state, "GitStateBackend", return_value=store,
+            ),
+            mock.patch.object(
+                knowledge_github, "build_providers",
+            ) as build_providers,
+            mock.patch.object(
+                knowledge_github.knowledge_pipeline,
+                "recover_stale_semantic_batch",
+                return_value={"status": "RETIRED", "batch_id": identity["batch_id"]},
+            ) as recover,
+            redirect_stdout(output),
+        ):
+            result = knowledge_github.main(["--stage", "recover-semantic"])
+
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "status": "RETIRED", "batch_id": identity["batch_id"],
+        })
+        recover.assert_called_once_with(identity, store, endpoint, runtime)
+        build_providers.assert_not_called()
+
+    def test_cli_semantic_recovery_rejects_missing_or_malformed_inputs(self):
+        for field, value in (
+            ("KNOWLEDGE_RECOVERY_BATCH_ID", None),
+            ("KNOWLEDGE_RECOVERY_PR_NUMBER", "78x"),
+            ("KNOWLEDGE_RECOVERY_CONTROL_EPOCH", "0"),
+        ):
+            with self.subTest(field=field):
+                environment = {"KNOWLEDGE_PIPELINE_MODE": "assisted"}
+                if value is not None:
+                    environment[field] = value
+                endpoint = mock.Mock(root=Path.cwd())
+                endpoint.runtime_context.return_value = {
+                    "event": "workflow_dispatch",
+                    "actor": "yohi",
+                    "triggering_actor": "yohi",
+                    "pipeline_mode": "assisted",
+                }
+                output = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, environment, clear=True),
+                    mock.patch.object(
+                        knowledge_github, "GitHubPipelineEndpoint",
+                        return_value=endpoint,
+                    ),
+                    mock.patch.object(
+                        knowledge_github.knowledge_state, "GitStateBackend",
+                    ),
+                    mock.patch.object(
+                        knowledge_github.knowledge_pipeline,
+                        "recover_stale_semantic_batch",
+                    ) as recover,
+                    redirect_stdout(output),
+                ):
+                    result = knowledge_github.main(["--stage", "recover-semantic"])
+                self.assertEqual(result, 1)
+                self.assertEqual(json.loads(output.getvalue())["status"], "DENIED")
+                recover.assert_not_called()
+
     def test_cli_failure_diagnostic_is_bounded_and_fails_closed(self):
         secret = "super-secret-token-do-not-log"
         with tempfile.TemporaryDirectory() as temporary:
@@ -4094,6 +4189,38 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertIsNone(endpoint.owner_retirement_approval({**batch, "control_epoch": 8}, master))
         api.responses[list_path] = knowledge_github.GitHubAPIError(503)
         self.assertIsNone(endpoint.owner_retirement_approval(batch, master))
+        self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
+
+    def test_owner_semantic_recovery_approval_requires_exact_fresh_owner_comment(self):
+        batch = {"batch_id": "d" * 64, "base": "a" * 40, "head": "b" * 40,
+                 "pr_number": 78, "control_epoch": 4}
+        master = "c" * 40
+        body = knowledge_state.semantic_recovery_approval_text(batch, master)
+        url = "https://api.github.com/repos/yohi/agent-compass/issues/78"
+        owner = {"login": "yohi", "id": 42, "type": "User"}
+        row = {"id": 29, "body": body, "issue_url": url, "user": owner,
+               "author_association": "OWNER", "performed_via_github_app": None,
+               "created_at": "2026-12-21T00:00:00Z",
+               "updated_at": "2026-12-21T00:00:00Z"}
+        list_path = "repos/yohi/agent-compass/issues/78/comments?per_page=100&page=1"
+        detail_path = "repos/yohi/agent-compass/issues/comments/29"
+        responses = {
+            "repos/yohi/agent-compass": {"full_name": "yohi/agent-compass", "owner": owner},
+            list_path: [row],
+            detail_path: row,
+        }
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={})
+
+        self.assertEqual(endpoint.owner_semantic_recovery_approval(batch, master), {
+            "comment_id": 29, "sha256": hashlib.sha256(body.encode()).hexdigest(),
+        })
+        api.responses[detail_path] = {**row, "body": body + " edited"}
+        self.assertIsNone(endpoint.owner_semantic_recovery_approval(batch, master))
+        api.responses[detail_path] = row
+        self.assertIsNone(endpoint.owner_semantic_recovery_approval(
+            {**batch, "head": "e" * 40}, master,
+        ))
         self.assertTrue(all(method == "GET" for method, _path, _body in api.calls))
 
     def test_closed_unmerged_batch_proof_requires_exact_pr_deleted_ref_and_ancestry(self):

@@ -2221,6 +2221,43 @@ def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
             "source_commit": merged["merge_sha"], "manifest_sha256": digest}
 
 
+def recover_stale_semantic_batch(identity, store, endpoint, runtime):
+    """Run one Owner-dispatched, fenced semantic-batch retirement only."""
+    batch_id = identity.get("batch_id") if isinstance(identity, dict) else None
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if (not isinstance(runtime, dict)
+            or runtime.get("event") != "workflow_dispatch"
+            or runtime.get("workflow_path") != ".github/workflows/knowledge-pipeline.yml"
+            or not _owner_runtime(runtime)):
+        return {"status": "DENIED"}
+    mode = runtime.get("pipeline_mode")
+    fenced_runtime = deepcopy(runtime)
+    fenced_runtime["mode"] = mode
+    try:
+        control = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        return {"status": "DENIED"}
+    if not authorize_mutation(
+        control, control["epoch"], "pipeline", fenced_runtime,
+    ):
+        return {"status": "DENIED"}
+    if (not isinstance(identity, dict)
+            or identity.get("master_sha") != control["master_sha"]
+            or identity.get("control_epoch") != control["epoch"]
+            or runtime.get("master_sha") != control["master_sha"]
+            or runtime.get("control_epoch") != control["epoch"]):
+        return held
+    try:
+        fenced_store = _FencedStore(
+            store, endpoint, control["epoch"], fenced_runtime,
+        )
+        return knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, fenced_store,
+        )
+    except Exception:
+        return held
+
+
 def run(mode, store, providers, endpoint, clock, *, stage="all"):
     """Run deterministic revalidation and candidate orchestration.
 

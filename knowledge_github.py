@@ -3450,6 +3450,23 @@ class GitHubPipelineEndpoint:
         """
         try:
             expected = knowledge_state.retirement_approval_text(batch, current_base)
+        except Exception:
+            return None
+        return self._owner_batch_approval(batch, expected)
+
+    def owner_semantic_recovery_approval(self, batch, current_base):
+        """Read an exact Owner approval for semantic-batch recovery."""
+        try:
+            expected = knowledge_state.semantic_recovery_approval_text(
+                batch, current_base,
+            )
+        except Exception:
+            return None
+        return self._owner_batch_approval(batch, expected)
+
+    def _owner_batch_approval(self, batch, expected):
+        """Authenticate an exact Owner comment on the batch's PR."""
+        try:
             issue = batch["pr_number"]
             repository = self._request("GET", f"repos/{REPOSITORY}")
             owner = repository.get("owner") if isinstance(repository, dict) else None
@@ -5000,11 +5017,38 @@ def _report_rate_limit_hold(endpoint, result):
     return True
 
 
+def _semantic_recovery_identity(environment):
+    """Parse the exact six dispatch inputs; malformed identity is denied."""
+    names = {
+        "batch_id": "KNOWLEDGE_RECOVERY_BATCH_ID",
+        "base": "KNOWLEDGE_RECOVERY_BASE_SHA",
+        "head": "KNOWLEDGE_RECOVERY_HEAD_SHA",
+        "pr_number": "KNOWLEDGE_RECOVERY_PR_NUMBER",
+        "control_epoch": "KNOWLEDGE_RECOVERY_CONTROL_EPOCH",
+        "master_sha": "KNOWLEDGE_RECOVERY_MASTER_SHA",
+    }
+    batch_id = environment.get(names["batch_id"])
+    if not isinstance(batch_id, str) or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+        return None
+    result = {"batch_id": batch_id}
+    for field in ("base", "head", "master_sha"):
+        value = environment.get(names[field])
+        if not isinstance(value, str) or not _GIT_SHA.fullmatch(value):
+            return None
+        result[field] = value
+    for field in ("pr_number", "control_epoch"):
+        value = environment.get(names[field])
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+            return None
+        result[field] = int(value)
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=("maintenance", "curate", "reconcile-operational"),
+        choices=("maintenance", "curate", "reconcile-operational", "recover-semantic"),
         required=True,
     )
     args = parser.parse_args(argv)
@@ -5027,6 +5071,24 @@ def main(argv=None):
     diagnostic = None
     try:
         endpoint.stage = args.stage
+        if args.stage == "recover-semantic":
+            operation = "runtime"
+            runtime = endpoint.runtime_context()
+            identity = _semantic_recovery_identity(environment)
+            if not isinstance(runtime, dict) or not runtime or identity is None:
+                print(json.dumps({"status": "DENIED"}, sort_keys=True))
+                return 1
+            operation = "state_backend"
+            store = knowledge_state.GitStateBackend(endpoint)
+            endpoint.store = store
+            operation = "semantic_recovery"
+            result = knowledge_pipeline.recover_stale_semantic_batch(
+                identity, store, endpoint, runtime,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0 if result.get("status") in {
+                "RETIRED", "ALREADY_RETIRED",
+            } else 1
         operation = "handoff_path"
         endpoint.candidate_handoff_path = _candidate_handoff_path(
             environment, endpoint.root,
