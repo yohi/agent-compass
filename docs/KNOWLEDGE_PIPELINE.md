@@ -420,10 +420,27 @@ before activation.
 Semantic batches cannot use the maintenance abandonment path above. This
 recovery is a separate one-shot operation: it preserves the retired batch and
 receipt/reservation history, and does not close a PR, delete a branch, infer,
-dispatch a provider, create a PR, merge, refund quota, or reset State. A fresh
-ordinary run may later authenticate and reassess eligible candidates, subject
-to the current evidence, policy, Control, and quota gates; recovery does not
-guarantee new inference or adoption.
+dispatch a provider, create a PR, merge, refund quota, or reset State. A
+confirmed `RETIRED` or `ALREADY_RETIRED` result confirms only retirement of the
+exact proven batch. It does not include reassessment of the same candidate and
+revision, new inference, adoption, or publication. Later ordinary processing
+remains subject to the existing evidence, policy, Control, and attempt limits;
+retirement does not guarantee that a candidate can be inferred or adopted.
+
+For the #78 Copilot candidate, static evaluation uses the supplied State
+snapshot `954997d710f64ecc67e959581d8b4533c7fa0aad` against code at
+`aca2860ec92d4b07d1aff54880ad85fa00c7a23f`. It shows that the batch item binds
+the consumed technical attempt only. The consumed initial attempt and
+`recovery=1` remain. If same-revision next-attempt selection is reached after
+retirement, the remaining initial purpose and exhausted technical-recovery
+allowance produce `EXHAUSTED` / `attestation_recovery_exhausted` before
+inference. This is a static assessment only; no production retirement or
+reassessment was performed.
+
+F-081-02's overbroad reservation exclusion is addressed by retiring only the
+reservation individually proven by each batch item. This does not resolve
+same-revision reassessment. Making that behavior a requirement needs a
+separate attempt and evidence contract and explicit Owner approval.
 
 Use this only after inspecting the canonical State and live Control on current
 `master` and confirming the exact PREPARED semantic batch, its base/head, PR,
@@ -463,9 +480,9 @@ perform these manual steps in order:
    State and all external proof have been re-read and reconciled.
 6. Inspect the run summary and canonical State. Continue only after a
    confirmed `RETIRED` or idempotent `ALREADY_RETIRED` result. A later ordinary
-   Owner-assisted Knowledge pipeline dispatch can perform current observation,
-   receipt authentication and reassessment. It is separate from retirement and
-   remains subject to ordinary Control and provider gates.
+   Owner-assisted Knowledge pipeline dispatch is separate from retirement and
+   remains subject to ordinary Control, evidence, and attempt limits. It does
+   not imply same-revision reassessment, inference, adoption, or publication.
 
 Malformed or mismatched inputs, stale master/epoch, missing or duplicated
 approval, open/merged PR, present or unverifiable branch, incomplete batch,
