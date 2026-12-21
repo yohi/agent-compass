@@ -2003,7 +2003,7 @@ class GitHubPipelineEndpoint:
                 "job_id": jobs[0]["id"],
                 "control_epoch": control["epoch"],
             }
-        except (KeyError, TypeError, ValueError):
+        except Exception:
             return {}
         self._runtime_denial_reason = None
         self._runtime_context = deepcopy(result)
@@ -3450,6 +3450,115 @@ class GitHubPipelineEndpoint:
         """
         try:
             expected = knowledge_state.retirement_approval_text(batch, current_base)
+        except Exception:
+            return None
+        return self._owner_batch_approval(batch, expected)
+
+    def owner_semantic_recovery_approval(self, batch, current_base):
+        """Read an exact Owner approval for semantic-batch recovery."""
+        try:
+            expected = knowledge_state.semantic_recovery_approval_text(
+                batch, current_base,
+            )
+        except Exception:
+            return None
+        return self._owner_batch_approval(batch, expected)
+
+    def semantic_recovery_reservations(
+        self, batch, state, current_master, control_epoch,
+    ):
+        """Authenticate only the consumed reservation pinned by each batch item."""
+        try:
+            runtime = self._runtime_context
+            if not isinstance(runtime, dict) \
+                    or runtime.get("master_sha") != current_master \
+                    or runtime.get("control_epoch") != control_epoch:
+                return None
+            configured = self.receipt_authority()
+            if not isinstance(configured, dict):
+                return None
+            authority = {
+                **configured,
+                "master_sha": current_master,
+                "workflow_blob_sha": runtime["workflow_blob_sha"],
+                "control_epoch": control_epoch,
+            }
+            knowledge_state.validate_receipt_authority(authority)
+            items = batch.get("items") if isinstance(batch, dict) else None
+            candidates = state.get("candidates") if isinstance(state, dict) else None
+            attempts = state.get("attempts") if isinstance(state, dict) else None
+            if not isinstance(items, list) or not items \
+                    or not isinstance(candidates, dict) or not isinstance(attempts, dict):
+                return None
+            result = {}
+            seen = set()
+            for item in items:
+                if not isinstance(item, dict) or item.get("decision_kind") != "CURATOR":
+                    return None
+                candidate_id = item.get("candidate_id")
+                candidate = knowledge_state.validate_candidate(candidates.get(candidate_id))
+                pointer = item.get("receipt_pointer")
+                if candidate["candidate_id"] != candidate_id \
+                        or revision_digest(candidate) != item.get("revision_digest") \
+                        or candidate_id in result \
+                        or not isinstance(pointer, dict):
+                    return None
+                receipt = knowledge_state._read_bound_receipt(
+                    pointer, self, authority,
+                )
+                reservation_id = receipt.get("reservation_id")
+                if (receipt.get("kind") != "CURATOR"
+                        or receipt.get("candidate_id") != candidate_id
+                        or receipt.get("revision_digest") != item.get("revision_digest")
+                        or receipt.get("evidence_digest") != item.get("evidence_digest")
+                        or receipt.get("context_digest") != item.get("context_digest")
+                        or receipt.get("policy_identity") != item.get("policy_identity")
+                        or receipt.get("master_sha") != item.get("receipt_master_sha")
+                        or receipt.get("workflow_blob_sha")
+                        != item.get("receipt_workflow_blob_sha")
+                        or receipt.get("control_epoch") != batch.get("control_epoch")
+                        or not isinstance(reservation_id, str)
+                        or not knowledge_state.SHA256_RE.fullmatch(reservation_id)
+                        or reservation_id in seen):
+                    return None
+                attempt = attempts.get(reservation_id)
+                if (not isinstance(attempt, dict)
+                        or attempt.get("reservation_id") != reservation_id
+                        or attempt.get("candidate_id") != candidate_id
+                        or attempt.get("kind") != "curator"
+                        or attempt.get("status") != "CONSUMED"
+                        or attempt.get("provider") != receipt.get("provider")
+                        or attempt.get("model") != receipt.get("model")):
+                    return None
+                context = {
+                    "master_sha": current_master,
+                    "workflow_blob_sha": runtime["workflow_blob_sha"],
+                    "control_epoch": control_epoch,
+                    "context_digest": item["context_digest"],
+                    "policy_identity": item["policy_identity"],
+                    "evidence_digest": item["evidence_digest"],
+                    "reservation_id": reservation_id,
+                    "verified_evidence": candidate["evidence"],
+                }
+                authenticated = knowledge_state.recover_receipt_with_pointer(
+                    candidate, reservation_id, context, self, authority,
+                    reservation=attempt,
+                )
+                if (not isinstance(authenticated, dict)
+                        or authenticated.get("status")
+                        not in {"AUTHENTICATED", "STALE_AUTHENTICATED"}
+                        or authenticated.get("pointer") != pointer
+                        or authenticated.get("receipt") != receipt):
+                    return None
+                result[candidate_id] = [reservation_id]
+                seen.add(reservation_id)
+            return result
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _owner_batch_approval(self, batch, expected):
+        """Authenticate an exact Owner comment on the batch's PR."""
+        try:
             issue = batch["pr_number"]
             repository = self._request("GET", f"repos/{REPOSITORY}")
             owner = repository.get("owner") if isinstance(repository, dict) else None
@@ -4946,7 +5055,9 @@ class GitHubPipelineEndpoint:
             {"sha": new_sha, "force": False},
         )
         obj = result.get("object") if isinstance(result, dict) else None
-        return isinstance(obj, dict) and obj.get("sha") == new_sha
+        if not isinstance(obj, dict) or obj.get("sha") != new_sha:
+            raise ValueError("github_state_ref_update_unconfirmed")
+        return True
 
     def receipt_authority(self):
         issue_number = _positive_env_int(
@@ -5000,11 +5111,38 @@ def _report_rate_limit_hold(endpoint, result):
     return True
 
 
+def _semantic_recovery_identity(environment):
+    """Parse the exact six dispatch inputs; malformed identity is denied."""
+    names = {
+        "batch_id": "KNOWLEDGE_RECOVERY_BATCH_ID",
+        "base": "KNOWLEDGE_RECOVERY_BASE_SHA",
+        "head": "KNOWLEDGE_RECOVERY_HEAD_SHA",
+        "pr_number": "KNOWLEDGE_RECOVERY_PR_NUMBER",
+        "control_epoch": "KNOWLEDGE_RECOVERY_CONTROL_EPOCH",
+        "master_sha": "KNOWLEDGE_RECOVERY_MASTER_SHA",
+    }
+    batch_id = environment.get(names["batch_id"])
+    if not isinstance(batch_id, str) or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+        return None
+    result = {"batch_id": batch_id}
+    for field in ("base", "head", "master_sha"):
+        value = environment.get(names[field])
+        if not isinstance(value, str) or not _GIT_SHA.fullmatch(value):
+            return None
+        result[field] = value
+    for field in ("pr_number", "control_epoch"):
+        value = environment.get(names[field])
+        if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+            return None
+        result[field] = int(value)
+    return result
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=("maintenance", "curate", "reconcile-operational"),
+        choices=("maintenance", "curate", "reconcile-operational", "recover-semantic"),
         required=True,
     )
     args = parser.parse_args(argv)
@@ -5027,6 +5165,24 @@ def main(argv=None):
     diagnostic = None
     try:
         endpoint.stage = args.stage
+        if args.stage == "recover-semantic":
+            operation = "runtime"
+            runtime = endpoint.runtime_context(job_name="semantic-recovery")
+            identity = _semantic_recovery_identity(environment)
+            if not isinstance(runtime, dict) or not runtime or identity is None:
+                print(json.dumps({"status": "DENIED"}, sort_keys=True))
+                return 1
+            operation = "state_backend"
+            store = knowledge_state.GitStateBackend(endpoint)
+            endpoint.store = store
+            operation = "semantic_recovery"
+            result = knowledge_pipeline.recover_stale_semantic_batch(
+                identity, store, endpoint, runtime,
+            )
+            print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+            return 0 if result.get("status") in {
+                "RETIRED", "ALREADY_RETIRED",
+            } else 1
         operation = "handoff_path"
         endpoint.candidate_handoff_path = _candidate_handoff_path(
             environment, endpoint.root,

@@ -618,12 +618,16 @@ def execute_fenced_effect(endpoint, *, expected_epoch, operation, runtime, effec
 
 
 class _FencedStore:
-    def __init__(self, store, endpoint, expected_epoch, runtime, operation="state_write"):
+    def __init__(
+        self, store, endpoint, expected_epoch, runtime, operation="state_write",
+        require_control_confirmation=False,
+    ):
         self._store = store
         self._endpoint = endpoint
         self._expected_epoch = expected_epoch
         self._runtime = runtime
         self._operation = operation
+        self._require_control_confirmation = require_control_confirmation
 
     def load(self):
         return self._store.load()
@@ -648,6 +652,7 @@ class _FencedStore:
                 self._runtime,
                 control_endpoint=self._endpoint,
                 state_write_operation=operation,
+                require_control_confirmation=self._require_control_confirmation,
             )
             backend = knowledge_state.GitStateBackend(
                 endpoint,
@@ -661,7 +666,9 @@ class _FencedStore:
             runtime=self._runtime,
             effect=lambda: self._store.commit(expected_head, state),
         )
-        if result["status"] not in {"COMPLETED", "RECONCILED"}:
+        accepted = {"COMPLETED"} if self._require_control_confirmation \
+            else {"COMPLETED", "RECONCILED"}
+        if result["status"] not in accepted:
             raise ValueError("live_control_changed_before_state_write")
         return result.get("value")
 
@@ -730,12 +737,14 @@ class _FencedEndpoint:
         *,
         control_endpoint=None,
         state_write_operation="state_write",
+        require_control_confirmation=False,
     ):
         self._endpoint = endpoint
         self._control_endpoint = control_endpoint or endpoint
         self._expected_epoch = expected_epoch
         self._runtime = runtime
         self._state_write_operation = state_write_operation
+        self._require_control_confirmation = require_control_confirmation
 
     def __getattr__(self, name):
         value = getattr(self._endpoint, name)
@@ -771,7 +780,9 @@ class _FencedEndpoint:
                 runtime=self._runtime,
                 effect=lambda: value(*args, **kwargs),
             )
-            if result["status"] not in {"COMPLETED", "RECONCILED"}:
+            accepted = {"COMPLETED"} if self._require_control_confirmation \
+                else {"COMPLETED", "RECONCILED"}
+            if result["status"] not in accepted:
                 raise ValueError("live_control_changed_before_" + operation)
             return result.get("value")
 
@@ -2219,6 +2230,61 @@ def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
         return pending
     return {"status": "PUBLISHED", "batch_id": batch_id,
             "source_commit": merged["merge_sha"], "manifest_sha256": digest}
+
+
+def recover_stale_semantic_batch(identity, store, endpoint, runtime):
+    """Run one Owner-dispatched, fenced semantic-batch retirement only."""
+    batch_id = identity.get("batch_id") if isinstance(identity, dict) else None
+    held = {"status": "HOLD", "batch_id": batch_id}
+    if (not isinstance(runtime, dict)
+            or runtime.get("event") != "workflow_dispatch"
+            or runtime.get("workflow_path") != ".github/workflows/knowledge-pipeline.yml"
+            or not _owner_runtime(runtime)):
+        return {"status": "DENIED"}
+    mode = runtime.get("pipeline_mode")
+    fenced_runtime = deepcopy(runtime)
+    fenced_runtime["mode"] = mode
+    try:
+        control = load_live_control(endpoint)
+    except (TypeError, ValueError):
+        return {"status": "DENIED"}
+    if not authorize_mutation(
+        control, control["epoch"], "pipeline", fenced_runtime,
+    ):
+        return {"status": "DENIED"}
+    if (not isinstance(identity, dict)
+            or identity.get("master_sha") != control["master_sha"]
+            or identity.get("control_epoch") != control["epoch"]
+            or runtime.get("master_sha") != control["master_sha"]
+            or runtime.get("control_epoch") != control["epoch"]):
+        return held
+    try:
+        fenced_store = _FencedStore(
+            store, endpoint, control["epoch"], fenced_runtime,
+            require_control_confirmation=True,
+        )
+        result = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, fenced_store,
+        )
+        if result.get("status") != "STATE_REFLECTED":
+            return result
+        try:
+            after = load_live_control(endpoint)
+        except Exception:
+            return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
+        if not isinstance(after, dict) or any(
+            after.get(field) != control.get(field)
+            for field in (
+                "epoch", "writer_authority", "pipeline_mode",
+                "control_blob_sha", "master_sha",
+            )
+        ) or not authorize_mutation(
+            after, control["epoch"], "pipeline", fenced_runtime,
+        ):
+            return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
+        return result
+    except Exception:
+        return held
 
 
 def run(mode, store, providers, endpoint, clock, *, stage="all"):

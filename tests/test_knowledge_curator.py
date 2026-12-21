@@ -50,6 +50,67 @@ def raw_envelope(*decisions):
 
 
 class KnowledgeCuratorTests(unittest.TestCase):
+    def test_retired_semantic_receipt_history_allows_fresh_current_inference(self):
+        candidate_value = copy.deepcopy(self.candidate)
+        candidate_id = candidate_value["candidate_id"]
+        retired_reservation = "f" * 64
+        batch_id = "d" * 64
+        state = empty_state()
+        candidate_value["state"] = "RECOVERABLE"
+        candidate_value["attempts"]["curation"] = 1
+        state["candidates"][candidate_id] = candidate_value
+        old_attempt = reserve(state, candidate_id, {
+            "kind": "curator",
+            "provider": "groq",
+            "model": "openai/gpt-oss-120b",
+            "purpose": "initial",
+        }, TestClock()())
+        retired_reservation = old_attempt["reservation_id"]
+        state["attempts"][retired_reservation]["status"] = "CONSUMED"
+        self.clock.instant += timedelta(hours=1)
+        row = {
+            "batch_id": batch_id,
+            "status": "RETIRED",
+            "base": "a" * 40,
+            "head": "b" * 40,
+            "pr_number": 78,
+            "control_epoch": 4,
+            "items": [{"candidate_id": candidate_id, "decision_kind": "CURATOR"}],
+        }
+        current_master = "c" * 40
+        approval = knowledge_state.semantic_recovery_approval_text(row, current_master)
+        row["retirement"] = {
+            "master_sha": current_master,
+            "pr_number": 78,
+            "head": "b" * 40,
+            "reason": "owner_comment_closed_unmerged_semantic_branch_deleted",
+            "approval_comment_id": 29,
+            "approval_sha256": hashlib.sha256(approval.encode()).hexdigest(),
+            "retired_reservations": {candidate_id: [retired_reservation]},
+        }
+        state["batches"][batch_id] = row
+        self.store = InMemoryStore(state)
+        self.provider.responses = [raw_envelope(decision_for(candidate_value))]
+
+        inferred = self.run_curate(candidate_value)
+
+        self.assertEqual(self.provider.calls, 1, inferred)
+        self.assertEqual(inferred["reason"], "attestation_pending")
+        _, after_inference = self.store.load()
+        self.assertEqual(after_inference["attempts"][retired_reservation]["status"], "CONSUMED")
+        new_attempts = [
+            row for key, row in after_inference["attempts"].items()
+            if key != retired_reservation
+        ]
+        self.assertEqual(len(new_attempts), 1)
+        self.assertEqual(new_attempts[0]["purpose"], "initial")
+        self.assertEqual(after_inference["budgets"]["curator"]["monthly"], 2)
+
+        self.attest(inferred)
+        resumed = self.run_curate(inferred["candidate"], run_id=901)
+        self.assertEqual(resumed["candidate"]["state"], "CURATED")
+        self.assertEqual(self.provider.calls, 1)
+
     def test_time_budget_defers_every_inference_purpose_before_reservation(self):
         for purpose in ("initial", "technical", "evidence", "confirmation"):
             with self.subTest(purpose=purpose):

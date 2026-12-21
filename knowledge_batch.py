@@ -11,7 +11,7 @@ import auto_adoption
 import knowledge_domains
 from knowledge_state import (
     authenticate_receipt, compatible_curator_receipt_context, validate_receipt_authority,
-    retirement_approval_text,
+    retirement_approval_text, semantic_recovery_approval_text,
 )
 from knowledge_types import canonical, revision_digest, validate_candidate
 
@@ -1130,6 +1130,149 @@ def retire_stale_maintenance_batch(batch_id: str, current_base: str, epoch: int,
     for ident in ids:
         state["candidates"][ident]["state"] = "RECOVERABLE"
     store.commit(state_head, state)
+    return {"status": "RETIRED", "batch_id": batch_id}
+
+
+def retire_stale_semantic_batch(identity: dict, endpoint: object, store: object) -> dict:
+    """Retire one exact stale semantic batch after independent Owner approval."""
+    held = {
+        "status": "HOLD",
+        "batch_id": identity.get("batch_id") if isinstance(identity, dict) else None,
+    }
+    fields = {
+        "batch_id", "base", "head", "pr_number", "control_epoch", "master_sha",
+    }
+    if not isinstance(identity, dict) or set(identity) != fields \
+            or not isinstance(identity["batch_id"], str) \
+            or not _SHA256.fullmatch(identity["batch_id"]) \
+            or any(not isinstance(identity[key], str) or not _GIT_SHA.fullmatch(identity[key])
+                   for key in ("base", "head", "master_sha")) \
+            or type(identity["pr_number"]) is not int or identity["pr_number"] <= 0 \
+            or type(identity["control_epoch"]) is not int or identity["control_epoch"] < 1 \
+            or identity["base"] == identity["master_sha"]:
+        return held
+    batch_id = identity["batch_id"]
+    try:
+        state_head, state = store.load()
+        row = state["batches"].get(batch_id)
+        if not isinstance(row, dict) or row.get("batch_id") != batch_id:
+            return held
+        if row.get("status") == "RETIRED":
+            marker = row.get("retirement")
+            approval_text = semantic_recovery_approval_text(row, identity["master_sha"])
+            approval_digest = _sha256(approval_text.encode("utf-8"))
+            if (row.get("base") == identity["base"]
+                    and row.get("head") == identity["head"]
+                    and row.get("pr_number") == identity["pr_number"]
+                    and row.get("control_epoch") == identity["control_epoch"]
+                    and isinstance(marker, dict)
+                    and marker.get("reason")
+                    == "owner_comment_closed_unmerged_semantic_branch_deleted"
+                    and marker.get("master_sha") == identity["master_sha"]
+                    and marker.get("approval_sha256") == approval_digest):
+                return {"status": "ALREADY_RETIRED", "batch_id": batch_id}
+            return held
+        if (row.get("status") != "PREPARED"
+                or row.get("base") != identity["base"]
+                or row.get("head") != identity["head"]
+                or row.get("pr_number") != identity["pr_number"]
+                or row.get("control_epoch") != identity["control_epoch"]
+                or row.get("base") == identity["master_sha"]
+                or row.get("branch") != f"knowledge-batches/{batch_id}"
+                or not isinstance(row.get("items"), list) or not row["items"]):
+            return held
+        candidate_ids = set()
+        for item in row["items"]:
+            if (not isinstance(item, dict) or item.get("decision_kind") != "CURATOR"
+                    or not isinstance(item.get("candidate_id"), str)
+                    or item["candidate_id"] in candidate_ids):
+                return held
+            candidate_id = item["candidate_id"]
+            candidate = validate_candidate(state["candidates"][candidate_id])
+            if (candidate["state"] != "BATCHED"
+                    or candidate["operation_kind"] != "SEMANTIC"
+                    or revision_digest(candidate) != item.get("revision_digest")):
+                return held
+            candidate_ids.add(candidate_id)
+        for other_id, other in state["batches"].items():
+            if (other_id != batch_id and other.get("status") in {"BATCHED", "PREPARED"}
+                    and any(item.get("candidate_id") in candidate_ids
+                            for item in other.get("items", []) if isinstance(item, dict))):
+                return held
+        try:
+            reservation_reader = getattr(
+                endpoint, "semantic_recovery_reservations", None,
+            )
+            retired_reservations = reservation_reader(
+                copy.deepcopy(row), copy.deepcopy(state), identity["master_sha"],
+                identity["control_epoch"],
+            ) if callable(reservation_reader) else None
+        except Exception:
+            return held
+        if not isinstance(retired_reservations, dict) \
+                or set(retired_reservations) != candidate_ids:
+            return held
+        seen_reservations = set()
+        for candidate_id, reservation_ids in retired_reservations.items():
+            if not isinstance(reservation_ids, list) or not reservation_ids \
+                    or len(reservation_ids) != len(set(reservation_ids)):
+                return held
+            for reservation_id in reservation_ids:
+                attempt = state["attempts"].get(reservation_id)
+                if (not isinstance(reservation_id, str)
+                        or not _SHA256.fullmatch(reservation_id)
+                        or reservation_id in seen_reservations
+                        or not isinstance(attempt, dict)
+                        or attempt.get("reservation_id") != reservation_id
+                        or attempt.get("candidate_id") != candidate_id
+                        or attempt.get("kind") != "curator"
+                        or attempt.get("status") != "CONSUMED"):
+                    return held
+                seen_reservations.add(reservation_id)
+        proof = endpoint.closed_unmerged_batch(copy.deepcopy(row), identity["master_sha"])
+        if proof != {
+            "master_sha": identity["master_sha"],
+            "pr_number": identity["pr_number"],
+            "head": identity["head"],
+            "reason": "owner_closed_unmerged_branch_deleted",
+        }:
+            return held
+        approval = endpoint.owner_semantic_recovery_approval(
+            copy.deepcopy(row), identity["master_sha"],
+        )
+        approval_text = semantic_recovery_approval_text(row, identity["master_sha"])
+        approval_digest = _sha256(approval_text.encode("utf-8"))
+        if (not isinstance(approval, dict) or set(approval) != {"comment_id", "sha256"}
+                or type(approval.get("comment_id")) is not int
+                or approval["comment_id"] <= 0
+                or approval.get("sha256") != approval_digest):
+            return held
+        if endpoint.current_ref("master") != identity["master_sha"]:
+            return held
+    except Exception:
+        return held
+    row["status"] = "RETIRED"
+    row["retirement"] = {
+        **proof,
+        "reason": "owner_comment_closed_unmerged_semantic_branch_deleted",
+        "approval_comment_id": approval["comment_id"],
+        "approval_sha256": approval_digest,
+        "retired_reservations": retired_reservations,
+    }
+    for candidate_id in candidate_ids:
+        state["candidates"][candidate_id]["state"] = "RECOVERABLE"
+    try:
+        store.commit(state_head, state)
+    except Exception as exc:
+        if str(exc) in {"state_head_changed", "state_ref_update_rejected"}:
+            return held
+        try:
+            _read_head, readback = store.load()
+        except Exception:
+            return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
+        if readback == state:
+            return {"status": "STATE_REFLECTED", "batch_id": batch_id}
+        return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
     return {"status": "RETIRED", "batch_id": batch_id}
 
 

@@ -3073,6 +3073,477 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(store.load()[1]["batches"][old_id], retired)
         self.assertEqual(len(endpoint.created), 2)
 
+    def _prepared_stale_semantic_recovery(self):
+        result, store, endpoint = self._run_autonomous_flow(mode="assisted")
+        if result["status"] != "BATCH_PREPARED":
+            self.fail(f"semantic fixture did not prepare: {result}")
+        batch_id = result["batch_id"]
+        state_head, state = store.load()
+        batch = copy.deepcopy(state["batches"][batch_id])
+        if {item["decision_kind"] for item in batch["items"]} != {"CURATOR"}:
+            self.fail(f"fixture is not semantic-only: {batch['items']}")
+        candidate_id = batch["items"][0]["candidate_id"]
+        reservation_id = "f" * 64
+        state["candidates"][candidate_id]["attempts"]["curation"] = 1
+        state["attempts"][reservation_id] = {
+            "reservation_id": reservation_id,
+            "candidate_id": candidate_id,
+            "kind": "curator",
+            "provider": "fixture",
+            "model": "fixture-model",
+            "purpose": "initial",
+            "role": "classify",
+            "reserved_at": "2026-12-05T00:00:00Z",
+            "status": "CONSUMED",
+        }
+        store.commit(state_head, state)
+        current_master = "c" * 40
+        identity = {
+            "batch_id": batch_id,
+            "base": batch["base"],
+            "head": batch["head"],
+            "pr_number": batch["pr_number"],
+            "control_epoch": batch["control_epoch"],
+            "master_sha": current_master,
+        }
+        proof = {
+            "master_sha": current_master,
+            "pr_number": batch["pr_number"],
+            "head": batch["head"],
+            "reason": "owner_closed_unmerged_branch_deleted",
+        }
+        approval_text = knowledge_state.semantic_recovery_approval_text(
+            batch, current_master,
+        )
+        endpoint.closed_unmerged_batch = Mock(return_value=proof)
+        endpoint.owner_semantic_recovery_approval = Mock(return_value={
+            "comment_id": 29,
+            "sha256": hashlib.sha256(approval_text.encode("utf-8")).hexdigest(),
+        })
+        endpoint.semantic_recovery_reservations = Mock(
+            return_value={candidate_id: [reservation_id]},
+        )
+        endpoint.current_ref = Mock(return_value=current_master)
+        return identity, batch, candidate_id, reservation_id, endpoint, store
+
+    def test_owner_retires_exact_stale_semantic_batch_and_preserves_receipt_history(self):
+        identity, batch, candidate_id, reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        batch_id = identity["batch_id"]
+
+        retired = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, store,
+        )
+
+        self.assertEqual(retired, {"status": "RETIRED", "batch_id": batch_id})
+        _, final_state = store.load()
+        self.assertEqual(final_state["batches"][batch_id]["status"], "RETIRED")
+        self.assertEqual(
+            final_state["batches"][batch_id]["items"], batch["items"],
+        )
+        self.assertEqual(final_state["candidates"][candidate_id]["state"], "RECOVERABLE")
+        self.assertEqual(final_state["attempts"][reservation_id]["status"], "CONSUMED")
+        self.assertEqual(
+            final_state["batches"][batch_id]["retirement"]["retired_reservations"],
+            {candidate_id: [reservation_id]},
+        )
+
+    def test_owner_retires_semantic_batch_with_historical_receipt_master(self):
+        identity, _batch, candidate_id, reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        state_head, state = store.load()
+        item = state["batches"][identity["batch_id"]]["items"][0]
+        item["receipt_master_sha"] = "d" * 40
+        store.commit(state_head, state)
+        row = store.load()[1]["batches"][identity["batch_id"]]
+        approval_text = knowledge_state.semantic_recovery_approval_text(
+            row, identity["master_sha"],
+        )
+        endpoint.owner_semantic_recovery_approval.return_value = {
+            "comment_id": 29,
+            "sha256": hashlib.sha256(approval_text.encode("utf-8")).hexdigest(),
+        }
+
+        retired = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, store,
+        )
+
+        self.assertEqual(
+            retired, {"status": "RETIRED", "batch_id": identity["batch_id"]},
+        )
+        final_state = store.load()[1]
+        self.assertEqual(final_state["candidates"][candidate_id]["state"], "RECOVERABLE")
+        self.assertEqual(
+            final_state["batches"][identity["batch_id"]]["retirement"][
+                "retired_reservations"
+            ],
+            {candidate_id: [reservation_id]},
+        )
+        endpoint.semantic_recovery_reservations.assert_called_once()
+
+    def test_semantic_retirement_excludes_only_receipt_proven_reservations(self):
+        identity, _batch, candidate_id, linked_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        unrelated_id = "1" * 64
+        head, state = store.load()
+        linked_attempt = state["attempts"][linked_id]
+        state["attempts"][unrelated_id] = {
+            **linked_attempt,
+            "reservation_id": unrelated_id,
+            "reserved_at": "2026-12-06T00:00:00Z",
+        }
+        store.commit(head, state)
+
+        retired = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, store,
+        )
+
+        self.assertEqual(retired["status"], "RETIRED")
+        final_state = store.load()[1]
+        self.assertEqual(
+            final_state["batches"][identity["batch_id"]]["retirement"][
+                "retired_reservations"
+            ],
+            {candidate_id: [linked_id]},
+        )
+        endpoint.semantic_recovery_reservations.assert_called_once()
+
+    def test_semantic_retirement_holds_when_item_reservation_evidence_is_missing(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        endpoint.semantic_recovery_reservations.return_value = None
+        before = store.load()
+
+        result = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, store,
+        )
+
+        self.assertEqual(result["status"], "HOLD")
+        self.assertEqual(store.load(), before)
+
+    def test_semantic_retirement_holds_on_identity_proof_approval_or_conflict(self):
+        identity_fields = (
+            ("base", "d" * 40),
+            ("head", "e" * 40),
+            ("pr_number", 79),
+            ("control_epoch", 5),
+            ("master_sha", "f" * 40),
+        )
+        for changed_field, changed_value in identity_fields:
+            with self.subTest(field=changed_field):
+                identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+                    self._prepared_stale_semantic_recovery()
+                )
+                before = store.load()
+                changed = {**identity, changed_field: changed_value}
+                endpoint.current_ref.return_value = changed["master_sha"]
+                result = knowledge_batch.retire_stale_semantic_batch(
+                    changed, endpoint, store,
+                )
+                self.assertEqual(result["status"], "HOLD")
+                self.assertEqual(store.load(), before)
+
+        for proof, approval in (
+            (None, {"comment_id": 29, "sha256": "0" * 64}),
+            ({"status": "MERGED"}, {"comment_id": 29, "sha256": "0" * 64}),
+        ):
+            with self.subTest(proof=proof):
+                identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+                    self._prepared_stale_semantic_recovery()
+                )
+                before = store.load()
+                endpoint.closed_unmerged_batch.return_value = proof
+                endpoint.owner_semantic_recovery_approval.return_value = approval
+                result = knowledge_batch.retire_stale_semantic_batch(
+                    identity, endpoint, store,
+                )
+                self.assertEqual(result["status"], "HOLD")
+                self.assertEqual(store.load(), before)
+
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        before = store.load()
+        endpoint.owner_semantic_recovery_approval.return_value = None
+        result = knowledge_batch.retire_stale_semantic_batch(identity, endpoint, store)
+        self.assertEqual(result["status"], "HOLD")
+        self.assertEqual(store.load(), before)
+
+    def test_semantic_retirement_replay_is_idempotent_without_second_state_write(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        retired = knowledge_batch.retire_stale_semantic_batch(identity, endpoint, store)
+        self.assertEqual(retired["status"], "RETIRED")
+        before = store.load()
+        replay = knowledge_batch.retire_stale_semantic_batch(identity, endpoint, store)
+        self.assertEqual(replay, {"status": "ALREADY_RETIRED", "batch_id": identity["batch_id"]})
+        self.assertEqual(store.load(), before)
+
+    def test_semantic_retirement_rejects_mixed_or_conflicting_batch_links(self):
+        for conflict in ("mixed", "active-link"):
+            with self.subTest(conflict=conflict):
+                identity, _batch, candidate_id, _reservation_id, endpoint, store = (
+                    self._prepared_stale_semantic_recovery()
+                )
+                head, state = store.load()
+                if conflict == "mixed":
+                    state["batches"][identity["batch_id"]]["items"][0][
+                        "decision_kind"
+                    ] = "MAINTENANCE"
+                else:
+                    state["batches"]["e" * 64] = {
+                        "batch_id": "e" * 64,
+                        "status": "BATCHED",
+                        "items": [{"candidate_id": candidate_id}],
+                    }
+                store.commit(head, state)
+                before = store.load()
+
+                result = knowledge_batch.retire_stale_semantic_batch(
+                    identity, endpoint, store,
+                )
+
+                self.assertEqual(result["status"], "HOLD")
+                self.assertEqual(store.load(), before)
+
+    def test_semantic_retirement_cas_failure_does_not_mutate_state(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        before = store.load()
+
+        class CasFailureStore:
+            def load(self):
+                return store.load()
+
+            def commit(self, _head, _state):
+                raise ValueError("state_head_changed")
+
+        result = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, CasFailureStore(),
+        )
+
+        self.assertEqual(result["status"], "HOLD")
+        self.assertEqual(store.load(), before)
+
+    def test_semantic_retirement_readback_reports_state_reflected_after_ambiguous_write(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+
+        class WriteThenLoseResponseStore:
+            writes = 0
+
+            def load(self):
+                return store.load()
+
+            def commit(self, head, state):
+                self.writes += 1
+                store.commit(head, state)
+                raise OSError("write response lost")
+
+        uncertain_store = WriteThenLoseResponseStore()
+        result = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, uncertain_store,
+        )
+
+        self.assertEqual(
+            result,
+            {"status": "STATE_REFLECTED", "batch_id": identity["batch_id"]},
+        )
+        self.assertEqual(
+            store.load()[1]["batches"][identity["batch_id"]]["status"],
+            "RETIRED",
+        )
+        self.assertEqual(uncertain_store.writes, 1)
+
+    def test_semantic_retirement_readback_failure_reports_write_uncertain(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        before = store.load()
+
+        class UnreadableAfterWriteStore:
+            reads = 0
+
+            def load(self):
+                self.reads += 1
+                if self.reads == 1:
+                    return store.load()
+                raise OSError("readback unavailable")
+
+            def commit(self, _head, _state):
+                raise OSError("write response lost")
+
+        result = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, UnreadableAfterWriteStore(),
+        )
+
+        self.assertEqual(
+            result,
+            {"status": "STATE_WRITE_UNCERTAIN", "batch_id": identity["batch_id"]},
+        )
+        self.assertEqual(store.load(), before)
+
+    def test_semantic_recovery_requires_owner_dispatch_and_current_control_identity(self):
+        for event, actor, triggering_actor in (
+            ("schedule", "yohi", "yohi"),
+            ("workflow_dispatch", "other", "yohi"),
+            ("workflow_dispatch", "yohi", "other"),
+        ):
+            with self.subTest(event=event, actor=actor, triggering_actor=triggering_actor):
+                identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+                    self._prepared_stale_semantic_recovery()
+                )
+                endpoint.control["commit_sha"] = identity["master_sha"]
+                endpoint.runtime.update({
+                    "master_sha": identity["master_sha"],
+                    "event": event,
+                    "actor": actor,
+                    "triggering_actor": triggering_actor,
+                    "pipeline_mode": "assisted",
+                })
+                before = store.load()
+
+                result = knowledge_pipeline.recover_stale_semantic_batch(
+                    identity, store, endpoint, endpoint.runtime,
+                )
+
+                self.assertEqual(result["status"], "DENIED")
+                self.assertEqual(store.load(), before)
+
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        endpoint.control["commit_sha"] = identity["master_sha"]
+        endpoint.runtime.update({
+            "master_sha": identity["master_sha"],
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "pipeline_mode": "assisted",
+        })
+
+        result = knowledge_pipeline.recover_stale_semantic_batch(
+            identity, store, endpoint, endpoint.runtime,
+        )
+
+        self.assertEqual(result["status"], "RETIRED")
+
+    def test_semantic_recovery_never_reports_success_without_postwrite_control(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        endpoint.control["commit_sha"] = identity["master_sha"]
+        endpoint.runtime.update({
+            "master_sha": identity["master_sha"],
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "pipeline_mode": "assisted",
+        })
+        control = knowledge_pipeline.load_live_control(endpoint)
+
+        for post_control, expected in (
+            (ValueError("control readback unavailable"), "STATE_WRITE_UNCERTAIN"),
+            (RuntimeError("control transport failed"), "STATE_WRITE_UNCERTAIN"),
+            (None, "STATE_WRITE_UNCERTAIN"),
+            (control, "STATE_REFLECTED"),
+        ):
+            with self.subTest(expected=expected):
+                with (
+                    patch.object(
+                        knowledge_pipeline, "load_live_control",
+                        side_effect=[control, post_control],
+                    ),
+                    patch.object(
+                        knowledge_batch, "retire_stale_semantic_batch",
+                        return_value={
+                            "status": "STATE_REFLECTED",
+                            "batch_id": identity["batch_id"],
+                        },
+                    ),
+                ):
+                    result = knowledge_pipeline.recover_stale_semantic_batch(
+                        identity, store, endpoint, endpoint.runtime,
+                    )
+                self.assertEqual(
+                    result,
+                    {"status": expected, "batch_id": identity["batch_id"]},
+                )
+
+    def test_semantic_recovery_fenced_write_uncertainty_never_retries_ref_update(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        endpoint.control["commit_sha"] = identity["master_sha"]
+        endpoint.runtime.update({
+            "master_sha": identity["master_sha"],
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "pipeline_mode": "assisted",
+        })
+        control = knowledge_pipeline.load_live_control(endpoint)
+        before_sequence = store._sequence
+        with patch.object(
+            knowledge_pipeline, "load_live_control",
+            side_effect=(
+                control,
+                control,
+                ValueError("postwrite control unavailable"),
+                control,
+            ),
+        ):
+            result = knowledge_pipeline.recover_stale_semantic_batch(
+                identity, store, endpoint, endpoint.runtime,
+            )
+
+        self.assertEqual(
+            result,
+            {"status": "STATE_REFLECTED", "batch_id": identity["batch_id"]},
+        )
+        self.assertEqual(store._sequence, before_sequence + 1)
+        self.assertEqual(
+            store.load()[1]["batches"][identity["batch_id"]]["status"],
+            "RETIRED",
+        )
+
+    def test_semantic_recovery_rejects_dispatch_identity_mismatch_without_write(self):
+        identity, _batch, _candidate_id, _reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        endpoint.control["commit_sha"] = identity["master_sha"]
+        endpoint.runtime.update({
+            "master_sha": identity["master_sha"],
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "pipeline_mode": "assisted",
+        })
+        before = store.load()
+
+        for field, value in (
+            ("batch_id", "0" * 64),
+            ("base", "1" * 40),
+            ("head", "2" * 40),
+            ("pr_number", 79),
+            ("control_epoch", identity["control_epoch"] + 1),
+            ("master_sha", "3" * 40),
+        ):
+            with self.subTest(field=field):
+                changed = {**identity, field: value}
+                result = knowledge_pipeline.recover_stale_semantic_batch(
+                    changed, store, endpoint, endpoint.runtime,
+                )
+                self.assertEqual(result["status"], "HOLD")
+                self.assertEqual(store.load(), before)
+
     def test_retirement_requires_explicit_owner_dispatch_even_with_valid_proof(self):
         for event, actor, triggering_actor, valid_proof in (
             ("schedule", "yohi", "yohi", True),

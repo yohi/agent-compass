@@ -459,6 +459,29 @@ def retirement_approval_text(batch, master_sha):
     return "KNOWLEDGE_RETIREMENT_APPROVAL " + _canonical_bytes(payload).decode("utf-8")
 
 
+def semantic_recovery_approval_text(batch, master_sha):
+    """Exact Owner approval for retiring a stale semantic batch."""
+    _require(isinstance(batch, dict), "semantic_recovery_approval_batch")
+    _sha256(batch.get("batch_id"), "semantic_recovery_approval_batch")
+    for field in ("base", "head"):
+        _git_sha(batch.get(field), "semantic_recovery_approval_identity")
+    _git_sha(master_sha, "semantic_recovery_approval_master")
+    _require(master_sha != batch["base"], "semantic_recovery_approval_stale")
+    for field in ("pr_number", "control_epoch"):
+        _require(type(batch.get(field)) is int and batch[field] > 0,
+                 "semantic_recovery_approval_identity")
+    payload = {
+        "schema_version": 1, "kind": "RETIRE_STALE_SEMANTIC_BATCH",
+        "batch_id": batch["batch_id"], "base": batch["base"],
+        "head": batch["head"], "pr_number": batch["pr_number"],
+        "control_epoch": batch["control_epoch"], "master_sha": master_sha,
+    }
+    return (
+        "KNOWLEDGE_SEMANTIC_RECOVERY_APPROVAL "
+        + _canonical_bytes(payload).decode("utf-8")
+    )
+
+
 def validate_state(state: dict) -> KnowledgeState:
     """Validate the complete canonical state and all bounded per-record maps."""
     root_fields = {
@@ -642,19 +665,33 @@ def validate_state(state: dict) -> KnowledgeState:
             _require(value.get("status") == "RETIRED"
                      and value.get("batch_id") == ident
                      and isinstance(marker, dict)
-                     and (
-                         (set(marker) == {"master_sha", "pr_number", "head", "reason"}
-                          and marker.get("reason") == "owner_closed_unmerged_branch_deleted")
+                      and (
+                          (set(marker) == {"master_sha", "pr_number", "head", "reason"}
+                           and marker.get("reason") == "owner_closed_unmerged_branch_deleted")
                          or (set(marker) == {
                              "master_sha", "pr_number", "head", "reason",
                              "approval_comment_id", "approval_sha256",
                          } and marker.get("reason") == "owner_comment_closed_unmerged_branch_deleted"
                             and type(marker.get("approval_comment_id")) is int
                             and marker["approval_comment_id"] > 0
-                            and marker.get("approval_sha256") == hashlib.sha256(
-                                retirement_approval_text(value, marker["master_sha"]).encode("utf-8"),
-                            ).hexdigest())
-                     )
+                             and marker.get("approval_sha256") == hashlib.sha256(
+                                 retirement_approval_text(value, marker["master_sha"]).encode("utf-8"),
+                             ).hexdigest())
+                          or (set(marker) == {
+                              "master_sha", "pr_number", "head", "reason",
+                              "approval_comment_id", "approval_sha256",
+                              "retired_reservations",
+                          } and marker.get("reason")
+                             == "owner_comment_closed_unmerged_semantic_branch_deleted"
+                             and type(marker.get("approval_comment_id")) is int
+                             and marker["approval_comment_id"] > 0
+                             and marker.get("approval_sha256") == hashlib.sha256(
+                                 semantic_recovery_approval_text(
+                                     value, marker["master_sha"],
+                                 ).encode("utf-8"),
+                             ).hexdigest()
+                             and isinstance(marker.get("retired_reservations"), dict))
+                      )
                      and type(marker.get("pr_number")) is int
                      and marker["pr_number"] > 0
                      and marker["pr_number"] == value.get("pr_number")
@@ -662,10 +699,51 @@ def validate_state(state: dict) -> KnowledgeState:
                      and marker["master_sha"] != value.get("base")
                      and not any(field in value for field in (
                          "merge_sha", "publication_manifest_sha256", "publication_dispatch",
-                     )), "batch_retirement_shape")
+                      )), "batch_retirement_shape")
             _git_sha(marker["master_sha"], "batch_retirement_master")
             _git_sha(marker["head"], "batch_retirement_head")
             _git_sha(value.get("base"), "batch_retirement_base")
+            if marker.get("reason") \
+                    == "owner_comment_closed_unmerged_semantic_branch_deleted":
+                items = value.get("items", [])
+                _require(isinstance(items, list), "batch_semantic_retirement_items")
+                for item in items:
+                    if isinstance(item, dict) and item.get("decision_kind") == "CURATOR":
+                        _require(
+                            isinstance(item.get("candidate_id"), str),
+                            "batch_semantic_retirement_candidate_id",
+                        )
+                semantic_candidate_ids = {
+                    item.get("candidate_id")
+                    for item in items
+                    if isinstance(item, dict) and item.get("decision_kind") == "CURATOR"
+                }
+                retired_reservations = marker["retired_reservations"]
+                _require(
+                    semantic_candidate_ids
+                    and len(semantic_candidate_ids) == len(items)
+                    and set(retired_reservations) == semantic_candidate_ids,
+                    "batch_semantic_retirement_candidates",
+                )
+                seen_reservations = set()
+                for candidate_id, reservation_ids in retired_reservations.items():
+                    _sha256(candidate_id, "batch_semantic_retirement_candidate")
+                    _require(
+                        isinstance(reservation_ids, list) and reservation_ids,
+                        "batch_semantic_retirement_reservations",
+                    )
+                    for reservation_id in reservation_ids:
+                        _sha256(reservation_id, "batch_semantic_retirement_reservation")
+                        _require(
+                            reservation_id not in seen_reservations
+                            and reservation_id in state["attempts"]
+                            and state["attempts"][reservation_id].get("kind") == "curator"
+                            and state["attempts"][reservation_id].get("candidate_id")
+                            == candidate_id
+                            and state["attempts"][reservation_id].get("status") == "CONSUMED",
+                            "batch_semantic_retirement_reservation_binding",
+                        )
+                        seen_reservations.add(reservation_id)
         if "publication_manifest_sha256" in value:
             _sha256(
                 value["publication_manifest_sha256"],
@@ -1010,8 +1088,10 @@ class GitStateBackend:
         new_head = self.endpoint.create_commit(expected_head, files)
         _git_sha(new_head, "new_state_head")
         updated = self.endpoint.update_ref(self.ref, expected_head, new_head, force=False)
-        if updated is not True:
+        if updated is False:
             raise ValueError("state_ref_update_rejected")
+        if updated is not True:
+            raise ValueError("state_ref_update_unconfirmed")
         read_head, read_state = self.load()
         if read_head != new_head or read_state != state:
             raise ValueError("state_readback_mismatch")
