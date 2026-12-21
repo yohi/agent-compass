@@ -1,6 +1,7 @@
 import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import unittest
 
 import knowledge_state
@@ -85,6 +86,58 @@ class KnowledgeStateTests(unittest.TestCase):
             },
         )
         return state, progress
+
+    def test_semantic_retirement_rejects_malformed_items_and_candidate_ids(self):
+        def retired_state(items):
+            state = copy.deepcopy(self.state)
+            candidate_id = next(iter(state["candidates"]))
+            attempt = reserve(state, candidate_id, {
+                "kind": "curator",
+                "provider": "groq",
+                "model": "openai/gpt-oss-120b",
+                "purpose": "initial",
+            }, self.now)
+            reservation_id = attempt["reservation_id"]
+            state["attempts"][reservation_id]["status"] = "CONSUMED"
+
+            batch_id = "d" * 64
+            master_sha = "c" * 40
+            batch = {
+                "batch_id": batch_id,
+                "status": "RETIRED",
+                "base": "a" * 40,
+                "head": "b" * 40,
+                "pr_number": 78,
+                "control_epoch": 4,
+                "items": items,
+            }
+            approval = knowledge_state.semantic_recovery_approval_text(batch, master_sha)
+            batch["retirement"] = {
+                "master_sha": master_sha,
+                "pr_number": 78,
+                "head": batch["head"],
+                "reason": "owner_comment_closed_unmerged_semantic_branch_deleted",
+                "approval_comment_id": 29,
+                "approval_sha256": hashlib.sha256(approval.encode()).hexdigest(),
+                "retired_reservations": {candidate_id: [reservation_id]},
+            }
+            state["batches"][batch_id] = batch
+            return state
+
+        malformed_values = (
+            (None, "batch_semantic_retirement_items"),
+            (7, "batch_semantic_retirement_items"),
+            (True, "batch_semantic_retirement_items"),
+            ([{"candidate_id": [], "decision_kind": "CURATOR"}],
+             "batch_semantic_retirement_candidate_id"),
+            ([{"candidate_id": {}, "decision_kind": "CURATOR"}],
+             "batch_semantic_retirement_candidate_id"),
+        )
+        for items, error_code in malformed_values:
+            with self.subTest(items=items):
+                decoded = json.loads(json.dumps(retired_state(items)))
+                with self.assertRaisesRegex(ValueError, f"^{error_code}$"):
+                    validate_state(decoded)
 
     def test_extraction_work_reservation_survives_git_roundtrip_without_candidate(self):
         state = empty_state()

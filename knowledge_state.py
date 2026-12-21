@@ -705,15 +705,23 @@ def validate_state(state: dict) -> KnowledgeState:
             _git_sha(value.get("base"), "batch_retirement_base")
             if marker.get("reason") \
                     == "owner_comment_closed_unmerged_semantic_branch_deleted":
+                items = value.get("items", [])
+                _require(isinstance(items, list), "batch_semantic_retirement_items")
+                for item in items:
+                    if isinstance(item, dict) and item.get("decision_kind") == "CURATOR":
+                        _require(
+                            isinstance(item.get("candidate_id"), str),
+                            "batch_semantic_retirement_candidate_id",
+                        )
                 semantic_candidate_ids = {
                     item.get("candidate_id")
-                    for item in value.get("items", [])
+                    for item in items
                     if isinstance(item, dict) and item.get("decision_kind") == "CURATOR"
                 }
                 retired_reservations = marker["retired_reservations"]
                 _require(
                     semantic_candidate_ids
-                    and len(semantic_candidate_ids) == len(value.get("items", []))
+                    and len(semantic_candidate_ids) == len(items)
                     and set(retired_reservations) == semantic_candidate_ids,
                     "batch_semantic_retirement_candidates",
                 )
