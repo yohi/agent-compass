@@ -830,6 +830,8 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             return _save_result(store, working, "OWNER_REQUIRED", "receipt_conflict")
         if recovered.get("status") == "UNAVAILABLE":
             return _save_result(store, working, "RECOVERABLE", "receipt_lookup_unavailable")
+        if recovered.get("status") == "CONFLICT":
+            return _save_result(store, working, "OWNER_REQUIRED", "receipt_conflict")
         if recovered.get("status") == "AUTHENTICATED":
             receipts.append(recovered)
         elif recovered.get("status") == "STALE_AUTHENTICATED":

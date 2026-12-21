@@ -2061,6 +2061,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
 
     saw_matching = False
     saw_other_revision = False
+    saw_unusable = False
     authenticated = []
     try:
         comments = _iter_receipt_comments(endpoint, issue_number)
@@ -2078,6 +2079,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
                 # fetch a historical tree for a different candidate/revision.
                 if receipt.get("candidate_id") != candidate["candidate_id"]:
                     saw_matching = True
+                    saw_unusable = True
                     continue
                 receipt_revision = receipt.get("revision_digest")
                 if receipt_revision != revision_digest(candidate):
@@ -2095,10 +2097,12 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
                         saw_other_revision = True
                     else:
                         saw_matching = True
+                        saw_unusable = True
                     continue
             saw_matching = True
             comment_id = comment.get("id") if isinstance(comment, dict) else None
             if type(comment_id) is not int or comment_id <= 0:
+                saw_unusable = True
                 continue
             pointer = {
                 "issue_number": issue_number,
@@ -2119,6 +2123,7 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
             except (ValueError, TypeError, KeyError) as exc:
                 if str(exc).endswith("_unavailable"):
                     return {"status": "UNAVAILABLE"}
+                saw_unusable = True
                 continue
             authenticated.append((trusted, pointer, status))
             if len(authenticated) > 1:
@@ -2127,6 +2132,8 @@ def _recover_matching_receipt(candidate, query_id, context, endpoint, authority,
         if str(exc) == "duplicate_authenticated_receipts":
             raise
         return {"status": "UNAVAILABLE"}
+    if authenticated and saw_unusable:
+        return {"status": "CONFLICT"}
     if authenticated:
         receipt, pointer, status = authenticated[0]
         return {

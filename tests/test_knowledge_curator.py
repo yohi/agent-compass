@@ -1128,6 +1128,30 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(self.store.load()[1], unresolved_state)
         self.assertEqual(self.provider.calls, 2)
 
+    def test_invalid_matching_receipt_blocks_historical_settlement(self):
+        pending, context = self._historical_fixture(changed_policy=True)
+        original_comment = self.endpoint.get_comment(
+            pending["pointer"]["issue_number"], pending["pointer"]["comment_id"],
+        )
+        self.endpoint.create_comment(
+            pending["pointer"]["issue_number"], original_comment["body"],
+        )
+        before = self.store.load()[1]
+
+        result = self.run_curate(pending["candidate"], context, run_id=950)
+
+        self.assertFalse(result.get("authenticated", False))
+        self.assertEqual(result["state"], "OWNER_REQUIRED")
+        self.assertEqual(result["reason"], "receipt_conflict")
+        after = self.store.load()[1]
+        reservation_id = pending["receipt"]["reservation_id"]
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["attempts"][reservation_id]["status"], "RESERVED")
+        self.assertEqual(
+            after["budgets"]["curator"], before["budgets"]["curator"],
+        )
+        self.assertEqual(self.provider.calls, 1)
+
     def test_historical_settlement_after_revision_resumes_only_current_receipt(self):
         revised = copy.deepcopy(self.candidate)
         revised["revision"] = 2
