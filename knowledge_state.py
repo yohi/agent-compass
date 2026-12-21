@@ -1080,8 +1080,10 @@ class GitStateBackend:
         new_head = self.endpoint.create_commit(expected_head, files)
         _git_sha(new_head, "new_state_head")
         updated = self.endpoint.update_ref(self.ref, expected_head, new_head, force=False)
-        if updated is not True:
+        if updated is False:
             raise ValueError("state_ref_update_rejected")
+        if updated is not True:
+            raise ValueError("state_ref_update_unconfirmed")
         read_head, read_state = self.load()
         if read_head != new_head or read_state != state:
             raise ValueError("state_readback_mismatch")

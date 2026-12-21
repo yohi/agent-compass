@@ -1311,6 +1311,12 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertEqual(text.count("timeout-minutes: 10"), 2)
         self.assertIn("recover-semantic", text)
         self.assertIn("name: Retire exact Owner-approved stale semantic batch", text)
+        recovery_job = re.search(
+            r"(?ms)^  semantic-recovery:\n(?P<body>.*?)(?=^  [a-z][a-z-]*:\n|\Z)",
+            text,
+        )
+        self.assertIsNotNone(recovery_job)
+        self.assertIn("      actions: read\n", recovery_job["body"])
         self.assertIn("name: Initialize shared runtime budget", text)
         self.assertIn("time.monotonic()+90*60", text)
         self.assertIn("actions: write", text)

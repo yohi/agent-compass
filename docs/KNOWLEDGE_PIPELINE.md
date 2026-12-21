@@ -469,11 +469,18 @@ perform these manual steps in order:
 
 Malformed or mismatched inputs, stale master/epoch, missing or duplicated
 approval, open/merged PR, present or unverifiable branch, incomplete batch,
-maintenance/mixed batch, conflicting active links, or failed State CAS all
-fail closed without recovery State mutation. A `HOLD` is not evidence of
-successful retirement. Never use this path to reuse the old receipt as current
-authority or to bypass existing quota, evidence, publication, CI, or merge
-requirements.
+maintenance/mixed batch, conflicting active links, or a State CAS refusal
+confirmed before the ref update return `HOLD` without recovery State mutation.
+If the ref-update result is unknown, the recovery path performs only a
+read-only canonical State readback. An exact matching retirement and candidate
+state is reported as `STATE_REFLECTED`, not as retirement success; this status
+also requires a fresh post-write Control read matching the original fence. If
+that Control read, the State readback, or an exact comparison is unavailable,
+the result is `STATE_WRITE_UNCERTAIN`, even if some State fields appear to
+match. Neither status authorizes a retry or compensating write. Re-read and
+reconcile State, Control and all external proof before any separately approved
+dispatch. Never use this path to reuse the old receipt as current authority or
+to bypass existing quota, evidence, publication, CI, or merge requirements.
 
 ### Assisted settlement after an Owner merge
 

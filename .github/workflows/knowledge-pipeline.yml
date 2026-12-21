@@ -224,6 +224,7 @@ jobs:
       group: agent-compass-knowledge-writer
       cancel-in-progress: false
     permissions:
+      actions: read
       contents: write
       issues: read
       pull-requests: read
@@ -241,6 +242,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
           KNOWLEDGE_RECOVERY_BATCH_ID: ${{ inputs.batch_id }}
           KNOWLEDGE_RECOVERY_BASE_SHA: ${{ inputs.base_sha }}
           KNOWLEDGE_RECOVERY_HEAD_SHA: ${{ inputs.head_sha }}

@@ -22,8 +22,9 @@ import knowledge_domains
 import knowledge_state
 import discovery
 from knowledge_types import canonical, revision_digest
+from test_knowledge_receipts import ReceiptEndpoint, authority as receipt_authority
 from test_knowledge_receipts import candidate as receipt_candidate
-from test_knowledge_receipts import decision_receipt
+from test_knowledge_receipts import decision_receipt, publish_and_attest
 from knowledge_pipeline_fixtures import (
     make_candidate, make_context, make_curator_result, make_shared_context,
 )
@@ -729,6 +730,36 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "repos/yohi/agent-compass/git/ref/heads/knowledge-state/v1",
                 None,
             )],
+        )
+
+    def test_state_ref_update_distinguishes_prewrite_rejection_from_unknown_response(self):
+        endpoint_type = self.require_endpoint()
+        endpoint = endpoint_type(api=RecordingAPI({}), env={})
+        expected = "a" * 40
+        new_sha = "b" * 40
+        endpoint.get_ref = mock.Mock(return_value="c" * 40)
+
+        self.assertIs(
+            endpoint.update_ref(
+                knowledge_state.STATE_REF, expected, new_sha, force=False,
+            ),
+            False,
+        )
+        self.assertEqual(endpoint._api.calls, [])
+
+        branch = knowledge_state.STATE_REF.removeprefix("refs/heads/")
+        path = f"repos/yohi/agent-compass/git/refs/heads/{branch}"
+        endpoint._api = RecordingAPI({path: {}})
+        endpoint.get_ref = mock.Mock(return_value=expected)
+        with self.assertRaisesRegex(
+            ValueError, "github_state_ref_update_unconfirmed",
+        ):
+            endpoint.update_ref(
+                knowledge_state.STATE_REF, expected, new_sha, force=False,
+            )
+        self.assertEqual(
+            endpoint._api.calls,
+            [("PATCH", path, {"sha": new_sha, "force": False})],
         )
 
     def test_state_commit_builds_tree_then_fast_forward_commit(self):
@@ -1446,6 +1477,181 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertEqual(runtime, {})
         self.assertEqual(api.calls, [])
+
+    def test_semantic_recovery_runtime_requires_exact_running_job_and_readable_evidence(self):
+        endpoint_type = self.require_endpoint()
+        master_sha = "a" * 40
+        jobs_path = (
+            "repos/yohi/agent-compass/actions/runs/101/attempts/2/jobs"
+            "?per_page=100&page=1"
+        )
+        run_path = "repos/yohi/agent-compass/actions/runs/101"
+        run = {
+            "id": 101,
+            "workflow_id": 44,
+            "path": ".github/workflows/knowledge-pipeline.yml",
+            "head_branch": "master",
+            "head_sha": master_sha,
+            "event": "workflow_dispatch",
+            "run_attempt": 2,
+            "status": "in_progress",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+        }
+        environment = {
+            "GITHUB_REPOSITORY": "yohi/agent-compass",
+            "GITHUB_REF": "refs/heads/master",
+            "GITHUB_SHA": master_sha,
+            "GITHUB_EVENT_NAME": "workflow_dispatch",
+            "GITHUB_RUN_ID": "101",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "44",
+            "KNOWLEDGE_PIPELINE_MODE": "assisted",
+        }
+        control = {
+            "master_sha": master_sha,
+            "epoch": 3,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "control_blob_sha": "b" * 40,
+        }
+
+        def make_endpoint(job_name="semantic-recovery", status="in_progress",
+                          read_error=None):
+            response = {"total_count": 1, "jobs": [{
+                "id": 303, "name": job_name, "status": status,
+            }]}
+            api = RecordingAPI({
+                run_path: run,
+                jobs_path: read_error or response,
+            })
+            endpoint = endpoint_type(api=api, env=environment)
+            endpoint._local_head = mock.Mock(return_value=master_sha)
+            endpoint._git_blob = mock.Mock(return_value="c" * 40)
+            endpoint._git_output = mock.Mock(return_value="")
+            return endpoint, api
+
+        endpoint, api = make_endpoint()
+        with mock.patch.object(
+            knowledge_github.knowledge_pipeline, "load_live_control",
+            return_value=control,
+        ):
+            runtime = endpoint.runtime_context(job_name="semantic-recovery")
+        self.assertEqual(runtime.get("job_id"), 303, endpoint._runtime_denial_reason)
+        self.assertIn(("GET", jobs_path, None), api.calls)
+
+        for job_name, status in (
+            ("curate", "in_progress"),
+            ("semantic-recovery", "skipped"),
+        ):
+            with self.subTest(job_name=job_name, status=status):
+                endpoint, _api = make_endpoint(job_name, status)
+                with mock.patch.object(
+                    knowledge_github.knowledge_pipeline, "load_live_control",
+                    return_value=control,
+                ):
+                    self.assertEqual(
+                        endpoint.runtime_context(job_name="semantic-recovery"), {},
+                    )
+
+        endpoint, _api = make_endpoint(read_error=RuntimeError("job read failed"))
+        with mock.patch.object(
+            knowledge_github.knowledge_pipeline, "load_live_control",
+            return_value=control,
+        ):
+            self.assertEqual(
+                endpoint.runtime_context(job_name="semantic-recovery"), {},
+            )
+
+    def test_semantic_recovery_reservation_uses_authenticated_batch_item_receipt(self):
+        endpoint_type = self.require_endpoint()
+        candidate = receipt_candidate()
+        historical_authority = receipt_authority()
+        context = {
+            "evidence_digest": hashlib.sha256(
+                canonical(candidate["evidence"]),
+            ).hexdigest(),
+            "context_digest": "c" * 64,
+            "policy_identity": "d" * 64,
+            "reservation_id": "b" * 64,
+            "master_sha": "e" * 40,
+            "workflow_blob_sha": "f" * 40,
+            "control_epoch": 7,
+        }
+        receipt = decision_receipt(candidate)
+        receipt_endpoint, pointer = publish_and_attest(
+            receipt, ReceiptEndpoint(),
+        )
+        receipt_endpoint.committed_maintenance_bindings["e" * 40] = {
+            "control_epoch": 7,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "workflow_blob_sha": "f" * 40,
+            "policy_identity": "d" * 64,
+        }
+        runtime = {
+            "master_sha": "a" * 40,
+            "workflow_blob_sha": "c" * 40,
+            "control_epoch": 7,
+        }
+        endpoint = endpoint_type(api=RecordingAPI({}), env={})
+        endpoint._runtime_context = runtime
+        endpoint.receipt_authority = mock.Mock(return_value=historical_authority)
+        for name in (
+            "get_comment", "get_issue", "find_comments", "get_run",
+            "get_attempt_jobs", "committed_maintenance_issuer_binding",
+        ):
+            setattr(endpoint, name, getattr(receipt_endpoint, name))
+        endpoint.get_receipt_step_log = (
+            lambda run_id, attempt, job_id, step_name, _jobs:
+            receipt_endpoint.get_step_log(run_id, attempt, job_id, step_name)
+        )
+        batch = {
+            "control_epoch": 7,
+            "items": [{
+                "candidate_id": candidate["candidate_id"],
+                "candidate": candidate,
+                "receipt_pointer": pointer,
+                "receipt_sha256": pointer["receipt_sha256"],
+                "revision_digest": revision_digest(candidate),
+                "evidence_digest": context["evidence_digest"],
+                "context_digest": context["context_digest"],
+                "policy_identity": context["policy_identity"],
+                "decision_kind": "CURATOR",
+                "receipt_master_sha": receipt["master_sha"],
+                "receipt_workflow_blob_sha": receipt["workflow_blob_sha"],
+            }],
+        }
+        unrelated_id = "1" * 64
+        state = {"attempts": {
+            "b" * 64: {
+                "reservation_id": "b" * 64,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "status": "CONSUMED",
+                "provider": receipt["provider"],
+                "model": receipt["model"],
+            },
+            unrelated_id: {
+                "reservation_id": unrelated_id,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "status": "CONSUMED",
+                "provider": receipt["provider"],
+                "model": receipt["model"],
+            },
+        }}
+
+        reservations = endpoint.semantic_recovery_reservations(
+            batch, state, runtime["master_sha"], runtime["control_epoch"],
+        )
+
+        self.assertEqual(
+            reservations,
+            {candidate["candidate_id"]: ["b" * 64]},
+        )
 
     def test_pipeline_snapshot_rejects_checkout_sha_mismatch_before_api_access(self):
         endpoint_type = self.require_endpoint()
@@ -3030,6 +3236,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), {
             "status": "RETIRED", "batch_id": identity["batch_id"],
         })
+        endpoint.runtime_context.assert_called_once_with(
+            job_name="semantic-recovery",
+        )
         recover.assert_called_once_with(identity, store, endpoint, runtime)
         build_providers.assert_not_called()
 

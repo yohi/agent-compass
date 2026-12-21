@@ -1182,7 +1182,6 @@ def retire_stale_semantic_batch(identity: dict, endpoint: object, store: object)
                 or not isinstance(row.get("items"), list) or not row["items"]):
             return held
         candidate_ids = set()
-        retired_reservations = {}
         for item in row["items"]:
             if (not isinstance(item, dict) or item.get("decision_kind") != "CURATOR"
                     or not isinstance(item.get("candidate_id"), str)
@@ -1196,21 +1195,41 @@ def retire_stale_semantic_batch(identity: dict, endpoint: object, store: object)
                     or revision_digest(candidate) != item.get("revision_digest")):
                 return held
             candidate_ids.add(candidate_id)
-            attempts = [
-                attempt for attempt in state["attempts"].values()
-                if attempt.get("candidate_id") == candidate_id
-                and attempt.get("kind") == "curator"
-            ]
-            if not attempts or any(attempt.get("status") != "CONSUMED" for attempt in attempts):
-                return held
-            retired_reservations[candidate_id] = sorted(
-                attempt["reservation_id"] for attempt in attempts
-            )
         for other_id, other in state["batches"].items():
             if (other_id != batch_id and other.get("status") in {"BATCHED", "PREPARED"}
                     and any(item.get("candidate_id") in candidate_ids
                             for item in other.get("items", []) if isinstance(item, dict))):
                 return held
+        try:
+            reservation_reader = getattr(
+                endpoint, "semantic_recovery_reservations", None,
+            )
+            retired_reservations = reservation_reader(
+                copy.deepcopy(row), copy.deepcopy(state), identity["master_sha"],
+                identity["control_epoch"],
+            ) if callable(reservation_reader) else None
+        except Exception:
+            return held
+        if not isinstance(retired_reservations, dict) \
+                or set(retired_reservations) != candidate_ids:
+            return held
+        seen_reservations = set()
+        for candidate_id, reservation_ids in retired_reservations.items():
+            if not isinstance(reservation_ids, list) or not reservation_ids \
+                    or len(reservation_ids) != len(set(reservation_ids)):
+                return held
+            for reservation_id in reservation_ids:
+                attempt = state["attempts"].get(reservation_id)
+                if (not isinstance(reservation_id, str)
+                        or not _SHA256.fullmatch(reservation_id)
+                        or reservation_id in seen_reservations
+                        or not isinstance(attempt, dict)
+                        or attempt.get("reservation_id") != reservation_id
+                        or attempt.get("candidate_id") != candidate_id
+                        or attempt.get("kind") != "curator"
+                        or attempt.get("status") != "CONSUMED"):
+                    return held
+                seen_reservations.add(reservation_id)
         proof = endpoint.closed_unmerged_batch(copy.deepcopy(row), identity["master_sha"])
         if proof != {
             "master_sha": identity["master_sha"],
@@ -1245,8 +1264,16 @@ def retire_stale_semantic_batch(identity: dict, endpoint: object, store: object)
         state["candidates"][candidate_id]["state"] = "RECOVERABLE"
     try:
         store.commit(state_head, state)
-    except Exception:
-        return held
+    except Exception as exc:
+        if str(exc) in {"state_head_changed", "state_ref_update_rejected"}:
+            return held
+        try:
+            _read_head, readback = store.load()
+        except Exception:
+            return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
+        if readback == state:
+            return {"status": "STATE_REFLECTED", "batch_id": batch_id}
+        return {"status": "STATE_WRITE_UNCERTAIN", "batch_id": batch_id}
     return {"status": "RETIRED", "batch_id": batch_id}
 
 
