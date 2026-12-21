@@ -3485,8 +3485,10 @@ class GitHubPipelineEndpoint:
             }
             knowledge_state.validate_receipt_authority(authority)
             items = batch.get("items") if isinstance(batch, dict) else None
+            candidates = state.get("candidates") if isinstance(state, dict) else None
             attempts = state.get("attempts") if isinstance(state, dict) else None
-            if not isinstance(items, list) or not items or not isinstance(attempts, dict):
+            if not isinstance(items, list) or not items \
+                    or not isinstance(candidates, dict) or not isinstance(attempts, dict):
                 return None
             result = {}
             seen = set()
@@ -3494,9 +3496,10 @@ class GitHubPipelineEndpoint:
                 if not isinstance(item, dict) or item.get("decision_kind") != "CURATOR":
                     return None
                 candidate_id = item.get("candidate_id")
-                candidate = knowledge_state.validate_candidate(item.get("candidate"))
+                candidate = knowledge_state.validate_candidate(candidates.get(candidate_id))
                 pointer = item.get("receipt_pointer")
                 if candidate["candidate_id"] != candidate_id \
+                        or revision_digest(candidate) != item.get("revision_digest") \
                         or candidate_id in result \
                         or not isinstance(pointer, dict):
                     return None

@@ -1612,7 +1612,6 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "control_epoch": 7,
             "items": [{
                 "candidate_id": candidate["candidate_id"],
-                "candidate": candidate,
                 "receipt_pointer": pointer,
                 "receipt_sha256": pointer["receipt_sha256"],
                 "revision_digest": revision_digest(candidate),
@@ -1624,25 +1623,29 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "receipt_workflow_blob_sha": receipt["workflow_blob_sha"],
             }],
         }
+        state_candidates = {candidate["candidate_id"]: candidate}
         unrelated_id = "1" * 64
-        state = {"attempts": {
-            "b" * 64: {
-                "reservation_id": "b" * 64,
-                "candidate_id": candidate["candidate_id"],
-                "kind": "curator",
-                "status": "CONSUMED",
-                "provider": receipt["provider"],
-                "model": receipt["model"],
+        state = {
+            "candidates": state_candidates,
+            "attempts": {
+                "b" * 64: {
+                    "reservation_id": "b" * 64,
+                    "candidate_id": candidate["candidate_id"],
+                    "kind": "curator",
+                    "status": "CONSUMED",
+                    "provider": receipt["provider"],
+                    "model": receipt["model"],
+                },
+                unrelated_id: {
+                    "reservation_id": unrelated_id,
+                    "candidate_id": candidate["candidate_id"],
+                    "kind": "curator",
+                    "status": "CONSUMED",
+                    "provider": receipt["provider"],
+                    "model": receipt["model"],
+                },
             },
-            unrelated_id: {
-                "reservation_id": unrelated_id,
-                "candidate_id": candidate["candidate_id"],
-                "kind": "curator",
-                "status": "CONSUMED",
-                "provider": receipt["provider"],
-                "model": receipt["model"],
-            },
-        }}
+        }
 
         reservations = endpoint.semantic_recovery_reservations(
             batch, state, runtime["master_sha"], runtime["control_epoch"],
