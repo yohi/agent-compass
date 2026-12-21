@@ -19,6 +19,25 @@
 - Do not retire or regenerate a batch, change production state/configuration, dispatch workflows, or call providers.
 - No commit, push, PR/Issue operation, or merge.
 
+## F-080-01: Evidence and operational boundary
+
+Task 1's `test_epoch2_historical_curator_receipt_authenticates_without_replay`
+uses the pre-fix `master` identity `c534cab79400a36f5d40043897629ad688ec7c83`
+and synthetic receipts. Its proof is limited to strict historical issuer
+authentication, `STALE_AUTHENTICATED` classification, and no replay; it is not
+an operational retry of PR #78 and provides no production-success evidence.
+At assessment time PR #78 is open with that base SHA. Merging this correction
+advances `master` and changes the blob-derived policy identity because
+`knowledge_state.py` is one of the policy blobs (`knowledge_github.py` policy
+identity construction). Existing Batch base and policy identity checks remain
+in force (`knowledge_pipeline.py`); consequently an ordinary run against the
+existing PR #78 is expected to HOLD on the stale base and policy identity.
+Preserve that HOLD as expected safe behavior, not as a failure of Task 1.
+
+Any operational disposition of PR #78, and any follow-up work, require
+separate Human Owner approval. This plan authorizes no production run,
+rebase, dispatch, state/control/quota change, or other operational action.
+
 ## Review Focus
 
 - Historical control binding is missing, malformed, or names a non-pipeline issuer: recovery must fail closed; test the unavailable/invalid binding cases in Task 1.

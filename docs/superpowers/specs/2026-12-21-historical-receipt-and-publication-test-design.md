@@ -28,6 +28,24 @@ adoption contracts.
   dispatch workflows, or call providers.
 - No commit, push, PR/Issue operation, or merge.
 
+## F-080-01: Evidence and operational boundary
+
+The epoch-2/epoch-4 regression uses the pre-fix `master` identity
+`c534cab79400a36f5d40043897629ad688ec7c83` and synthetic receipts. It proves
+historical issuer authentication and stale classification only; it does not
+prove that existing PR #78 can be resumed or that any production run succeeded.
+At assessment time PR #78 is open against that same base. After this fix is
+merged, `master` will advance and the policy identity will change because it
+includes the changed `knowledge_state.py` policy blob. Under the existing
+batch-base and policy identity guards, an ordinary run is therefore expected
+to HOLD PR #78 rather than adopt or publish it. That is an expected safe
+outcome, not a failed historical-authentication test. No production outcome
+is asserted.
+
+Any operational disposition of PR #78 and any follow-up task require separate
+Human Owner approval. This design change authorizes no resume, rebase,
+dispatch, state/control/quota mutation, or other production action.
+
 ## Approaches
 
 1. **Selected: separate historical issuer authentication from current adoption
