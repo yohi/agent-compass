@@ -1191,7 +1191,6 @@ def retire_stale_semantic_batch(identity: dict, endpoint: object, store: object)
             candidate = validate_candidate(state["candidates"][candidate_id])
             if (candidate["state"] != "BATCHED"
                     or candidate["operation_kind"] != "SEMANTIC"
-                    or item.get("receipt_master_sha") != row["base"]
                     or revision_digest(candidate) != item.get("revision_digest")):
                 return held
             candidate_ids.add(candidate_id)

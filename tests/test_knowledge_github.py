@@ -3243,13 +3243,25 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         build_providers.assert_not_called()
 
     def test_cli_semantic_recovery_rejects_missing_or_malformed_inputs(self):
+        valid_inputs = {
+            "KNOWLEDGE_RECOVERY_BATCH_ID": "d" * 64,
+            "KNOWLEDGE_RECOVERY_BASE_SHA": "a" * 40,
+            "KNOWLEDGE_RECOVERY_HEAD_SHA": "b" * 40,
+            "KNOWLEDGE_RECOVERY_PR_NUMBER": "78",
+            "KNOWLEDGE_RECOVERY_CONTROL_EPOCH": "4",
+            "KNOWLEDGE_RECOVERY_MASTER_SHA": "c" * 40,
+        }
         for field, value in (
             ("KNOWLEDGE_RECOVERY_BATCH_ID", None),
             ("KNOWLEDGE_RECOVERY_PR_NUMBER", "78x"),
             ("KNOWLEDGE_RECOVERY_CONTROL_EPOCH", "0"),
         ):
             with self.subTest(field=field):
-                environment = {"KNOWLEDGE_PIPELINE_MODE": "assisted"}
+                environment = {
+                    "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                    **valid_inputs,
+                }
+                environment.pop(field)
                 if value is not None:
                     environment[field] = value
                 endpoint = mock.Mock(root=Path.cwd())

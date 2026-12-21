@@ -3149,6 +3149,40 @@ class KnowledgePipelineTests(unittest.TestCase):
             {candidate_id: [reservation_id]},
         )
 
+    def test_owner_retires_semantic_batch_with_historical_receipt_master(self):
+        identity, _batch, candidate_id, reservation_id, endpoint, store = (
+            self._prepared_stale_semantic_recovery()
+        )
+        state_head, state = store.load()
+        item = state["batches"][identity["batch_id"]]["items"][0]
+        item["receipt_master_sha"] = "d" * 40
+        store.commit(state_head, state)
+        row = store.load()[1]["batches"][identity["batch_id"]]
+        approval_text = knowledge_state.semantic_recovery_approval_text(
+            row, identity["master_sha"],
+        )
+        endpoint.owner_semantic_recovery_approval.return_value = {
+            "comment_id": 29,
+            "sha256": hashlib.sha256(approval_text.encode("utf-8")).hexdigest(),
+        }
+
+        retired = knowledge_batch.retire_stale_semantic_batch(
+            identity, endpoint, store,
+        )
+
+        self.assertEqual(
+            retired, {"status": "RETIRED", "batch_id": identity["batch_id"]},
+        )
+        final_state = store.load()[1]
+        self.assertEqual(final_state["candidates"][candidate_id]["state"], "RECOVERABLE")
+        self.assertEqual(
+            final_state["batches"][identity["batch_id"]]["retirement"][
+                "retired_reservations"
+            ],
+            {candidate_id: [reservation_id]},
+        )
+        endpoint.semantic_recovery_reservations.assert_called_once()
+
     def test_semantic_retirement_excludes_only_receipt_proven_reservations(self):
         identity, _batch, candidate_id, linked_id, endpoint, store = (
             self._prepared_stale_semantic_recovery()
