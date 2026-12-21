@@ -2029,18 +2029,18 @@ def _authenticate_historical_curator(receipt, pointer, candidate, context, endpo
     _require(old_master != authority["master_sha"], "historical_receipt_master")
     _require(context.get("verified_evidence") == candidate["evidence"],
              "historical_evidence_binding")
-    binding = _historical_policy_binding(old_master, endpoint)
-    _require(receipt.get("policy_identity") == binding["policy_identity"]
-             and receipt.get("workflow_blob_sha") == binding["workflow_blob_sha"],
-             "historical_policy_binding")
+    old_authority = _historical_maintenance_issuer(
+        receipt, endpoint, authority,
+    )
     # The old context digest is attested by the completed original run. It is
     # not treated as independently reconstructed current context. Exact
-    # candidate revision, evidence, reservation, epoch and run proof still
-    # have to pass the ordinary authenticator.
-    old_context = {**context, "master_sha": old_master, **binding,
+    # candidate revision, evidence, reservation, historical epoch and run proof
+    # still have to pass the ordinary authenticator.
+    old_context = {**context, "master_sha": old_master,
+                   "workflow_blob_sha": old_authority["workflow_blob_sha"],
+                   "control_epoch": old_authority["control_epoch"],
+                   "policy_identity": old_authority["policy_identity"],
                    "context_digest": receipt.get("context_digest")}
-    old_authority = {**authority, "master_sha": old_master,
-                     "workflow_blob_sha": binding["workflow_blob_sha"]}
     trusted = authenticate_receipt(pointer, candidate, old_context, endpoint, old_authority)
     compatible = (
         trusted["context_digest"] == context.get("context_digest")
