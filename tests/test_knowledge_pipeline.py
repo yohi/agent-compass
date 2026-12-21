@@ -3982,6 +3982,166 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(context["master_sha"], new_master)
         self.assertEqual(context["candidate_contexts"][ident]["master_sha"], old_master)
 
+    def test_epoch2_historical_curator_receipt_authenticates_without_replay(self):
+        endpoint = ReceiptEndpoint()
+        candidate = receipt_candidate()
+        candidate["candidate_id"] = (
+            "e12441d86a6098d9c2dada7c9d941fde73ead0845881c8389777f4737161c655"
+        )
+        old_master = "289e91d47138888b5c6642fd72601e395e2cfac9"
+        current_master = "c534cab79400a36f5d40043897629ad688ec7c83"
+        old_workflow_blob = "13afc5685dbfd793c36f189bdd4ef55bdcfb7549"
+        current_workflow_blob = "84d31b356e1dbf433bcfee1c57d31a56475fd146"
+        old_policy_identity = "ac063fcd99bdb91f0241b4ffcc2e59a5aa793bd5a6c2658b84b1a99a70fadad8"
+        current_policy_identity = "bbae2c1726f96a8e2d12705482fd0eb423a0869e87edaac2f6ab6b7751758b9e"
+        old_reservation_id = (
+            "54885dbfcfd2d2a66f6680cd8842e0a83cc0f3b61858e60968bf26a35edca358"
+        )
+        current_reservation_id = (
+            "c89c2bc890f61c6c47da4f94a416b662e74bb8670bb3089c5575d4a54a56d156"
+        )
+        old_context_digest = "5d1bc3dd87e6706281732b930ae993135810cf4d840c4200dceb8cbb547ac7ed"
+        current_context_digest = "616bc67d542f91a0f244199362bfbbce50e918362a240531ef02e2a89b1ae43f"
+        base_authority = receipt_authority()
+        old_authority = {
+            **base_authority,
+            "master_sha": old_master,
+            "workflow_blob_sha": old_workflow_blob,
+            "control_epoch": 2,
+        }
+        current_authority = {
+            **base_authority,
+            "master_sha": current_master,
+            "workflow_blob_sha": current_workflow_blob,
+            "control_epoch": 4,
+        }
+        current_context = {
+            **receipt_context(candidate),
+            "master_sha": current_master,
+            "workflow_blob_sha": current_workflow_blob,
+            "control_epoch": 4,
+            "context_digest": current_context_digest,
+            "policy_identity": current_policy_identity,
+            "verified_evidence": copy.deepcopy(candidate["evidence"]),
+        }
+        endpoint.committed_maintenance_bindings[old_master] = {
+            "control_epoch": 2,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "workflow_blob_sha": old_workflow_blob,
+            "policy_identity": old_policy_identity,
+        }
+        receipts_and_authorities = (
+            (
+                old_reservation_id, old_authority, old_context_digest,
+                old_workflow_blob, old_policy_identity, 48438480282, 148783534928,
+            ),
+            (
+                current_reservation_id, current_authority, current_context_digest,
+                current_workflow_blob, current_policy_identity, 50275690214, 155068909714,
+            ),
+        )
+        reservations = {}
+        for (
+            reservation_id, issuer, context_digest, workflow, policy,
+            run_id, job_id,
+        ) in receipts_and_authorities:
+            receipt = curator_decision_receipt(
+                candidate,
+                reservation_id=reservation_id,
+                master_sha=issuer["master_sha"],
+                workflow_blob_sha=workflow,
+                control_epoch=issuer["control_epoch"],
+                policy_identity=policy,
+                context_digest=context_digest,
+                run_id=run_id,
+                job_id=job_id,
+            )
+            pointer = knowledge_state.publish_receipt(receipt, endpoint, issuer)
+            endpoint.attest(receipt)
+            reservations[reservation_id] = {
+                "reservation_id": reservation_id,
+                "candidate_id": candidate["candidate_id"],
+                "kind": "curator",
+                "provider": receipt["provider"],
+                "model": receipt["model"],
+                "status": "CONSUMED",
+                "pointer": pointer,
+            }
+
+        before_recovery_posts = endpoint.post_count
+        old_result = knowledge_state.recover_receipt_with_pointer(
+            candidate,
+            old_reservation_id,
+            {**current_context, "reservation_id": old_reservation_id},
+            endpoint,
+            current_authority,
+            reservation=reservations[old_reservation_id],
+        )
+        current_result = knowledge_state.recover_receipt_with_pointer(
+            candidate,
+            current_reservation_id,
+            {**current_context, "reservation_id": current_reservation_id},
+            endpoint,
+            current_authority,
+            reservation=reservations[current_reservation_id],
+        )
+
+        self.assertEqual(old_result["status"], "STALE_AUTHENTICATED", old_result)
+        self.assertEqual(old_result["receipt"]["control_epoch"], 2)
+        self.assertEqual(current_result["status"], "AUTHENTICATED", current_result)
+        self.assertEqual(current_result["receipt"]["control_epoch"], 4)
+        self.assertEqual(endpoint.post_count, before_recovery_posts)
+        original_binding = copy.deepcopy(
+            endpoint.committed_maintenance_bindings[old_master],
+        )
+        for field, value, expected_status in (
+            ("control_epoch", 3, "UNAUTHENTICATED"),
+            ("writer_authority", "manual", "UNAVAILABLE"),
+            ("pipeline_mode", "stopped", "UNAVAILABLE"),
+            ("workflow_blob_sha", "b" * 40, "UNAUTHENTICATED"),
+            ("policy_identity", "b" * 64, "UNAUTHENTICATED"),
+        ):
+            with self.subTest(field=field):
+                endpoint.committed_maintenance_bindings[old_master] = {
+                    **original_binding,
+                    field: value,
+                }
+                invalid_history = knowledge_state.recover_receipt_with_pointer(
+                    candidate,
+                    old_reservation_id,
+                    {**current_context, "reservation_id": old_reservation_id},
+                    endpoint,
+                    current_authority,
+                    reservation=reservations[old_reservation_id],
+                )
+                self.assertEqual(
+                    invalid_history["status"], expected_status, invalid_history,
+                )
+        endpoint.committed_maintenance_bindings.pop(old_master)
+        unavailable_history = knowledge_state.recover_receipt_with_pointer(
+            candidate,
+            old_reservation_id,
+            {**current_context, "reservation_id": old_reservation_id},
+            endpoint,
+            current_authority,
+            reservation=reservations[old_reservation_id],
+        )
+        self.assertEqual(unavailable_history["status"], "UNAVAILABLE")
+
+        wrong_evidence_context = {**current_context, "verified_evidence": []}
+        unauthenticated_evidence = knowledge_state.recover_receipt_with_pointer(
+            candidate,
+            old_reservation_id,
+            {**wrong_evidence_context, "reservation_id": old_reservation_id},
+            endpoint,
+            current_authority,
+            reservation=reservations[old_reservation_id],
+        )
+        self.assertEqual(
+            unauthenticated_evidence["status"], "UNAUTHENTICATED",
+        )
+
     def test_f002_t06_missing_receipt_holds_only_candidate_without_inference(self):
         candidates, _contexts, _shared, store, endpoint, provider = \
             saved_semantic_fixture(("c" * 64, "d" * 64))

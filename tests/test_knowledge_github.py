@@ -1,6 +1,6 @@
 import base64
 from contextlib import redirect_stdout, redirect_stderr
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 import io
 import unittest
 import hashlib
@@ -4242,9 +4242,15 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         run.clear()
         run.update(valid_run)
 
-    def test_assisted_historical_publication_requires_exact_verified_artifact(self):
+    @mock.patch.object(knowledge_github, "datetime", wraps=datetime)
+    def test_assisted_historical_publication_requires_exact_verified_artifact(
+        self, datetime_mock,
+    ):
         import check_portal
 
+        datetime_mock.now.return_value = datetime(
+            2026, 12, 20, 13, 11, 13, tzinfo=timezone.utc,
+        )
         merge_sha, master = "c" * 40, "d" * 40
         batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
         manifest, raw, digest, name, repo, health_path, artifact = (
@@ -4332,9 +4338,15 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint.verify_assisted_publication(batch_id, merge_sha)
         self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
 
-    def test_historical_owner_manual_publication_checks_numeric_owner_identity(self):
+    @mock.patch.object(knowledge_github, "datetime", wraps=datetime)
+    def test_historical_owner_manual_publication_checks_numeric_owner_identity(
+        self, datetime_mock,
+    ):
         import check_portal
 
+        datetime_mock.now.return_value = datetime(
+            2026, 12, 20, 13, 11, 13, tzinfo=timezone.utc,
+        )
         merge_sha, master = "c" * 40, "d" * 40
         batch_id, row, proof = publication_batch_fixture("a" * 40, merge_sha)
         manifest, raw, digest, name, repo, health_path, artifact = (
@@ -4423,6 +4435,16 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             "artifact_id": 93, "artifact_sha256": hashlib.sha256(raw).hexdigest(),
             "pages_workflow_id": 50, "health_workflow_id": 51,
         })
+        datetime_mock.now.return_value = datetime(
+            2026, 12, 20, 13, 11, 14, tzinfo=timezone.utc,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "github_publication_evidence_expired",
+        ):
+            endpoint.verify_historical_publication(batch_id, merge_sha)
+        datetime_mock.now.return_value = datetime(
+            2026, 12, 20, 13, 11, 13, tzinfo=timezone.utc,
+        )
         self._assert_refetched_pages_run_identity_changes_rejected(
             endpoint, run, batch_id, merge_sha,
             endpoint.verify_historical_publication, "workflow_dispatch",

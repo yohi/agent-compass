@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import knowledge_curator
 import knowledge_runtime_budget
+import knowledge_state
 from knowledge_curator import (
     CuratorProvider,
     advance_state,
@@ -973,10 +974,13 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.provider.responses = [raw_envelope(decision_for(self.candidate))]
         pending = self.run_curate()
         self.attest(pending)
-        self.endpoint.committed_receipt_policy_binding = lambda master: {
+        self.endpoint.committed_maintenance_bindings["e" * 40] = {
+            "control_epoch": self.authority["control_epoch"],
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
             "workflow_blob_sha": "f" * 40,
             "policy_identity": "d" * 64,
-        } if master == "e" * 40 else self.fail("unexpected historical commit")
+        }
         self.authority["master_sha"] = "a" * 40
         context = {**self.context, "master_sha": "a" * 40}
         if changed_policy:
@@ -997,6 +1001,77 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(state["attempts"][pending["receipt"]["reservation_id"]]["status"],
                          "CONSUMED")
         self.assertEqual(state["budgets"]["curator"]["daily"], 1)
+
+    def test_invalid_historical_master_is_unusable_without_history_lookup(self):
+        pending, context = self._historical_fixture()
+        comment_key = (
+            pending["pointer"]["issue_number"], pending["pointer"]["comment_id"],
+        )
+        original_comment = copy.deepcopy(self.endpoint.comments[comment_key])
+        reservation_id = pending["receipt"]["reservation_id"]
+        state = self.store.load()[1]
+
+        for master in (None, "not-a-git-sha"):
+            with self.subTest(master=master):
+                receipt = copy.deepcopy(pending["receipt"])
+                if master is None:
+                    receipt.pop("master_sha")
+                else:
+                    receipt["master_sha"] = master
+                self.endpoint.comments[comment_key]["body"] = (
+                    knowledge_state._comment_body(receipt)
+                )
+                with patch.object(
+                    self.endpoint, "committed_maintenance_issuer_binding",
+                ) as lookup:
+                    recovered = recover_receipt_with_pointer(
+                        pending["candidate"], reservation_id,
+                        {**context, "reservation_id": reservation_id},
+                        self.endpoint, self.authority,
+                        reservation=state["attempts"][reservation_id],
+                    )
+                self.assertEqual(recovered["status"], "UNAUTHENTICATED")
+                lookup.assert_not_called()
+
+        self.endpoint.comments[comment_key] = original_comment
+
+    def test_epoch2_receipt_is_settled_not_adopted_under_epoch4_authority(self):
+        self.authority["control_epoch"] = 2
+        self.context["control_epoch"] = 2
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.attest(pending)
+        self.endpoint.committed_maintenance_bindings["e" * 40] = {
+            "control_epoch": 2,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "workflow_blob_sha": "f" * 40,
+            "policy_identity": "d" * 64,
+        }
+        self.authority.update({
+            "master_sha": "a" * 40,
+            "control_epoch": 4,
+        })
+        current_context = {
+            **self.context,
+            "master_sha": "a" * 40,
+            "control_epoch": 4,
+        }
+
+        result = self.run_curate(
+            pending["candidate"], current_context, run_id=950,
+        )
+
+        self.assertFalse(result.get("authenticated", False))
+        self.assertEqual(result["reason"], "historical_receipt_settled")
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertNotIn("decision", result)
+        self.assertEqual(self.provider.calls, 1)
+        state = self.store.load()[1]
+        self.assertEqual(
+            state["attempts"][pending["receipt"]["reservation_id"]]["status"],
+            "CONSUMED",
+        )
 
     def test_changed_historical_policy_or_context_settles_only_then_recurates(self):
         pending, context = self._historical_fixture(changed_policy=True, changed_context=True)
@@ -1087,6 +1162,30 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(self.store.load()[1], unresolved_state)
         self.assertEqual(self.provider.calls, 2)
 
+    def test_invalid_matching_receipt_blocks_historical_settlement(self):
+        pending, context = self._historical_fixture(changed_policy=True)
+        original_comment = self.endpoint.get_comment(
+            pending["pointer"]["issue_number"], pending["pointer"]["comment_id"],
+        )
+        self.endpoint.create_comment(
+            pending["pointer"]["issue_number"], original_comment["body"],
+        )
+        before = self.store.load()[1]
+
+        result = self.run_curate(pending["candidate"], context, run_id=950)
+
+        self.assertFalse(result.get("authenticated", False))
+        self.assertEqual(result["state"], "OWNER_REQUIRED")
+        self.assertEqual(result["reason"], "receipt_conflict")
+        after = self.store.load()[1]
+        reservation_id = pending["receipt"]["reservation_id"]
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["attempts"][reservation_id]["status"], "RESERVED")
+        self.assertEqual(
+            after["budgets"]["curator"], before["budgets"]["curator"],
+        )
+        self.assertEqual(self.provider.calls, 1)
+
     def test_historical_settlement_after_revision_resumes_only_current_receipt(self):
         revised = copy.deepcopy(self.candidate)
         revised["revision"] = 2
@@ -1104,14 +1203,50 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.authority["master_sha"] = "a" * 40
         context = {**context_for(revised), "master_sha": "a" * 40,
                    "policy_identity": "b" * 64, "context_digest": "b" * 64}
-        self.endpoint.committed_receipt_policy_binding = lambda master: {
-            "workflow_blob_sha": "f" * 40, "policy_identity": "d" * 64,
+        self.endpoint.committed_maintenance_bindings["e" * 40] = {
+            "control_epoch": self.authority["control_epoch"],
+            "writer_authority": "pipeline",
+            "pipeline_mode": "assisted",
+            "workflow_blob_sha": "f" * 40,
+            "policy_identity": "d" * 64,
         }
         old_id = old["receipt"]["reservation_id"]
         prior_id = initial["receipt"]["reservation_id"]
         state = self.store.load()[1]
+        recovery_candidate = copy.deepcopy(old["candidate"])
+        recovery_candidate["attempts"]["revision"] = max(
+            1, recovery_candidate["attempts"]["revision"],
+        )
+        recovery_reservation = copy.deepcopy(state["attempts"][old_id])
+        recovery_reservation["status"] = "CONSUMED"
+        other_revision_receipt = {
+            **old["receipt"],
+            "revision_digest": revision_digest(initial["candidate"]),
+        }
+        other_revision_comment = self.endpoint.create_comment(
+            old["pointer"]["issue_number"],
+            knowledge_state._comment_body(other_revision_receipt),
+        )
+        original_key = (
+            old["pointer"]["issue_number"], old["pointer"]["comment_id"],
+        )
+        original_comment = self.endpoint.comments.pop(original_key)
+        other_revision_only = recover_receipt_with_pointer(
+            recovery_candidate, old_id, {**context, "reservation_id": old_id},
+            self.endpoint, self.authority, reservation=recovery_reservation,
+        )
+        self.assertEqual(other_revision_only["status"], "OTHER_REVISION")
+        self.endpoint.comments[original_key] = original_comment
+        conflicting = recover_receipt_with_pointer(
+            recovery_candidate, old_id, {**context, "reservation_id": old_id},
+            self.endpoint, self.authority, reservation=recovery_reservation,
+        )
+        self.assertEqual(conflicting["status"], "CONFLICT")
+        self.endpoint.comments.pop(
+            (old["pointer"]["issue_number"], other_revision_comment["id"]),
+        )
         # The unrelated prior revision must not require historical Git data.
-        with patch.object(self.endpoint, "committed_receipt_policy_binding",
+        with patch.object(self.endpoint, "committed_maintenance_issuer_binding",
                           side_effect=OSError("history unavailable")) as lookup:
             prior = recover_receipt_with_pointer(
                 old["candidate"], prior_id, {**context, "reservation_id": prior_id},
@@ -1128,7 +1263,7 @@ class KnowledgeCuratorTests(unittest.TestCase):
         # Candidate mismatch also cannot trigger a history lookup.
         wrong = {**old["receipt"], "candidate_id": "0" * 64}
         with patch("knowledge_state._receipt_from_comment", return_value=wrong), \
-                patch.object(self.endpoint, "committed_receipt_policy_binding") as lookup:
+                patch.object(self.endpoint, "committed_maintenance_issuer_binding") as lookup:
             mismatch = recover_receipt_with_pointer(
                 old["candidate"], old_id, {**context, "reservation_id": old_id},
                 self.endpoint, self.authority, reservation=state["attempts"][old_id],
@@ -1188,9 +1323,9 @@ class KnowledgeCuratorTests(unittest.TestCase):
 
     def test_historical_policy_mismatch_does_not_settle(self):
         pending, context = self._historical_fixture(changed_policy=True)
-        self.endpoint.committed_receipt_policy_binding = lambda master: {
-            "workflow_blob_sha": "f" * 40, "policy_identity": "0" * 64,
-        }
+        self.endpoint.committed_maintenance_bindings["e" * 40][
+            "policy_identity"
+        ] = "0" * 64
         result = self.run_curate(pending["candidate"], context, run_id=950)
         self.assertEqual(result["reason"], "inference_reservation_unresolved")
         self.assertEqual(self.provider.calls, 1)
@@ -1815,6 +1950,13 @@ class ReceiptEndpoint:
         self.logs = {}
         self.next_comment_id = 1000
         self.fail_find_comments = False
+        self.committed_maintenance_bindings = {}
+
+    def committed_maintenance_issuer_binding(self, master_sha):
+        binding = self.committed_maintenance_bindings.get(master_sha)
+        if not isinstance(binding, dict):
+            raise ValueError("historical_issuer_unavailable")
+        return copy.deepcopy(binding)
 
     def create_comment(self, issue_number, body):
         comment_id = self.next_comment_id
