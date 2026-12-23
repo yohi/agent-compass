@@ -1,0 +1,41 @@
+{
+  "adoption_status": "UNADOPTED",
+  "base_commit": "2a34a53ca1a073d4bac07a1466474382ef5ed8c4",
+  "chunk_cursor": 28881,
+  "identity": "b78eca1f216ad18d9f218a3767a4b25458975dc9bb536dc0c9ddfbc201f4f4de",
+  "model": "gemini-4-hydrogen",
+  "origin": "changed",
+  "partial_source": true,
+  "prior_source_text": "NOT_AVAILABLE",
+  "proposals": [
+    {
+      "action": "add",
+      "evidence_locator": {
+        "chunk_char_offset": 4702,
+        "chunk_normalized_line": 44,
+        "quote_length": 107,
+        "quote_sha256": "f005f4c1c62a282c9422295db2c7bae4f430d3fcc06c93cdb4c101ba03b20e2c"
+      },
+      "existing_record_sha256": null,
+      "practice_id": "",
+      "proposed": {
+        "category": "verification",
+        "en": "In complex rule-bound agentic instructions, require the model to verify claims by quoting exact applicable policies or source information when referring to them.",
+        "evidence": [
+          "gemini-prompting"
+        ],
+        "ja": "複雑なルールに従うエージェント向け指示では、参照時に該当するポリシーや情報源の正確な文言を引用して主張を検証するよう求める。",
+        "local_eval": "not_verified",
+        "reason": "Captures a concrete grounding and claim-verification instruction from the evaluated agentic system instruction template not yet covered by BP-058, BP-059, or BP-060.",
+        "scope": "Complex rule-adherence agentic Gemini system instructions; derived from an evaluated example template, not a universal requirement.",
+        "status": "candidate",
+        "target": "gemini"
+      }
+    }
+  ],
+  "schema_version": 1,
+  "snapshot_identity": "d1e2f49f3c3a44eab93684e1565d3c6b72bdf0be7439cca79bdd058d6efc5941",
+  "source_id": "gemini-prompting",
+  "source_sha256": "a4b5498ad39cd67fedfe623ef1deb1b8a6b0f0cc4a83f55c2f11efe4c71e6d9c",
+  "source_url": "https://aistudio.google.com/docs/prompting-strategies"
+}
