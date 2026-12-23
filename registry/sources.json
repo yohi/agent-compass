@@ -21,7 +21,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "e3c8a28452afe732eed5a581bd9f9b3d3be1cd033e85468625182eaac2dc960c"
   },
   {
     "id": "mcp",
@@ -51,7 +52,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "bf6b52ae63e1fdf5f9fb9355734d1832b065709e5173c471998a650d9ba33fc2"
   },
   {
     "id": "codex-harness",
@@ -63,7 +65,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "1a061a729d74b9ac6a9ed27e22bf6eaed6e4eee0d31c7f52705229b6b8629c42"
   },
   {
     "id": "codex-prompting",
@@ -72,7 +75,10 @@
     "target": "codex",
     "kind": "official-guide",
     "checked": "2026-12-04",
-    "format": "html"
+    "format": "html",
+    "content_sha256": "04e010322dabf940e2c24f7f762eb3724532aa247fa587eb36ad0b3c944d4588",
+    "verification_state": "STALE",
+    "last_error": "verified_changed"
   },
   {
     "id": "astra-prompting",
@@ -84,7 +90,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "531769127446bbaeb721b503bcb369b1443b183475e78444970d114474bf1933"
   },
   {
     "id": "claude-code-practices",
@@ -96,7 +103,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "b0412a077d3e4a288e0b81f3e4d3893da8754a64fcd8b00146d65e42ce34af3f"
   },
   {
     "id": "claude-code-memory",
@@ -108,7 +116,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "0941ee61b152c338da19a002982bb3167fbf44907ea26877b98c83fab674ec65"
   },
   {
     "id": "claude-prompting",
@@ -120,7 +129,8 @@
     "format": "html",
     "last_attempt_at": "2026-12-09T00:00:00Z",
     "last_error": "verified_changed",
-    "verification_state": "STALE"
+    "verification_state": "STALE",
+    "content_sha256": "a0d467e270a39171249130b6dae866d7d97e488822411c3a1df0d4a409a6d05a"
   },
   {
     "id": "opencode-instructions",
@@ -192,7 +202,10 @@
     "target": "github-copilot",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "content_sha256": "598b9655337b8468e2dc8c765606a367557390b8b6a8e6cefb7c8ab307e38cef",
+    "verification_state": "STALE",
+    "last_error": "verified_changed"
   },
   {
     "id": "kimi-k25-card",
