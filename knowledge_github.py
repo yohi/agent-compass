@@ -5330,6 +5330,7 @@ def main(argv=None):
             if isinstance(reason, str) and reason in {
                 "RUNTIME_ENVIRONMENT", "RUNTIME_CHECKOUT", "RUNTIME_CONTROL",
                 "RUNTIME_RUN_IDENTITY", "RUNTIME_JOB_IDENTITY", "RUNTIME_ACTOR_IDENTITY",
+                "RUNTIME_SCHEDULER_SLOT",
             }:
                 diagnostic["reason"] = reason
             print(json.dumps(diagnostic, sort_keys=True))

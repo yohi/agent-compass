@@ -3704,6 +3704,40 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 self.assertEqual(json.loads(output.getvalue())["status"], "DENIED")
                 recover.assert_not_called()
 
+    def test_cli_reports_scheduler_slot_runtime_denial_reason(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            runner_temp = root / "runner-temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {}
+            endpoint._runtime_denial_reason = "RUNTIME_SCHEDULER_SLOT"
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            output = io.StringIO()
+
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint",
+                    return_value=endpoint,
+                ),
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "maintenance"])
+
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "status": "DENIED",
+            "reason": "RUNTIME_SCHEDULER_SLOT",
+        })
+
     def test_cli_failure_diagnostic_is_bounded_and_fails_closed(self):
         secret = "super-secret-token-do-not-log"
         with tempfile.TemporaryDirectory() as temporary:
