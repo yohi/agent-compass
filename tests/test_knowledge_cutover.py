@@ -140,8 +140,8 @@ class KnowledgeCutoverTests(unittest.TestCase):
         accepted = runtime("autonomous", owner=False)
         accepted.update({
             "event": "workflow_dispatch",
-            "actor": "knowledge-scheduler[bot]",
-            "triggering_actor": "knowledge-scheduler[bot]",
+            "actor": "agent-compass-scheduler[bot]",
+            "triggering_actor": "agent-compass-scheduler[bot]",
             "scheduler_source": "circleci",
             "scheduler_slot": "circleci-20261224-1847z",
             "scheduler_slot_valid": True,
@@ -170,8 +170,8 @@ class KnowledgeCutoverTests(unittest.TestCase):
         scheduler = runtime("autonomous", owner=False)
         scheduler.update({
             "event": "workflow_dispatch",
-            "actor": "knowledge-scheduler[bot]",
-            "triggering_actor": "knowledge-scheduler[bot]",
+            "actor": "agent-compass-scheduler[bot]",
+            "triggering_actor": "agent-compass-scheduler[bot]",
             "scheduler_source": "circleci",
             "scheduler_slot": "circleci-20261224-1847z",
             "scheduler_slot_valid": True,

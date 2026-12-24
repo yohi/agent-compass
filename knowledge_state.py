@@ -1953,9 +1953,9 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     scheduler_run = (
         run.get("event") == "workflow_dispatch"
         and isinstance(actor, dict)
-        and actor.get("login") == "knowledge-scheduler[bot]"
+        and actor.get("login") == "agent-compass-scheduler[bot]"
         and isinstance(triggering_actor, dict)
-        and triggering_actor.get("login") == "knowledge-scheduler[bot]"
+        and triggering_actor.get("login") == "agent-compass-scheduler[bot]"
         and _authenticated_scheduler_run_title(run)
     )
     _require(owner_run or scheduler_run, "receipt_run_actor")

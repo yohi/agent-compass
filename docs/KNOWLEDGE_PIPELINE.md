@@ -392,8 +392,9 @@ Only the repository Owner may perform a separately approved cutover:
    PREPARED/active/uncertain. Resolve the exact state through existing owner
    procedures; do not edit State or bypass a gate.
 2. **Create a narrowly scoped GitHub App.** Create an App whose slug is exactly
-   `knowledge-scheduler` (the workflow actor is
-   `knowledge-scheduler[bot]`). Grant only the Actions permission needed to
+   `agent-compass-scheduler` (the workflow actor is
+   `agent-compass-scheduler[bot]`, matching the isolated scheduler identity
+   already observed in the CircleCI canary). Grant only the Actions permission needed to
    dispatch workflows, install it on `yohi/agent-compass` only, and record its
    App ID and installation ID. GitHub's Actions permission is not scoped to a
    single workflow: document this residual authority and keep the private key
@@ -433,7 +434,7 @@ Only the repository Owner may perform a separately approved cutover:
 8. **Verify only the first scheduled run.** Confirm the CircleCI pipeline is
    scheduled on `master`, the exact daily slot appears in the GitHub workflow
    title, and the GitHub run actor and triggering actor are
-   `knowledge-scheduler[bot]`. Then confirm the shared lock, exact completed
+   `agent-compass-scheduler[bot]`. Then confirm the shared lock, exact completed
    workflow/job/step receipt attestation, quota reservation/accounting, trusted
    CI, and active-batch outcomes from their authoritative records. A green
    CircleCI dispatcher alone proves only that GitHub accepted a dispatch; it

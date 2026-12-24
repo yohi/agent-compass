@@ -93,8 +93,8 @@ jobs:
            vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous')) ||
         (github.event_name == 'workflow_dispatch' &&
           vars.KNOWLEDGE_PIPELINE_SCHEDULER == 'circleci' &&
-          github.actor == 'knowledge-scheduler[bot]' &&
-          github.triggering_actor == 'knowledge-scheduler[bot]' &&
+          github.actor == 'agent-compass-scheduler[bot]' &&
+          github.triggering_actor == 'agent-compass-scheduler[bot]' &&
           inputs.mode == 'autonomous' &&
           inputs.scheduler_slot != '')
         ||

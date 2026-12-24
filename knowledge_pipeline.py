@@ -22,7 +22,7 @@ from knowledge_types import canonical, revision_digest, validate_candidate
 
 REPOSITORY = "yohi/agent-compass"
 MASTER_REF = "refs/heads/master"
-SCHEDULER_BOT = "knowledge-scheduler[bot]"
+SCHEDULER_BOT = "agent-compass-scheduler[bot]"
 CONTROL_PATH = "registry/knowledge-control.json"
 WRITER_GROUP = "agent-compass-knowledge-writer"
 WRITER_GROUPS = (

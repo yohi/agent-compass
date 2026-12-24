@@ -310,8 +310,8 @@ class KnowledgeReceiptTests(unittest.TestCase):
         run = endpoint.runs[self.receipt["run_id"]]
         run.update({
             "event": "workflow_dispatch",
-            "actor": {"login": "knowledge-scheduler[bot]"},
-            "triggering_actor": {"login": "knowledge-scheduler[bot]"},
+            "actor": {"login": "agent-compass-scheduler[bot]"},
+            "triggering_actor": {"login": "agent-compass-scheduler[bot]"},
             "display_title": "Knowledge pipeline [circleci-20261224-1847z]",
             "created_at": "2026-12-24T18:50:00Z",
         })
