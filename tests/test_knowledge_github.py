@@ -375,6 +375,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint = knowledge_github.GitHubPipelineEndpoint(
                 api=RecordingAPI({}), env=env,
             )
+            endpoint.stage = stage
             endpoint._local_head = mock.Mock(return_value="a" * 40)
             endpoint._git_output = mock.Mock(return_value="")
             endpoint._git_blob = mock.Mock(return_value="c" * 40)
@@ -426,13 +427,22 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 maintenance_runtime = maintenance.runtime_context(
                     scheduler_stage="maintenance",
                 )
+                maintenance.persist_scheduler_slot_admission(
+                    maintenance_runtime,
+                )
+                pipeline_runtime = knowledge_pipeline._runtime(
+                    maintenance, {}, "autonomous",
+                )
             self.assertIs(
                 maintenance_runtime.get("scheduler_slot_valid"), True,
             )
-            maintenance._scheduler_slot_has_prior_run.assert_called_once_with(
-                slot, 101,
+            self.assertIs(
+                pipeline_runtime.get("scheduler_slot_valid"), True,
             )
-            maintenance.persist_scheduler_slot_admission(maintenance_runtime)
+            maintenance._scheduler_slot_has_prior_run.assert_has_calls([
+                mock.call(slot, 101),
+                mock.call(slot, 101),
+            ])
             self.assertEqual(
                 github_env.read_text(encoding="utf-8"),
                 "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION=circleci-20261224-1847z|101|1\n",
@@ -452,8 +462,12 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             ),
         ):
             curate_runtime = curate.runtime_context(scheduler_stage="curate")
+            pipeline_runtime = knowledge_pipeline._runtime(
+                curate, {}, "autonomous",
+            )
 
         self.assertIs(curate_runtime.get("scheduler_slot_valid"), True)
+        self.assertIs(pipeline_runtime.get("scheduler_slot_valid"), True)
         self.assertFalse(curate._scheduler_slot_has_prior_run.called)
 
     def test_circleci_scheduler_runtime_rejects_unadmitted_curate_and_invalid_entries(self):

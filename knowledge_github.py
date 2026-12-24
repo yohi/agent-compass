@@ -2034,6 +2034,8 @@ class GitHubPipelineEndpoint:
             return {}
         scheduler_slot = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_SLOT")
         scheduler_source = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER") or "github"
+        if scheduler_stage is None:
+            scheduler_stage = getattr(self, "stage", None)
         scheduler_slot_in_window = (
             event == "workflow_dispatch"
             and scheduler_source == "circleci"
