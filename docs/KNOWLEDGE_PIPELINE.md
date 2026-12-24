@@ -351,8 +351,7 @@ contract holds without an additional distributed lock.
 ## Separately authorized activation and rollback
 
 The following is operational guidance, **not authorization to perform these
-steps now**. Live acceptance remains Task 10 and requires separate explicit
-Owner approval.
+steps now**. Live acceptance requires separate explicit Owner approval.
 
 - Retaining the old writers after deploying the gates requires an explicit
   `legacy/manual` control commit plus each old workflow's existing variable,
@@ -371,6 +370,91 @@ Owner approval.
 Do not change GitHub repository settings or Variables, initialize a state
 branch, issue receipts, activate a mode, merge, push, or deploy Pages under the
 offline Task 9 authorization.
+
+### Optional CircleCI scheduler
+
+CircleCI is a dispatch-only scheduler; the Knowledge Pipeline still runs on
+GitHub Actions `master` under its existing non-cancelling
+`agent-compass-knowledge-writer` lock. Adding this integration does not authorize
+`pipeline/autonomous`, change quota or trusted-CI requirements, or permit CircleCI
+to run pipeline code. The checked-in `.circleci/config.yml` is schedule-only and
+the dispatcher rejects non-scheduled/non-`master` runs. Do not configure or
+enable it as part of this implementation.
+
+Only the repository Owner may perform a separately approved cutover:
+
+1. **Confirm authority and readiness.** Verify the live Control epoch/mode,
+   repository Variables, quotas and provider free-tier confirmations, receipt
+   workflow/issue identity, trusted CI branch protection, and active-batch
+   state. Inspect GitHub Actions for queued or active runs in every shared
+   writer group. Do not proceed while a writer is queued/running, Control or
+   quota evidence is incomplete, a receipt is unresolved, or a batch is
+   PREPARED/active/uncertain. Resolve the exact state through existing owner
+   procedures; do not edit State or bypass a gate.
+2. **Create a narrowly scoped GitHub App.** Create an App whose slug is exactly
+   `knowledge-scheduler` (the workflow actor is
+   `knowledge-scheduler[bot]`). Grant only the Actions permission needed to
+   dispatch workflows, install it on `yohi/agent-compass` only, and record its
+   App ID and installation ID. GitHub's Actions permission is not scoped to a
+   single workflow: document this residual authority and keep the private key
+   exclusively in CircleCI. If the App cannot be restricted to this one
+   repository or the required permission set is broader than approved, stop.
+3. **Authorize CircleCI for this repository only.** Connect the GitHub
+   organization/user in CircleCI using the VCS authorization flow, then inspect
+   the exact repository and permissions shown by the authorization prompt.
+   Authorize only `yohi/agent-compass` and only if the requested VCS/API scope is
+   acceptable to the Owner. If CircleCI requests broad organization/account
+   access that cannot be limited or independently approved, stop; do not accept
+   it merely to make scheduling work.
+4. **Create the CircleCI project and schedule.** Select this repository, use the
+   default `.circleci/config.yml` on `master`, and configure exactly one daily
+   schedule for the `master` branch at 18:47 UTC. CircleCI may start a scheduled
+   pipeline up to ten minutes after the requested time; the dispatcher accepts
+   only the fixed 18:47 UTC slot during its 30-minute window. Do not add a
+   second schedule, branch, manual pipeline trigger, or alternate workflow.
+5. **Store credentials securely.** Add `GITHUB_APP_ID`,
+   `GITHUB_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` to the CircleCI
+   project environment or an appropriately restricted context available only
+   to this job. Preserve the private key as a secret, never place it in the
+   repository/config, and do not print it during validation. Confirm App and
+   installation IDs against GitHub before enabling the schedule.
+6. **Check the cutover boundary.** Immediately before switching the source,
+   re-check active/queued writer runs and the current slot's GitHub workflow
+   history. Require a quiet writer lock and no prior/ambiguous run for the slot.
+   If any history query fails, any dispatch may have been accepted, or a slot
+   may already have run, stop and reconcile; never retry an ambiguous dispatch.
+7. **Switch the source explicitly.** After Owner approval, set repository
+   Variable `KNOWLEDGE_PIPELINE_SCHEDULER` to `circleci`. This value gates the
+   CircleCI App dispatch; the existing GitHub cron remains checked in but no
+   longer starts the autonomous writer. Do not alter `KNOWLEDGE_PIPELINE_MODE`
+   or Control as part of scheduler selection. Unset/empty or `github` retains
+   the GitHub schedule; unknown values block unattended scheduling. The Owner's
+   separately authorized manual workflow dispatch remains independent.
+8. **Verify only the first scheduled run.** Confirm the CircleCI pipeline is
+   scheduled on `master`, the exact daily slot appears in the GitHub workflow
+   title, and the GitHub run actor and triggering actor are
+   `knowledge-scheduler[bot]`. Then confirm the shared lock, exact completed
+   workflow/job/step receipt attestation, quota reservation/accounting, trusted
+   CI, and active-batch outcomes from their authoritative records. A green
+   CircleCI dispatcher alone proves only that GitHub accepted a dispatch; it
+   does not prove pipeline completion or successful knowledge work.
+
+**Stop conditions:** broad or unclear CircleCI VCS permissions; wrong App slug,
+repository, branch, event, or actor; active/queued writer; history/API
+unavailability; slot already used or uncertain; missing/failed receipt,
+quota, trusted-CI or batch evidence; or any non-success/ambiguous dispatch.
+Keep the existing Control and quota state unchanged, do not rerun the slot, and
+ask the Owner to reconcile before continuing.
+
+**Rollback order:** first disable the CircleCI schedule so it cannot create new
+dispatches; then wait for and inspect every active/queued writer under the
+shared lock. Reconcile any accepted/ambiguous dispatch, receipt, reservation,
+quota, and batch state using the existing owner-only procedures. Only after the
+writer lock is quiet and all effects are reconciled may the Owner set
+`KNOWLEDGE_PIPELINE_SCHEDULER` to `github` (or unset it) to restore the existing
+GitHub schedule. If evidence is incomplete or the slot is uncertain, leave
+unattended work stopped and do not switch back or retry. Never reset State,
+refund/replay quota, remove receipts, or change Control as an automatic rollback.
 
 ## Run summaries and recovery
 
