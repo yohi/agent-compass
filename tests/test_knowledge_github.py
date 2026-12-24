@@ -13,6 +13,7 @@ import tempfile
 from unittest import mock
 import zipfile
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import knowledge_github
 import knowledge_batch
@@ -222,6 +223,358 @@ def _dispatch_pages_fixture(dispatch_response):
 
 
 class GitHubPipelineEndpointTests(unittest.TestCase):
+    def test_scheduler_duplicate_history_is_fail_closed_and_ignores_owner_path(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 88, "display_title": f"Knowledge pipeline [{slot}]"},
+                {"id": 89, "display_title": f"Knowledge pipeline [{slot}]"},
+            ],
+        }
+
+        self.assertTrue(endpoint._scheduler_slot_has_prior_run(slot, 89))
+        endpoint._request = lambda *_args: {"total_count": 1, "workflow_runs": []}
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 89))
+
+    def test_scheduler_duplicate_history_rejects_changing_pagination_totals(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        responses = iter((
+            {"total_count": 101, "workflow_runs": [
+                {"id": index + 1, "display_title": "Other run"} for index in range(100)
+            ]},
+            {"total_count": 102, "workflow_runs": [
+                {"id": 101, "display_title": "Other run"},
+            ]},
+        ))
+        endpoint._request = lambda *_args: next(responses)
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
+
+    def test_scheduler_duplicate_history_stops_on_empty_page(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        responses = iter((
+            {
+                "total_count": 1200,
+                "workflow_runs": [
+                    {"id": index + 1, "display_title": "Other run"}
+                    for index in range(100)
+                ],
+            },
+            {"total_count": 1200, "workflow_runs": []},
+        ))
+        requests = []
+
+        def request(method, path):
+            requests.append((method, path))
+            return next(responses)
+
+        endpoint._request = request
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
+        self.assertEqual(len(requests), 2)
+
+    def test_scheduler_duplicate_history_includes_pre_slot_runs_and_current_run(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        requests = []
+        endpoint._request = lambda _method, path: (
+            requests.append(path) or {
+                "total_count": 2,
+                "workflow_runs": [
+                    {
+                        "id": 88,
+                        "display_title": f"Knowledge pipeline [{slot}]",
+                        "created_at": "2026-12-24T18:46:59Z",
+                    },
+                    {
+                        "id": 89,
+                        "display_title": f"Knowledge pipeline [{slot}]",
+                        "created_at": "2026-12-24T18:50:00Z",
+                    },
+                ],
+            }
+        )
+
+        self.assertTrue(endpoint._scheduler_slot_has_prior_run(slot, 89))
+        self.assertEqual(len(requests), 1)
+        query = parse_qs(urlsplit(requests[0]).query)
+        self.assertEqual(
+            query["created"],
+            ["2026-12-23T00:00:00Z..2026-12-25T00:00:00Z"],
+        )
+
+    def test_scheduler_duplicate_history_fails_closed_when_current_run_is_missing(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 0,
+            "workflow_runs": [],
+        }
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 89))
+
+    def test_first_scheduler_slot_proceeds_without_blocking_manual_runtime(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 89,
+                "display_title": f"Knowledge pipeline [{slot}]",
+            }],
+        }
+
+        self.assertIs(
+            endpoint._scheduler_slot_has_prior_run(slot, 89), False,
+        )
+
+    def test_circleci_scheduler_runtime_hands_off_initial_admission_to_curate(self):
+        slot = "circleci-20261224-1847z"
+
+        def make_endpoint(stage, *, attempt=1, admission=None, prior_run=False,
+                          github_env=None):
+            env = {
+                "GITHUB_REPOSITORY": "yohi/agent-compass",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": str(attempt),
+                "GITHUB_ACTOR": "agent-compass-scheduler[bot]",
+                "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+                "KNOWLEDGE_PIPELINE_MODE": "autonomous",
+                "KNOWLEDGE_PIPELINE_SCHEDULER_SLOT": slot,
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "44",
+            }
+            if admission is not None:
+                env["KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION"] = admission
+            if github_env is not None:
+                env["GITHUB_ENV"] = str(github_env)
+            endpoint = knowledge_github.GitHubPipelineEndpoint(
+                api=RecordingAPI({}), env=env,
+            )
+            endpoint.stage = stage
+            endpoint._local_head = mock.Mock(return_value="a" * 40)
+            endpoint._git_output = mock.Mock(return_value="")
+            endpoint._git_blob = mock.Mock(return_value="c" * 40)
+            endpoint.get_run = mock.Mock(return_value={
+                "workflow_id": 44,
+                "path": ".github/workflows/knowledge-pipeline.yml",
+                "head_branch": "master",
+                "head_sha": "a" * 40,
+                "event": "workflow_dispatch",
+                "run_attempt": attempt,
+                "status": "in_progress",
+                "repository": {"full_name": "yohi/agent-compass"},
+                "head_repository": {"full_name": "yohi/agent-compass"},
+                "actor": {"login": "agent-compass-scheduler[bot]"},
+                "triggering_actor": {"login": "agent-compass-scheduler[bot]"},
+            })
+            endpoint.get_attempt_jobs = mock.Mock(return_value={
+                "jobs": [{
+                    "id": 303, "name": "curate", "status": "in_progress",
+                }],
+                "total_count": 1,
+            })
+            endpoint._scheduler_slot_has_prior_run = mock.Mock(
+                return_value=prior_run,
+            )
+            return endpoint
+
+        control = {
+            "master_sha": "a" * 40,
+            "epoch": 3,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            github_env = Path(directory) / "github_env"
+            maintenance = make_endpoint(
+                "maintenance", github_env=github_env,
+            )
+            with (
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "load_live_control", return_value=control,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "scheduler_slot_is_current", return_value=True,
+                ),
+            ):
+                maintenance_runtime = maintenance.runtime_context(
+                    scheduler_stage="maintenance",
+                )
+                maintenance.persist_scheduler_slot_admission(
+                    maintenance_runtime,
+                )
+                pipeline_runtime = knowledge_pipeline._runtime(
+                    maintenance, {}, "autonomous",
+                )
+            self.assertIs(
+                maintenance_runtime.get("scheduler_slot_valid"), True,
+            )
+            self.assertIs(
+                pipeline_runtime.get("scheduler_slot_valid"), True,
+            )
+            maintenance._scheduler_slot_has_prior_run.assert_has_calls([
+                mock.call(slot, 101),
+                mock.call(slot, 101),
+            ])
+            self.assertEqual(
+                github_env.read_text(encoding="utf-8"),
+                "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION=circleci-20261224-1847z|101|1\n",
+            )
+
+        curate = make_endpoint(
+            "curate", admission=f"{slot}|101|1",
+        )
+        with (
+            mock.patch.object(
+                knowledge_github.knowledge_pipeline,
+                "load_live_control", return_value=control,
+            ),
+            mock.patch.object(
+                knowledge_github.knowledge_pipeline,
+                "scheduler_slot_is_current", return_value=False,
+            ),
+        ):
+            curate_runtime = curate.runtime_context(scheduler_stage="curate")
+            pipeline_runtime = knowledge_pipeline._runtime(
+                curate, {}, "autonomous",
+            )
+
+        self.assertIs(curate_runtime.get("scheduler_slot_valid"), True)
+        self.assertIs(pipeline_runtime.get("scheduler_slot_valid"), True)
+        self.assertFalse(curate._scheduler_slot_has_prior_run.called)
+
+    def test_circleci_scheduler_runtime_rejects_unadmitted_curate_and_invalid_entries(self):
+        slot = "circleci-20261224-1847z"
+        control = {
+            "master_sha": "a" * 40,
+            "epoch": 3,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+        }
+
+        def runtime_for(stage, *, attempt=1, admission=None, now_valid=False,
+                        prior_run=False, scheduler_source="circleci",
+                        triggering_actor="agent-compass-scheduler[bot]"):
+            env = {
+                "GITHUB_REPOSITORY": "yohi/agent-compass",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": str(attempt),
+                "GITHUB_ACTOR": "agent-compass-scheduler[bot]",
+                "KNOWLEDGE_PIPELINE_SCHEDULER": scheduler_source,
+                "KNOWLEDGE_PIPELINE_MODE": "autonomous",
+                "KNOWLEDGE_PIPELINE_SCHEDULER_SLOT": slot,
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "44",
+            }
+            if admission is not None:
+                env["KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION"] = admission
+            endpoint = knowledge_github.GitHubPipelineEndpoint(
+                api=RecordingAPI({}), env=env,
+            )
+            endpoint._local_head = mock.Mock(return_value="a" * 40)
+            endpoint._git_output = mock.Mock(return_value="")
+            endpoint._git_blob = mock.Mock(return_value="c" * 40)
+            endpoint.get_run = mock.Mock(return_value={
+                "workflow_id": 44,
+                "path": ".github/workflows/knowledge-pipeline.yml",
+                "head_branch": "master",
+                "head_sha": "a" * 40,
+                "event": "workflow_dispatch",
+                "run_attempt": attempt,
+                "status": "in_progress",
+                "repository": {"full_name": "yohi/agent-compass"},
+                "head_repository": {"full_name": "yohi/agent-compass"},
+                "actor": {"login": "agent-compass-scheduler[bot]"},
+                "triggering_actor": {"login": triggering_actor},
+            })
+            endpoint.get_attempt_jobs = mock.Mock(return_value={
+                "jobs": [{
+                    "id": 303, "name": "curate", "status": "in_progress",
+                }],
+                "total_count": 1,
+            })
+            endpoint._scheduler_slot_has_prior_run = mock.Mock(
+                return_value=prior_run,
+            )
+            with (
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "load_live_control", return_value=control,
+                ),
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "scheduler_slot_is_current", return_value=now_valid,
+                ),
+            ):
+                runtime = endpoint.runtime_context(scheduler_stage=stage)
+            return endpoint, runtime
+
+        cases = (
+            ("curate_without_handoff", "curate", 1, None, True, False),
+            ("curate_mismatched_handoff", "curate", 1, f"{slot}|101|2", True, False),
+            ("curate_malformed_handoff", "curate", 1, "malformed", True, False),
+            ("maintenance_outside_window", "maintenance", 1, None, False, False),
+            ("maintenance_rerun", "maintenance", 2, None, True, False),
+            ("maintenance_duplicate_slot", "maintenance", 1, None, True, True),
+        )
+        for name, stage, attempt, admission, now_valid, prior_run in cases:
+            with self.subTest(name=name):
+                endpoint, runtime = runtime_for(
+                    stage, attempt=attempt, admission=admission,
+                    now_valid=now_valid, prior_run=prior_run,
+                )
+                self.assertEqual(runtime, {})
+                if stage == "maintenance" and (
+                    not now_valid or attempt != 1 or prior_run
+                ):
+                    if prior_run:
+                        endpoint._scheduler_slot_has_prior_run.assert_called_once_with(
+                            slot, 101,
+                        )
+                    else:
+                        endpoint._scheduler_slot_has_prior_run.assert_not_called()
+
+        for name, scheduler_source, triggering_actor in (
+            ("wrong_source", "github", "agent-compass-scheduler[bot]"),
+            ("wrong_triggering_actor", "circleci", "yohi"),
+        ):
+            with self.subTest(name=name):
+                _endpoint, runtime = runtime_for(
+                    "maintenance", now_valid=True,
+                    scheduler_source=scheduler_source,
+                    triggering_actor=triggering_actor,
+                )
+                self.assertEqual(runtime, {})
+
     def test_candidate_cap_selects_dependency_closed_components_and_keeps_unrelated_work(self):
         parent = make_candidate(candidate_id="b" * 64)
         child = make_candidate(
@@ -1477,6 +1830,62 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertEqual(runtime, {})
         self.assertEqual(api.calls, [])
+
+    def test_owner_manual_runtime_remains_available_after_circleci_source_selection(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={
+                "GITHUB_REPOSITORY": "yohi/agent-compass",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_ACTOR": "yohi",
+                "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+                "KNOWLEDGE_PIPELINE_MODE": "autonomous",
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "44",
+            },
+        )
+        endpoint._local_head = mock.Mock(return_value="a" * 40)
+        endpoint._git_output = mock.Mock(return_value="")
+        endpoint._git_blob = mock.Mock(return_value="c" * 40)
+        endpoint.get_run = mock.Mock(return_value={
+            "workflow_id": 44,
+            "path": ".github/workflows/knowledge-pipeline.yml",
+            "head_branch": "master",
+            "head_sha": "a" * 40,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "in_progress",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+        })
+        endpoint.get_attempt_jobs = mock.Mock(return_value={
+            "jobs": [{"id": 303, "name": "curate", "status": "in_progress"}],
+            "total_count": 1,
+        })
+        endpoint._scheduler_slot_has_prior_run = mock.Mock(return_value=False)
+        control = {
+            "master_sha": "a" * 40,
+            "epoch": 3,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+        }
+
+        with mock.patch.object(
+            knowledge_github.knowledge_pipeline, "load_live_control",
+            return_value=control,
+        ):
+            runtime = endpoint.runtime_context()
+
+        self.assertEqual(runtime.get("actor"), "yohi")
+        self.assertIsNone(runtime.get("scheduler_slot"))
+        self.assertEqual(runtime.get("scheduler_source"), "circleci")
+        self.assertFalse(runtime.get("scheduler_slot_valid"))
+        self.assertFalse(endpoint._scheduler_slot_has_prior_run.called)
 
     def test_semantic_recovery_runtime_requires_exact_running_job_and_readable_evidence(self):
         endpoint_type = self.require_endpoint()
@@ -3294,6 +3703,40 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 self.assertEqual(result, 1)
                 self.assertEqual(json.loads(output.getvalue())["status"], "DENIED")
                 recover.assert_not_called()
+
+    def test_cli_reports_scheduler_slot_runtime_denial_reason(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            runner_temp = root / "runner-temp"
+            checkout.mkdir()
+            runner_temp.mkdir()
+            endpoint = mock.Mock(root=checkout)
+            endpoint.runtime_context.return_value = {}
+            endpoint._runtime_denial_reason = "RUNTIME_SCHEDULER_SLOT"
+            environment = {
+                "KNOWLEDGE_PIPELINE_MODE": "assisted",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": str(runner_temp),
+            }
+            output = io.StringIO()
+
+            with (
+                mock.patch.dict(os.environ, environment, clear=True),
+                mock.patch.object(
+                    knowledge_github, "GitHubPipelineEndpoint",
+                    return_value=endpoint,
+                ),
+                redirect_stdout(output),
+            ):
+                result = knowledge_github.main(["--stage", "maintenance"])
+
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output.getvalue()), {
+            "status": "DENIED",
+            "reason": "RUNTIME_SCHEDULER_SLOT",
+        })
 
     def test_cli_failure_diagnostic_is_bounded_and_fails_closed(self):
         secret = "super-secret-token-do-not-log"

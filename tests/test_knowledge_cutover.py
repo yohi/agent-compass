@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import unittest
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -88,6 +89,120 @@ class ControlEndpoint:
 
 
 class KnowledgeCutoverTests(unittest.TestCase):
+    def test_scheduler_source_selection_accepts_os_environ_mapping(self):
+        with patch.dict(os.environ, {"KNOWLEDGE_PIPELINE_SCHEDULER": "github"}):
+            self.assertTrue(knowledge_pipeline.scheduler_source_allowed(
+                os.environ, "schedule",
+            ))
+            self.assertTrue(knowledge_pipeline.scheduler_source_allowed(
+                os.environ, "workflow_dispatch",
+            ))
+
+    def test_scheduler_source_selection_is_explicit_and_event_bound(self):
+        source_allowed = knowledge_pipeline.scheduler_source_allowed
+        cases = (
+            ({}, "schedule", True),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "github"}, "schedule", True),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "circleci"}, "workflow_dispatch", True),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "circleci"}, "schedule", False),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "github"}, "workflow_dispatch", True),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "unknown"}, "schedule", False),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": "unknown"}, "workflow_dispatch", True),
+            ({"KNOWLEDGE_PIPELINE_SCHEDULER": ""}, "schedule", True),
+        )
+        for env, event, expected in cases:
+            with self.subTest(env=env, event=event):
+                self.assertEqual(source_allowed(env, event), expected)
+
+    def test_scheduler_slot_must_match_exact_utc_window(self):
+        slot = "circleci-20261224-1847z"
+        self.assertTrue(knowledge_pipeline.scheduler_slot_is_current(
+            slot, datetime(2026, 12, 24, 19, 16, tzinfo=timezone.utc),
+        ))
+        for invalid_slot, now in (
+            (slot, datetime(2026, 12, 24, 19, 17, tzinfo=timezone.utc)),
+            (slot, datetime(2026, 12, 24, 18, 46, tzinfo=timezone.utc)),
+            ("circleci-20261223-1847z", datetime(2026, 12, 24, 18, 50, tzinfo=timezone.utc)),
+            ("circleci-20261324-1847z", datetime(2026, 12, 24, 18, 50, tzinfo=timezone.utc)),
+        ):
+            with self.subTest(slot=invalid_slot, now=now):
+                self.assertFalse(knowledge_pipeline.scheduler_slot_is_current(
+                    invalid_slot, now,
+                ))
+
+    def test_scheduler_duplicate_gate_ignores_current_run_but_rejects_prior_slot(self):
+        slot = "circleci-20261224-1847z"
+        own = {"id": 55, "display_title": f"Knowledge pipeline [{slot}]"}
+        prior = {"id": 54, "display_title": f"Knowledge pipeline [{slot}]"}
+
+        self.assertFalse(knowledge_pipeline.scheduler_slot_has_prior_run(
+            [own], slot, 55,
+        ))
+        self.assertTrue(knowledge_pipeline.scheduler_slot_has_prior_run(
+            [own, prior], slot, 55,
+        ))
+        with self.assertRaises(ValueError):
+            knowledge_pipeline.scheduler_slot_has_prior_run(
+                [{"id": 55, "display_title": "Knowledge pipeline [another-slot]"}],
+                slot,
+                55,
+            )
+        with self.assertRaises(ValueError):
+            knowledge_pipeline.scheduler_slot_has_prior_run([{}], slot, 55)
+
+    def test_circleci_autonomous_mutation_requires_exact_scheduler_runtime(self):
+        current = control("pipeline", "autonomous")
+        accepted = runtime("autonomous", owner=False)
+        accepted.update({
+            "event": "workflow_dispatch",
+            "actor": "agent-compass-scheduler[bot]",
+            "triggering_actor": "agent-compass-scheduler[bot]",
+            "scheduler_source": "circleci",
+            "scheduler_slot": "circleci-20261224-1847z",
+            "scheduler_slot_valid": True,
+        })
+
+        for operation in ("pipeline", "reservation"):
+            with self.subTest(operation=operation):
+                self.assertIs(knowledge_pipeline.authorize_mutation(
+                    current, current["epoch"], operation, accepted,
+                ), True)
+        for field, value in (
+            ("actor", "attacker"),
+            ("triggering_actor", "attacker"),
+            ("repository", "attacker/agent-compass"),
+            ("ref", "refs/heads/feature"),
+            ("pipeline_mode", "assisted"),
+            ("scheduler_slot", ""),
+            ("scheduler_slot_valid", False),
+            ("scheduler_source", "github"),
+        ):
+            invalid = {**accepted, field: value}
+            for operation in ("pipeline", "reservation"):
+                with self.subTest(field=field, operation=operation):
+                    self.assertIs(knowledge_pipeline.authorize_mutation(
+                        current, current["epoch"], operation, invalid,
+                    ), False)
+
+    def test_circleci_scheduler_cannot_authorize_owner_recovery_or_manual_reruns(self):
+        scheduler = runtime("autonomous", owner=False)
+        scheduler.update({
+            "event": "workflow_dispatch",
+            "actor": "agent-compass-scheduler[bot]",
+            "triggering_actor": "agent-compass-scheduler[bot]",
+            "scheduler_source": "circleci",
+            "scheduler_slot": "circleci-20261224-1847z",
+            "scheduler_slot_valid": True,
+        })
+        stopped = control("stopped", "manual")
+
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "operational_reconciliation", scheduler,
+        ))
+        self.assertFalse(knowledge_pipeline.authorize_mutation(
+            stopped, stopped["epoch"], "rollback", scheduler,
+        ))
+
     def test_control_matrix_all_6_states_7_operations(self):
         cases = (
             ("legacy", control("legacy", "manual"), "legacy",
@@ -1289,6 +1404,8 @@ class KnowledgeCutoverTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertIn('cron: "47 18 * * *"', text)
+        self.assertIn("KNOWLEDGE_PIPELINE_SCHEDULER", text)
+        self.assertIn("scheduler_slot", text)
         for variable in ("KNOWLEDGE_CURATOR_DAILY_LIMIT", "KNOWLEDGE_CURATOR_MONTHLY_LIMIT"):
             self.assertIn(f"      {variable}: ${{{{ vars.{variable} }}}}", text)
         monitor = (ROOT / ".github/workflows/monitor.yml").read_text(encoding="utf-8")
@@ -1304,6 +1421,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertIn("github.repository_owner", text)
         self.assertIn("github.triggering_actor", text)
         self.assertIn("inputs.mode", text)
+        self.assertIn(
+            "inputs.mode == 'autonomous' &&\n"
+            "          vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' &&",
+            text,
+        )
         self.assertIn("name: Maintain and attest evidence", text)
         self.assertIn("name: Curate and attest decision", text)
         self.assertIn("timeout-minutes: 90", text)

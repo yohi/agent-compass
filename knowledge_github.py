@@ -1929,7 +1929,93 @@ class GitHubPipelineEndpoint:
         self._maintenance_issuer_cache[master_sha] = deepcopy(binding)
         return binding
 
-    def runtime_context(self, *, job_name="curate"):
+    def _scheduler_slot_has_prior_run(self, slot, current_run_id):
+        try:
+            day = datetime.strptime(slot[9:17], "%Y%m%d").date()
+            slot_day = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+            created_start = slot_day - knowledge_pipeline.timedelta(days=1)
+            created_end = slot_day + knowledge_pipeline.timedelta(days=1)
+            created = (
+                created_start.isoformat().replace("+00:00", "Z")
+                + ".."
+                + created_end.isoformat().replace("+00:00", "Z")
+            )
+            workflow_id = self.env["KNOWLEDGE_PIPELINE_WORKFLOW_ID"]
+            query = urlencode({
+                "event": "workflow_dispatch",
+                "created": created,
+                "per_page": "100",
+                "page": "1",
+            })
+            response = self._request(
+                "GET",
+                f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?{query}",
+            )
+            if not isinstance(response, dict) \
+                    or type(response.get("total_count")) is not int \
+                    or not isinstance(response.get("workflow_runs"), list):
+                return None
+            runs = list(response["workflow_runs"])
+            total = response["total_count"]
+            if total > 0 and not runs:
+                return None
+            page = 1
+            while len(runs) < total and page < 100:
+                page += 1
+                page_query = urlencode({
+                    "event": "workflow_dispatch",
+                    "created": created,
+                    "per_page": "100",
+                    "page": str(page),
+                })
+                response = self._request(
+                    "GET",
+                    f"repos/{REPOSITORY}/actions/workflows/{workflow_id}/runs?"
+                    f"{page_query}",
+                )
+                if not isinstance(response, dict) \
+                        or response.get("total_count") != total \
+                        or not isinstance(response.get("workflow_runs"), list):
+                    return None
+                if not response["workflow_runs"]:
+                    return None
+                runs.extend(response["workflow_runs"])
+            if len(runs) != total:
+                return None
+            return knowledge_pipeline.scheduler_slot_has_prior_run(
+                runs, slot, current_run_id,
+            )
+        except Exception:
+            return None
+
+    def persist_scheduler_slot_admission(self, runtime):
+        """Pass an accepted CircleCI admission to the next step in this job."""
+        if not isinstance(runtime, dict) \
+                or runtime.get("event") != "workflow_dispatch" \
+                or runtime.get("scheduler_source") != "circleci" \
+                or runtime.get("actor") != knowledge_pipeline.SCHEDULER_BOT:
+            return False
+        slot = runtime.get("scheduler_slot")
+        run_id = runtime.get("run_id")
+        run_attempt = runtime.get("run_attempt")
+        if runtime.get("scheduler_slot_valid") is not True \
+                or runtime.get("triggering_actor") != knowledge_pipeline.SCHEDULER_BOT \
+                or type(run_id) is not int or run_id <= 0 \
+                or type(run_attempt) is not int or run_attempt != 1 \
+                or not isinstance(slot, str) \
+                or re.fullmatch(r"circleci-[0-9]{8}-1847z", slot) is None:
+            raise ValueError("scheduler_slot_admission")
+        github_env = self.env.get("GITHUB_ENV")
+        if not isinstance(github_env, str) or not github_env:
+            raise ValueError("scheduler_slot_admission")
+        with Path(github_env).open("a", encoding="utf-8") as stream:
+            stream.write(
+                "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION="
+                f"{slot}|{run_id}|{run_attempt}\n"
+            )
+        return True
+
+    def runtime_context(self, *, job_name="curate", scheduler_stage=None):
         self._runtime_denial_reason = "RUNTIME_ENVIRONMENT"
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
@@ -1943,8 +2029,40 @@ class GitHubPipelineEndpoint:
         if repository != REPOSITORY or ref != knowledge_pipeline.MASTER_REF \
                 or not isinstance(master_sha, str) or not _GIT_SHA.fullmatch(master_sha) \
                 or event not in {"schedule", "workflow_dispatch"} \
+                or not knowledge_pipeline.scheduler_source_allowed(self.env, event) \
                 or workflow_id is None or run_id is None or run_attempt is None:
             return {}
+        scheduler_slot = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_SLOT")
+        scheduler_source = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER") or "github"
+        if scheduler_stage is None:
+            scheduler_stage = getattr(self, "stage", None)
+        scheduler_slot_in_window = (
+            event == "workflow_dispatch"
+            and scheduler_source == "circleci"
+            and knowledge_pipeline.scheduler_slot_is_current(scheduler_slot, datetime.now(timezone.utc))
+        )
+        expected_admission = (
+            f"{scheduler_slot}|{run_id}|{run_attempt}"
+            if isinstance(scheduler_slot, str) else None
+        )
+        scheduler_slot_handoff_valid = (
+            event == "workflow_dispatch"
+            and scheduler_source == "circleci"
+            and scheduler_stage == "curate"
+            and run_attempt == 1
+            and expected_admission is not None
+            and re.fullmatch(r"circleci-[0-9]{8}-1847z", scheduler_slot) is not None
+            and self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION")
+            == expected_admission
+        )
+        scheduler_slot_valid = (
+            (
+                scheduler_stage == "maintenance"
+                and run_attempt == 1
+                and scheduler_slot_in_window
+            )
+            or scheduler_slot_handoff_valid
+        )
         try:
             self._runtime_denial_reason = "RUNTIME_CHECKOUT"
             if self._local_head() != master_sha:
@@ -1988,6 +2106,20 @@ class GitHubPipelineEndpoint:
                     or not isinstance(triggering_actor, dict) \
                     or not isinstance(triggering_actor.get("login"), str):
                 return {}
+            if actor["login"] == knowledge_pipeline.SCHEDULER_BOT:
+                self._runtime_denial_reason = "RUNTIME_SCHEDULER_SLOT"
+                if scheduler_source != "circleci" \
+                        or triggering_actor["login"] != knowledge_pipeline.SCHEDULER_BOT:
+                    return {}
+                if not scheduler_slot_handoff_valid and (
+                    scheduler_stage != "maintenance"
+                    or run_attempt != 1
+                    or not scheduler_slot_in_window
+                    or self._scheduler_slot_has_prior_run(
+                        scheduler_slot, run_id,
+                    ) is not False
+                ):
+                    return {}
             result = {
                 "repository": repository,
                 "ref": ref,
@@ -1996,6 +2128,9 @@ class GitHubPipelineEndpoint:
                 "actor": actor["login"],
                 "triggering_actor": triggering_actor["login"],
                 "pipeline_mode": self.env.get("KNOWLEDGE_PIPELINE_MODE"),
+                "scheduler_source": scheduler_source,
+                "scheduler_slot": scheduler_slot,
+                "scheduler_slot_valid": scheduler_slot_valid,
                 "workflow_path": ".github/workflows/knowledge-pipeline.yml",
                 "workflow_blob_sha": workflow_blob_sha,
                 "run_id": run_id,
@@ -5188,17 +5323,20 @@ def main(argv=None):
             environment, endpoint.root,
         )
         operation = "runtime"
-        runtime = endpoint.runtime_context()
+        runtime = endpoint.runtime_context(scheduler_stage=args.stage)
         if not isinstance(runtime, dict) or not runtime:
             diagnostic = {"status": "DENIED"}
             reason = getattr(endpoint, "_runtime_denial_reason", None)
             if isinstance(reason, str) and reason in {
                 "RUNTIME_ENVIRONMENT", "RUNTIME_CHECKOUT", "RUNTIME_CONTROL",
                 "RUNTIME_RUN_IDENTITY", "RUNTIME_JOB_IDENTITY", "RUNTIME_ACTOR_IDENTITY",
+                "RUNTIME_SCHEDULER_SLOT",
             }:
                 diagnostic["reason"] = reason
             print(json.dumps(diagnostic, sort_keys=True))
             return 1
+        if args.stage == "maintenance":
+            endpoint.persist_scheduler_slot_admission(runtime)
         operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)
         endpoint.store = store

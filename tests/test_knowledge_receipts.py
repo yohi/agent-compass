@@ -303,6 +303,41 @@ class KnowledgeReceiptTests(unittest.TestCase):
         self.assertEqual(calls[0][1], pointer)
         self.assertEqual(calls[0][2], 1)
 
+    def test_circleci_scheduler_receipt_requires_exact_run_title_window_and_actor(self):
+        endpoint = ReceiptEndpoint()
+        pointer = publish_receipt(self.receipt, endpoint, self.authority)
+        endpoint.attest(self.receipt)
+        run = endpoint.runs[self.receipt["run_id"]]
+        run.update({
+            "event": "workflow_dispatch",
+            "actor": {"login": "agent-compass-scheduler[bot]"},
+            "triggering_actor": {"login": "agent-compass-scheduler[bot]"},
+            "display_title": "Knowledge pipeline [circleci-20261224-1847z]",
+            "created_at": "2026-12-24T18:50:00Z",
+        })
+
+        authenticated = authenticate_receipt(
+            pointer, self.candidate, self.context, endpoint, self.authority,
+        )
+        self.assertEqual(authenticated, self.receipt)
+
+        for field, value in (
+            ("actor", {"login": "attacker"}),
+            ("triggering_actor", {"login": "attacker"}),
+            ("display_title", "Knowledge pipeline [circleci-20261223-1847z]"),
+            ("created_at", "2026-12-24T19:17:00Z"),
+            ("path", ".github/workflows/other.yml"),
+            ("run_attempt", self.receipt["run_attempt"] + 1),
+        ):
+            bad_run = copy.deepcopy(run)
+            bad_run[field] = value
+            endpoint.runs[self.receipt["run_id"]] = bad_run
+            with self.subTest(field=field):
+                with self.assertRaises(ValueError):
+                    authenticate_receipt(
+                        pointer, self.candidate, self.context, endpoint, self.authority,
+                    )
+
     def test_forged_state_adopt(self):
         endpoint = ReceiptEndpoint()
         forged = {
