@@ -104,8 +104,36 @@ class DispatchTests(unittest.TestCase):
     def setUp(self):
         self.calls = []
 
+    def test_common_setup_responses_are_scoped_to_the_expected_repository(self):
+        token_response = self.common_setup_response(
+            "POST", "/app/installations/67890/access_tokens",
+        )
+        repository_response = self.common_setup_response(
+            "GET", "/repos/yohi/agent-compass",
+        )
+
+        self.assertEqual(token_response[0], 201)
+        self.assertEqual(token_response[1]["permissions"], {
+            "actions": "write", "metadata": "read",
+        })
+        self.assertEqual(token_response[1]["repositories"][0]["full_name"],
+                         "yohi/agent-compass")
+        self.assertEqual(repository_response[0], 200)
+        self.assertEqual(repository_response[1]["default_branch"], "master")
+
     def request(self, method, path, token, payload=None):
         self.calls.append((method, path, token, payload))
+        setup_response = self.common_setup_response(method, path)
+        if setup_response is not None:
+            return setup_response
+        if "/actions/workflows/knowledge-pipeline.yml/runs?" in path:
+            return 200, {"total_count": 0, "workflow_runs": []}
+        if method == "POST" and path.endswith("/dispatches"):
+            return 200, {"workflow_run_id": 999, "html_url": "https://example.invalid/run/999"}
+        self.fail(f"unexpected request: {method} {path}")
+
+    @staticmethod
+    def common_setup_response(method, path):
         if path == "/app/installations/67890/access_tokens":
             return 201, {
                 "token": "installation-secret",
@@ -121,11 +149,7 @@ class DispatchTests(unittest.TestCase):
                 "full_name": "yohi/agent-compass",
                 "default_branch": "master",
             }
-        if "/actions/workflows/knowledge-pipeline.yml/runs?" in path:
-            return 200, {"total_count": 0, "workflow_runs": []}
-        if method == "POST" and path.endswith("/dispatches"):
-            return 200, {"workflow_run_id": 999, "html_url": "https://example.invalid/run/999"}
-        self.fail(f"unexpected request: {method} {path}")
+        return None
 
     def test_dispatch_scopes_token_and_sends_only_fixed_workflow_payload_once(self):
         with mock.patch.object(
@@ -164,21 +188,9 @@ class DispatchTests(unittest.TestCase):
 
     def test_prior_same_slot_run_skips_dispatch(self):
         def prior_run_request(method, path, token, payload=None):
-            if path == "/app/installations/67890/access_tokens":
-                return 201, {
-                    "token": "installation-secret",
-                    "permissions": {"actions": "write", "metadata": "read"},
-                    "repositories": [{
-                        "id": 1473339811,
-                        "full_name": "yohi/agent-compass",
-                    }],
-                }
-            if method == "GET" and path == "/repos/yohi/agent-compass":
-                return 200, {
-                    "id": 1473339811,
-                    "full_name": "yohi/agent-compass",
-                    "default_branch": "master",
-                }
+            setup_response = self.common_setup_response(method, path)
+            if setup_response is not None:
+                return setup_response
             if "/actions/workflows/knowledge-pipeline.yml/runs?" in path:
                 return 200, {
                     "total_count": 1,
@@ -195,21 +207,9 @@ class DispatchTests(unittest.TestCase):
 
     def test_ambiguous_dispatch_is_not_retried_and_does_not_log_credentials(self):
         def ambiguous_request(method, path, token, payload=None):
-            if path == "/app/installations/67890/access_tokens":
-                return 201, {
-                    "token": "installation-secret",
-                    "permissions": {"actions": "write", "metadata": "read"},
-                    "repositories": [{
-                        "id": 1473339811,
-                        "full_name": "yohi/agent-compass",
-                    }],
-                }
-            if method == "GET" and path == "/repos/yohi/agent-compass":
-                return 200, {
-                    "id": 1473339811,
-                    "full_name": "yohi/agent-compass",
-                    "default_branch": "master",
-                }
+            setup_response = self.common_setup_response(method, path)
+            if setup_response is not None:
+                return setup_response
             if "/actions/workflows/knowledge-pipeline.yml/runs?" in path:
                 return 200, {"total_count": 0, "workflow_runs": []}
             if method == "POST" and path.endswith("/dispatches"):
