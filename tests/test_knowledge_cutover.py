@@ -133,6 +133,12 @@ class KnowledgeCutoverTests(unittest.TestCase):
             [own, prior], slot, 55,
         ))
         with self.assertRaises(ValueError):
+            knowledge_pipeline.scheduler_slot_has_prior_run(
+                [{"id": 55, "display_title": "Knowledge pipeline [another-slot]"}],
+                slot,
+                55,
+            )
+        with self.assertRaises(ValueError):
             knowledge_pipeline.scheduler_slot_has_prior_run([{}], slot, 55)
 
     def test_circleci_autonomous_mutation_requires_exact_scheduler_runtime(self):

@@ -487,6 +487,8 @@ def scheduler_slot_has_prior_run(runs, slot, current_run_id):
                 or not isinstance(run.get("display_title"), str):
             raise ValueError("scheduler_history")
         if run["id"] == current_run_id:
+            if run["display_title"] != expected:
+                raise ValueError("scheduler_history")
             current_run_found = True
         elif run["display_title"] == expected:
             prior_run_found = True

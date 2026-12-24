@@ -13,6 +13,7 @@ import tempfile
 from unittest import mock
 import zipfile
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 
 import knowledge_github
 import knowledge_batch
@@ -258,6 +259,33 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
 
+    def test_scheduler_duplicate_history_stops_on_empty_page(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        responses = iter((
+            {
+                "total_count": 1200,
+                "workflow_runs": [
+                    {"id": index + 1, "display_title": "Other run"}
+                    for index in range(100)
+                ],
+            },
+            {"total_count": 1200, "workflow_runs": []},
+        ))
+        requests = []
+
+        def request(method, path):
+            requests.append((method, path))
+            return next(responses)
+
+        endpoint._request = request
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
+        self.assertEqual(len(requests), 2)
+
     def test_scheduler_duplicate_history_includes_pre_slot_runs_and_current_run(self):
         endpoint = knowledge_github.GitHubPipelineEndpoint(
             api=RecordingAPI({}),
@@ -285,7 +313,11 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertTrue(endpoint._scheduler_slot_has_prior_run(slot, 89))
         self.assertEqual(len(requests), 1)
-        self.assertNotIn("created=", requests[0])
+        query = parse_qs(urlsplit(requests[0]).query)
+        self.assertEqual(
+            query["created"],
+            ["2026-12-23T00:00:00Z..2026-12-25T00:00:00Z"],
+        )
 
     def test_scheduler_duplicate_history_fails_closed_when_current_run_is_missing(self):
         endpoint = knowledge_github.GitHubPipelineEndpoint(

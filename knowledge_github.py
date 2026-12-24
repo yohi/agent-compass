@@ -1931,10 +1931,19 @@ class GitHubPipelineEndpoint:
 
     def _scheduler_slot_has_prior_run(self, slot, current_run_id):
         try:
-            # A created-time filter could hide an early same-slot dispatch.
+            day = datetime.strptime(slot[9:17], "%Y%m%d").date()
+            slot_day = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+            created_start = slot_day - knowledge_pipeline.timedelta(days=1)
+            created_end = slot_day + knowledge_pipeline.timedelta(days=1)
+            created = (
+                created_start.isoformat().replace("+00:00", "Z")
+                + ".."
+                + created_end.isoformat().replace("+00:00", "Z")
+            )
             workflow_id = self.env["KNOWLEDGE_PIPELINE_WORKFLOW_ID"]
             query = urlencode({
                 "event": "workflow_dispatch",
+                "created": created,
                 "per_page": "100",
                 "page": "1",
             })
@@ -1948,11 +1957,14 @@ class GitHubPipelineEndpoint:
                 return None
             runs = list(response["workflow_runs"])
             total = response["total_count"]
+            if total > 0 and not runs:
+                return None
             page = 1
             while len(runs) < total and page < 100:
                 page += 1
                 page_query = urlencode({
                     "event": "workflow_dispatch",
+                    "created": created,
                     "per_page": "100",
                     "page": str(page),
                 })
@@ -1964,6 +1976,8 @@ class GitHubPipelineEndpoint:
                 if not isinstance(response, dict) \
                         or response.get("total_count") != total \
                         or not isinstance(response.get("workflow_runs"), list):
+                    return None
+                if not response["workflow_runs"]:
                     return None
                 runs.extend(response["workflow_runs"])
             if len(runs) != total:
