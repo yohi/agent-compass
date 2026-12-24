@@ -1,0 +1,21 @@
+version: 2.1
+
+jobs:
+  dispatch_knowledge_pipeline:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    environment:
+      CIRCLECI_TRIGGER_TYPE: << pipeline.trigger.type >>
+      CIRCLECI_GIT_BRANCH: << pipeline.git.branch >>
+    steps:
+      - checkout
+      - run:
+          name: Dispatch the fixed Knowledge Pipeline slot
+          command: python3 scripts/circleci_knowledge_dispatch.py
+
+workflows:
+  knowledge_scheduler:
+    when: pipeline.trigger.type == "schedule" and pipeline.git.branch == "master"
+    jobs:
+      - dispatch_knowledge_pipeline

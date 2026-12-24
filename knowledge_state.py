@@ -4,7 +4,7 @@ The Git adapter is deliberately data-only. It never creates or initializes a
 branch; callers must supply an existing ref and an API adapter.
 """
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -1899,6 +1899,28 @@ def _expected_attestation(receipt, comment_id):
     )
 
 
+def _authenticated_scheduler_run_title(run):
+    title = run.get("display_title")
+    created_at = run.get("created_at")
+    match = re.fullmatch(
+        r"Knowledge pipeline \[circleci-([0-9]{8})-1847z\]",
+        title if isinstance(title, str) else "",
+    )
+    if match is None or not isinstance(created_at, str):
+        return False
+    try:
+        day = datetime.strptime(match.group(1), "%Y%m%d").date()
+        created = datetime.fromisoformat(created_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if created.tzinfo is None:
+        return False
+    start = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).replace(
+        hour=18, minute=47,
+    )
+    return start <= created.astimezone(timezone.utc) < start + timedelta(minutes=30)
+
+
 def _authenticate_run(receipt, comment_id, endpoint, authority):
     try:
         run = endpoint.get_run(receipt["run_id"])
@@ -1921,11 +1943,24 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(isinstance(run.get("event"), str)
              and run["event"] in {"schedule", "workflow_dispatch"}, "receipt_run_event")
     owner = authority["owner_login"]
-    _require(isinstance(run.get("actor"), dict) and run["actor"].get("login") == owner
-             and isinstance(run.get("triggering_actor"), dict)
-             and run["triggering_actor"].get("login") == owner, "receipt_run_actor")
+    actor = run.get("actor")
+    triggering_actor = run.get("triggering_actor")
+    owner_run = (
+        isinstance(actor, dict) and actor.get("login") == owner
+        and isinstance(triggering_actor, dict)
+        and triggering_actor.get("login") == owner
+    )
+    scheduler_run = (
+        run.get("event") == "workflow_dispatch"
+        and isinstance(actor, dict)
+        and actor.get("login") == "knowledge-scheduler[bot]"
+        and isinstance(triggering_actor, dict)
+        and triggering_actor.get("login") == "knowledge-scheduler[bot]"
+        and _authenticated_scheduler_run_title(run)
+    )
+    _require(owner_run or scheduler_run, "receipt_run_actor")
     _require(run.get("run_attempt") == receipt["run_attempt"]
-             and type(run.get("run_attempt")) is int, "receipt_run_attempt")
+              and type(run.get("run_attempt")) is int, "receipt_run_attempt")
     _require(isinstance(jobs_page, dict) and isinstance(jobs, list)
              and type(jobs_page.get("total_count")) is int
              and jobs_page["total_count"] == len(jobs),

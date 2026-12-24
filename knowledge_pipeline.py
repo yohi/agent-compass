@@ -6,7 +6,7 @@ Owner-authorized operation.
 """
 import base64
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -22,6 +22,7 @@ from knowledge_types import canonical, revision_digest, validate_candidate
 
 REPOSITORY = "yohi/agent-compass"
 MASTER_REF = "refs/heads/master"
+SCHEDULER_BOT = "knowledge-scheduler[bot]"
 CONTROL_PATH = "registry/knowledge-control.json"
 WRITER_GROUP = "agent-compass-knowledge-writer"
 WRITER_GROUPS = (
@@ -441,6 +442,65 @@ def _trusted_runtime(runtime):
     )
 
 
+def scheduler_source_allowed(env, event):
+    """Fail closed on an unknown scheduler and bind each source to its event."""
+    if not isinstance(env, dict):
+        return False
+    source = env.get("KNOWLEDGE_PIPELINE_SCHEDULER")
+    if source in {None, ""}:
+        source = "github"
+    if event == "workflow_dispatch":
+        # Owner dispatch remains available independently of unattended source.
+        return True
+    if source == "github":
+        return event == "schedule"
+    if source == "circleci":
+        return False
+    return False
+
+
+def scheduler_slot_is_current(slot, now):
+    if not isinstance(slot, str) or re.fullmatch(r"circleci-[0-9]{8}-1847z", slot) is None:
+        return False
+    if not isinstance(now, datetime) or now.tzinfo is None \
+            or now.utcoffset() != timezone.utc.utcoffset(now):
+        return False
+    try:
+        day = datetime.strptime(slot[9:17], "%Y%m%d").date()
+    except ValueError:
+        return False
+    scheduled = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).replace(
+        hour=18, minute=47,
+    )
+    current = now.astimezone(timezone.utc)
+    return scheduled <= current < scheduled + timedelta(minutes=30)
+
+
+def scheduler_slot_has_prior_run(runs, slot, current_run_id):
+    if not isinstance(runs, list) or type(current_run_id) is not int or current_run_id <= 0:
+        raise ValueError("scheduler_history")
+    expected = f"Knowledge pipeline [{slot}]"
+    for run in runs:
+        if not isinstance(run, dict) or type(run.get("id")) is not int \
+                or not isinstance(run.get("display_title"), str):
+            raise ValueError("scheduler_history")
+        if run["id"] != current_run_id and run["display_title"] == expected:
+            return True
+    return False
+
+
+def _circleci_scheduler_runtime(runtime):
+    return (
+        runtime.get("scheduler_source") == "circleci"
+        and runtime.get("actor") == SCHEDULER_BOT
+        and runtime.get("triggering_actor") == SCHEDULER_BOT
+        and runtime.get("mode") == "autonomous"
+        and runtime.get("scheduler_slot_valid") is True
+        and isinstance(runtime.get("scheduler_slot"), str)
+        and re.fullmatch(r"circleci-[0-9]{8}-1847z", runtime["scheduler_slot"])
+    )
+
+
 def _pipeline_mode_allowed(control, runtime):
     mode = runtime.get("mode")
     if mode == "offline":
@@ -452,7 +512,9 @@ def _pipeline_mode_allowed(control, runtime):
         == ("pipeline", mode)
         and (
             runtime.get("event") == "schedule"
-            or runtime.get("event") == "workflow_dispatch" and _owner_runtime(runtime)
+            and runtime.get("scheduler_source", "github") == "github"
+            or runtime.get("event") == "workflow_dispatch"
+            and (_owner_runtime(runtime) or _circleci_scheduler_runtime(runtime))
         )
     )
 

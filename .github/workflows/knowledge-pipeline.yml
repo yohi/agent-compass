@@ -1,4 +1,5 @@
 name: Knowledge pipeline
+run-name: Knowledge pipeline [${{ inputs.scheduler_slot || 'manual-or-github' }}]
 
 on:
   schedule:
@@ -16,6 +17,10 @@ on:
           - reconcile-operational
           - recover-semantic
         default: offline
+      scheduler_slot:
+        description: "Deterministic CircleCI UTC scheduler slot; ignored for Owner runs"
+        required: false
+        type: string
       reservation_id:
         description: "Exact charged reservation SHA-256 for stopped Owner reconciliation only"
         required: false
@@ -82,8 +87,17 @@ jobs:
       github.ref == 'refs/heads/master' &&
       (
         (github.event_name == 'schedule' &&
+          (vars.KNOWLEDGE_PIPELINE_SCHEDULER == '' ||
+           vars.KNOWLEDGE_PIPELINE_SCHEDULER == 'github') &&
           (vars.KNOWLEDGE_PIPELINE_MODE == 'assisted' ||
            vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous')) ||
+        (github.event_name == 'workflow_dispatch' &&
+          vars.KNOWLEDGE_PIPELINE_SCHEDULER == 'circleci' &&
+          github.actor == 'knowledge-scheduler[bot]' &&
+          github.triggering_actor == 'knowledge-scheduler[bot]' &&
+          inputs.mode == 'autonomous' &&
+          inputs.scheduler_slot != '')
+        ||
         (github.event_name == 'workflow_dispatch' &&
           github.actor == github.repository_owner &&
           github.triggering_actor == github.repository_owner &&
@@ -95,6 +109,7 @@ jobs:
     env:
       KNOWLEDGE_CURATOR_DAILY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_DAILY_LIMIT }}
       KNOWLEDGE_CURATOR_MONTHLY_LIMIT: ${{ vars.KNOWLEDGE_CURATOR_MONTHLY_LIMIT }}
+      KNOWLEDGE_PIPELINE_SCHEDULER: ${{ vars.KNOWLEDGE_PIPELINE_SCHEDULER }}
     concurrency:
       group: agent-compass-knowledge-writer
       cancel-in-progress: false
@@ -124,6 +139,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
+          KNOWLEDGE_PIPELINE_SCHEDULER_SLOT: ${{ inputs.scheduler_slot }}
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
           KNOWLEDGE_ATTESTATION_STEP: Maintain and attest evidence
@@ -152,6 +168,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           KNOWLEDGE_PIPELINE_MODE: ${{ vars.KNOWLEDGE_PIPELINE_MODE }}
+          KNOWLEDGE_PIPELINE_SCHEDULER_SLOT: ${{ inputs.scheduler_slot }}
           KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
           KNOWLEDGE_RECEIPT_ISSUE_NUMBER: ${{ vars.KNOWLEDGE_RECEIPT_ISSUE_NUMBER }}
           KNOWLEDGE_ATTESTATION_STEP: Curate and attest decision

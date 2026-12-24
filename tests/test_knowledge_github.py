@@ -222,6 +222,58 @@ def _dispatch_pages_fixture(dispatch_response):
 
 
 class GitHubPipelineEndpointTests(unittest.TestCase):
+    def test_scheduler_duplicate_history_is_fail_closed_and_ignores_owner_path(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 88, "display_title": f"Knowledge pipeline [{slot}]"},
+                {"id": 89, "display_title": f"Knowledge pipeline [{slot}]"},
+            ],
+        }
+
+        self.assertTrue(endpoint._scheduler_slot_has_prior_run(slot, 89))
+        endpoint._request = lambda *_args: {"total_count": 1, "workflow_runs": []}
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 89))
+
+    def test_scheduler_duplicate_history_rejects_changing_pagination_totals(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        responses = iter((
+            {"total_count": 101, "workflow_runs": [
+                {"id": index + 1, "display_title": "Other run"} for index in range(100)
+            ]},
+            {"total_count": 102, "workflow_runs": [
+                {"id": 101, "display_title": "Other run"},
+            ]},
+        ))
+        endpoint._request = lambda *_args: next(responses)
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
+
+    def test_first_scheduler_slot_proceeds_without_blocking_manual_runtime(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 1,
+            "workflow_runs": [{
+                "id": 89,
+                "display_title": f"Knowledge pipeline [{slot}]",
+            }],
+        }
+
+        self.assertFalse(endpoint._scheduler_slot_has_prior_run(slot, 89))
+
     def test_candidate_cap_selects_dependency_closed_components_and_keeps_unrelated_work(self):
         parent = make_candidate(candidate_id="b" * 64)
         child = make_candidate(
@@ -1477,6 +1529,62 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertEqual(runtime, {})
         self.assertEqual(api.calls, [])
+
+    def test_owner_manual_runtime_remains_available_after_circleci_source_selection(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={
+                "GITHUB_REPOSITORY": "yohi/agent-compass",
+                "GITHUB_REF": "refs/heads/master",
+                "GITHUB_SHA": "a" * 40,
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_RUN_ID": "101",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_ACTOR": "yohi",
+                "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+                "KNOWLEDGE_PIPELINE_MODE": "autonomous",
+                "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "44",
+            },
+        )
+        endpoint._local_head = mock.Mock(return_value="a" * 40)
+        endpoint._git_output = mock.Mock(return_value="")
+        endpoint._git_blob = mock.Mock(return_value="c" * 40)
+        endpoint.get_run = mock.Mock(return_value={
+            "workflow_id": 44,
+            "path": ".github/workflows/knowledge-pipeline.yml",
+            "head_branch": "master",
+            "head_sha": "a" * 40,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "in_progress",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+            "actor": {"login": "yohi"},
+            "triggering_actor": {"login": "yohi"},
+        })
+        endpoint.get_attempt_jobs = mock.Mock(return_value={
+            "jobs": [{"id": 303, "name": "curate", "status": "in_progress"}],
+            "total_count": 1,
+        })
+        endpoint._scheduler_slot_has_prior_run = mock.Mock(return_value=False)
+        control = {
+            "master_sha": "a" * 40,
+            "epoch": 3,
+            "writer_authority": "pipeline",
+            "pipeline_mode": "autonomous",
+        }
+
+        with mock.patch.object(
+            knowledge_github.knowledge_pipeline, "load_live_control",
+            return_value=control,
+        ):
+            runtime = endpoint.runtime_context()
+
+        self.assertEqual(runtime.get("actor"), "yohi")
+        self.assertIsNone(runtime.get("scheduler_slot"))
+        self.assertEqual(runtime.get("scheduler_source"), "circleci")
+        self.assertFalse(runtime.get("scheduler_slot_valid"))
+        self.assertFalse(endpoint._scheduler_slot_has_prior_run.called)
 
     def test_semantic_recovery_runtime_requires_exact_running_job_and_readable_evidence(self):
         endpoint_type = self.require_endpoint()
