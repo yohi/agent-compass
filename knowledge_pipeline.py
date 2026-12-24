@@ -12,6 +12,7 @@ import json
 import os
 import re
 import subprocess
+from collections.abc import Mapping
 
 import knowledge_batch
 import knowledge_domains
@@ -444,7 +445,7 @@ def _trusted_runtime(runtime):
 
 def scheduler_source_allowed(env, event):
     """Fail closed on an unknown scheduler and bind each source to its event."""
-    if not isinstance(env, dict):
+    if not isinstance(env, Mapping):
         return False
     source = env.get("KNOWLEDGE_PIPELINE_SCHEDULER")
     if source in {None, ""}:

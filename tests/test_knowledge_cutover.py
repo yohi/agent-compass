@@ -89,6 +89,15 @@ class ControlEndpoint:
 
 
 class KnowledgeCutoverTests(unittest.TestCase):
+    def test_scheduler_source_selection_accepts_os_environ_mapping(self):
+        with patch.dict(os.environ, {"KNOWLEDGE_PIPELINE_SCHEDULER": "github"}):
+            self.assertTrue(knowledge_pipeline.scheduler_source_allowed(
+                os.environ, "schedule",
+            ))
+            self.assertTrue(knowledge_pipeline.scheduler_source_allowed(
+                os.environ, "workflow_dispatch",
+            ))
+
     def test_scheduler_source_selection_is_explicit_and_event_bound(self):
         source_allowed = knowledge_pipeline.scheduler_source_allowed
         cases = (
