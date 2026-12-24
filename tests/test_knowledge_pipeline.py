@@ -3648,6 +3648,84 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(endpoint.merge_calls, 0)
         self.assertEqual(endpoint.dispatch_calls, 0)
 
+    def test_autonomous_circleci_retirement_requires_exact_owner_approval(self):
+        _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
+        endpoint.control = control_snapshot(mode="autonomous")
+        endpoint.runtime.update({
+            "pipeline_mode": "autonomous", "run_id": 301, "job_id": 302,
+        })
+        endpoint.validation_authority = Mock(return_value=None)
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        first = knowledge_pipeline.run(
+            "autonomous", store, {}, endpoint, Clock(), stage="curate",
+        )
+        self.assertEqual(first["status"], "VALIDATION_HELD", first)
+        batch_id = first["batch_id"]
+        row = copy.deepcopy(store.load()[1]["batches"][batch_id])
+        endpoint.control["commit_sha"] = endpoint.current_master = "c" * 40
+        endpoint.runtime.update({
+            "master_sha": "c" * 40,
+            "run_id": 401,
+            "job_id": 402,
+            "event": "workflow_dispatch",
+            "actor": knowledge_pipeline.SCHEDULER_BOT,
+            "triggering_actor": knowledge_pipeline.SCHEDULER_BOT,
+            "scheduler_source": "circleci",
+            "scheduler_slot": "circleci-20261224-1847z",
+            "scheduler_slot_valid": True,
+        })
+        endpoint.snapshot["context"]["master_sha"] = "c" * 40
+        proof = {
+            "master_sha": "c" * 40,
+            "pr_number": row["pr_number"],
+            "head": row["head"],
+            "reason": "owner_closed_unmerged_branch_deleted",
+        }
+        endpoint.closed_unmerged_batch = Mock(return_value=proof)
+        endpoint.owner_retirement_approval = Mock(return_value=None)
+
+        result = knowledge_pipeline.run(
+            "autonomous", store, {}, endpoint, Clock(), stage="maintenance",
+        )
+
+        self.assertEqual(result["batch_retirements"][0]["status"], "HOLD")
+        self.assertEqual(store.load()[1]["batches"][batch_id], row)
+
+        endpoint.owner_retirement_approval.reset_mock()
+        endpoint.runtime.update({
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "scheduler_slot_valid": False,
+        })
+        manual = knowledge_pipeline.run(
+            "autonomous", store, {}, endpoint, Clock(), stage="maintenance",
+        )
+        self.assertNotIn("batch_retirements", manual)
+        endpoint.owner_retirement_approval.assert_not_called()
+        self.assertEqual(store.load()[1]["batches"][batch_id], row)
+
+        endpoint.runtime.update({
+            "actor": knowledge_pipeline.SCHEDULER_BOT,
+            "triggering_actor": knowledge_pipeline.SCHEDULER_BOT,
+            "scheduler_slot_valid": True,
+        })
+        digest = hashlib.sha256(
+            knowledge_state.retirement_approval_text(row, "c" * 40).encode(),
+        ).hexdigest()
+        endpoint.owner_retirement_approval.return_value = {
+            "comment_id": 29, "sha256": digest,
+        }
+        result = knowledge_pipeline.run(
+            "autonomous", store, {}, endpoint, Clock(), stage="maintenance",
+        )
+
+        self.assertEqual(result["batch_retirements"], [{
+            "status": "RETIRED", "batch_id": batch_id,
+        }])
+        retired = store.load()[1]["batches"][batch_id]
+        self.assertEqual(retired["status"], "RETIRED")
+        self.assertEqual(retired["retirement"]["approval_sha256"], digest)
+
     def test_retirement_denied_without_exact_closed_unmerged_proof(self):
         _candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()
         endpoint.runtime.update({"run_id": 301, "job_id": 302})

@@ -485,9 +485,11 @@ abandonment. Owner intervention remains necessary for an open stale PR or
 unknown proof; unrelated safe scheduled work may continue. REPLAN /
 REASSESS_REQUIRED is not a substitute for abandonment evidence.
 Assisted mode still requires the explicit manual dispatch. A separately
-enabled autonomous schedule may retire an already closed, branch-deleted
-maintenance-only PREPARED batch only with an exact Owner comment on that PR.
-Autonomous manual dispatch does not authorize retirement.
+enabled autonomous GitHub schedule or authenticated CircleCI slot may retire
+an already closed, branch-deleted maintenance-only PREPARED batch only with
+an exact Owner comment on that PR. CircleCI uses the same exact approval
+contract; its dispatch event does not reduce that requirement. Autonomous
+manual dispatch does not authorize retirement.
 The approval body is the exact output of
 `knowledge_state.retirement_approval_text(batch, current_master_sha)`, binding
 schema, kind, batch ID, old base/head, PR number, current master and epoch.

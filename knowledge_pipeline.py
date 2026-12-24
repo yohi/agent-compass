@@ -2461,11 +2461,17 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 return _summary("STATE_UNAVAILABLE",
                                 assisted_reconciliations=assisted_reconciliations)
 
-    # Assisted retains explicit Owner dispatch. A separately enabled
-    # autonomous schedule requires an independent exact Owner comment.
+    # Assisted retains explicit Owner dispatch. Autonomous GitHub schedules
+    # and authenticated CircleCI slots require an exact Owner comment.
     # Workflow actor/triggering_actor alone is never abandonment approval.
     retired_batches = []
-    scheduled_retirement = mode == "autonomous" and runtime.get("event") == "schedule"
+    scheduled_retirement = mode == "autonomous" and (
+        (
+            runtime.get("event") == "schedule"
+            and runtime.get("scheduler_source", "github") == "github"
+        )
+        or _circleci_scheduler_runtime(runtime)
+    )
     manual_retirement = (mode == "assisted" and runtime.get("event") == "workflow_dispatch"
                          and _owner_runtime(runtime))
     if stage == "maintenance" and state is not None and (manual_retirement or scheduled_retirement):

@@ -1988,7 +1988,34 @@ class GitHubPipelineEndpoint:
         except Exception:
             return None
 
-    def runtime_context(self, *, job_name="curate"):
+    def persist_scheduler_slot_admission(self, runtime):
+        """Pass an accepted CircleCI admission to the next step in this job."""
+        if not isinstance(runtime, dict) \
+                or runtime.get("event") != "workflow_dispatch" \
+                or runtime.get("scheduler_source") != "circleci" \
+                or runtime.get("actor") != knowledge_pipeline.SCHEDULER_BOT:
+            return False
+        slot = runtime.get("scheduler_slot")
+        run_id = runtime.get("run_id")
+        run_attempt = runtime.get("run_attempt")
+        if runtime.get("scheduler_slot_valid") is not True \
+                or runtime.get("triggering_actor") != knowledge_pipeline.SCHEDULER_BOT \
+                or type(run_id) is not int or run_id <= 0 \
+                or type(run_attempt) is not int or run_attempt != 1 \
+                or not isinstance(slot, str) \
+                or re.fullmatch(r"circleci-[0-9]{8}-1847z", slot) is None:
+            raise ValueError("scheduler_slot_admission")
+        github_env = self.env.get("GITHUB_ENV")
+        if not isinstance(github_env, str) or not github_env:
+            raise ValueError("scheduler_slot_admission")
+        with Path(github_env).open("a", encoding="utf-8") as stream:
+            stream.write(
+                "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION="
+                f"{slot}|{run_id}|{run_attempt}\n"
+            )
+        return True
+
+    def runtime_context(self, *, job_name="curate", scheduler_stage=None):
         self._runtime_denial_reason = "RUNTIME_ENVIRONMENT"
         repository = self.env.get("GITHUB_REPOSITORY")
         ref = self.env.get("GITHUB_REF")
@@ -2007,10 +2034,32 @@ class GitHubPipelineEndpoint:
             return {}
         scheduler_slot = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_SLOT")
         scheduler_source = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER") or "github"
-        scheduler_slot_valid = (
+        scheduler_slot_in_window = (
             event == "workflow_dispatch"
             and scheduler_source == "circleci"
             and knowledge_pipeline.scheduler_slot_is_current(scheduler_slot, datetime.now(timezone.utc))
+        )
+        expected_admission = (
+            f"{scheduler_slot}|{run_id}|{run_attempt}"
+            if isinstance(scheduler_slot, str) else None
+        )
+        scheduler_slot_handoff_valid = (
+            event == "workflow_dispatch"
+            and scheduler_source == "circleci"
+            and scheduler_stage == "curate"
+            and run_attempt == 1
+            and expected_admission is not None
+            and re.fullmatch(r"circleci-[0-9]{8}-1847z", scheduler_slot) is not None
+            and self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION")
+            == expected_admission
+        )
+        scheduler_slot_valid = (
+            (
+                scheduler_stage == "maintenance"
+                and run_attempt == 1
+                and scheduler_slot_in_window
+            )
+            or scheduler_slot_handoff_valid
         )
         try:
             self._runtime_denial_reason = "RUNTIME_CHECKOUT"
@@ -2055,11 +2104,19 @@ class GitHubPipelineEndpoint:
                     or not isinstance(triggering_actor, dict) \
                     or not isinstance(triggering_actor.get("login"), str):
                 return {}
-            if scheduler_source == "circleci" \
-                    and actor["login"] == knowledge_pipeline.SCHEDULER_BOT:
+            if actor["login"] == knowledge_pipeline.SCHEDULER_BOT:
                 self._runtime_denial_reason = "RUNTIME_SCHEDULER_SLOT"
-                if not scheduler_slot_valid \
-                        or self._scheduler_slot_has_prior_run(scheduler_slot, run_id) is not False:
+                if scheduler_source != "circleci" \
+                        or triggering_actor["login"] != knowledge_pipeline.SCHEDULER_BOT:
+                    return {}
+                if not scheduler_slot_handoff_valid and (
+                    scheduler_stage != "maintenance"
+                    or run_attempt != 1
+                    or not scheduler_slot_in_window
+                    or self._scheduler_slot_has_prior_run(
+                        scheduler_slot, run_id,
+                    ) is not False
+                ):
                     return {}
             result = {
                 "repository": repository,
@@ -5264,7 +5321,7 @@ def main(argv=None):
             environment, endpoint.root,
         )
         operation = "runtime"
-        runtime = endpoint.runtime_context()
+        runtime = endpoint.runtime_context(scheduler_stage=args.stage)
         if not isinstance(runtime, dict) or not runtime:
             diagnostic = {"status": "DENIED"}
             reason = getattr(endpoint, "_runtime_denial_reason", None)
@@ -5275,6 +5332,8 @@ def main(argv=None):
                 diagnostic["reason"] = reason
             print(json.dumps(diagnostic, sort_keys=True))
             return 1
+        if args.stage == "maintenance":
+            endpoint.persist_scheduler_slot_admission(runtime)
         operation = "state_backend"
         store = knowledge_state.GitStateBackend(endpoint)
         endpoint.store = store

@@ -206,6 +206,8 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(result["outcome"], "SKIP_PRIOR_SLOT")
 
     def test_ambiguous_dispatch_is_not_retried_and_does_not_log_credentials(self):
+        dispatch_posts = []
+
         def ambiguous_request(method, path, token, payload=None):
             setup_response = self.common_setup_response(method, path)
             if setup_response is not None:
@@ -213,6 +215,7 @@ class DispatchTests(unittest.TestCase):
             if "/actions/workflows/knowledge-pipeline.yml/runs?" in path:
                 return 200, {"total_count": 0, "workflow_runs": []}
             if method == "POST" and path.endswith("/dispatches"):
+                dispatch_posts.append((method, path))
                 raise TimeoutError("ambiguous timeout")
             self.fail(f"unexpected request: {method} {path}")
 
@@ -227,6 +230,11 @@ class DispatchTests(unittest.TestCase):
             result = dispatch.dispatch(BASE_ENV, now=NOW, request=ambiguous_request)
 
         self.assertEqual(result["outcome"], "UNKNOWN")
+        self.assertEqual(dispatch_posts, [(
+            "POST",
+            "/repos/yohi/agent-compass/actions/workflows/"
+            "knowledge-pipeline.yml/dispatches",
+        )])
         self.assertEqual(output.getvalue().count("dispatch"), 1)
         self.assertNotIn("installation-secret", output.getvalue())
         self.assertNotIn("fake-private-key", output.getvalue())
