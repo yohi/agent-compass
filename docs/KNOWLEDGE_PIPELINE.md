@@ -415,7 +415,10 @@ Only the repository Owner may perform a separately approved cutover:
    second schedule, branch, manual pipeline trigger, or alternate workflow.
 5. **Store credentials securely.** Add `GITHUB_APP_ID`,
    `GITHUB_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` to the CircleCI
-   project environment or an appropriately restricted context available only
+   project environment. Alternatively, use an appropriately restricted
+   context only after adding its `context:` entry to the
+   `dispatch_knowledge_pipeline` job invocation in `.circleci/config.yml`;
+   the checked-in config does not currently attach a context. Restrict access
    to this job. Preserve the private key as a secret, never place it in the
    repository/config, and do not print it during validation. Confirm App and
    installation IDs against GitHub before enabling the schedule.

@@ -1931,20 +1931,10 @@ class GitHubPipelineEndpoint:
 
     def _scheduler_slot_has_prior_run(self, slot, current_run_id):
         try:
-            day = datetime.strptime(slot[9:17], "%Y%m%d").date()
-            start = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).replace(
-                hour=18, minute=47,
-            )
-            end = start + knowledge_pipeline.timedelta(minutes=30)
-            created = (
-                start.isoformat().replace("+00:00", "Z")
-                + ".."
-                + end.isoformat().replace("+00:00", "Z")
-            )
+            # A created-time filter could hide an early same-slot dispatch.
             workflow_id = self.env["KNOWLEDGE_PIPELINE_WORKFLOW_ID"]
             query = urlencode({
                 "event": "workflow_dispatch",
-                "created": created,
                 "per_page": "100",
                 "page": "1",
             })
@@ -1963,7 +1953,6 @@ class GitHubPipelineEndpoint:
                 page += 1
                 page_query = urlencode({
                     "event": "workflow_dispatch",
-                    "created": created,
                     "per_page": "100",
                     "page": str(page),
                 })

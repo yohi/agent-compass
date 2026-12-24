@@ -258,6 +258,48 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 999))
 
+    def test_scheduler_duplicate_history_includes_pre_slot_runs_and_current_run(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        requests = []
+        endpoint._request = lambda _method, path: (
+            requests.append(path) or {
+                "total_count": 2,
+                "workflow_runs": [
+                    {
+                        "id": 88,
+                        "display_title": f"Knowledge pipeline [{slot}]",
+                        "created_at": "2026-12-24T18:46:59Z",
+                    },
+                    {
+                        "id": 89,
+                        "display_title": f"Knowledge pipeline [{slot}]",
+                        "created_at": "2026-12-24T18:50:00Z",
+                    },
+                ],
+            }
+        )
+
+        self.assertTrue(endpoint._scheduler_slot_has_prior_run(slot, 89))
+        self.assertEqual(len(requests), 1)
+        self.assertNotIn("created=", requests[0])
+
+    def test_scheduler_duplicate_history_fails_closed_when_current_run_is_missing(self):
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}),
+            env={"KNOWLEDGE_PIPELINE_WORKFLOW_ID": "501"},
+        )
+        slot = "circleci-20261224-1847z"
+        endpoint._request = lambda *_args: {
+            "total_count": 0,
+            "workflow_runs": [],
+        }
+
+        self.assertIsNone(endpoint._scheduler_slot_has_prior_run(slot, 89))
+
     def test_first_scheduler_slot_proceeds_without_blocking_manual_runtime(self):
         endpoint = knowledge_github.GitHubPipelineEndpoint(
             api=RecordingAPI({}),

@@ -147,9 +147,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
             "scheduler_slot_valid": True,
         })
 
-        self.assertTrue(knowledge_pipeline.authorize_mutation(
-            current, current["epoch"], "pipeline", accepted,
-        ))
+        for operation in ("pipeline", "reservation"):
+            with self.subTest(operation=operation):
+                self.assertIs(knowledge_pipeline.authorize_mutation(
+                    current, current["epoch"], operation, accepted,
+                ), True)
         for field, value in (
             ("actor", "attacker"),
             ("triggering_actor", "attacker"),
@@ -161,10 +163,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
             ("scheduler_source", "github"),
         ):
             invalid = {**accepted, field: value}
-            with self.subTest(field=field):
-                self.assertFalse(knowledge_pipeline.authorize_mutation(
-                    current, current["epoch"], "pipeline", invalid,
-                ))
+            for operation in ("pipeline", "reservation"):
+                with self.subTest(field=field, operation=operation):
+                    self.assertIs(knowledge_pipeline.authorize_mutation(
+                        current, current["epoch"], operation, invalid,
+                    ), False)
 
     def test_circleci_scheduler_cannot_authorize_owner_recovery_or_manual_reruns(self):
         scheduler = runtime("autonomous", owner=False)
@@ -1403,6 +1406,11 @@ class KnowledgeCutoverTests(unittest.TestCase):
         self.assertIn("github.repository_owner", text)
         self.assertIn("github.triggering_actor", text)
         self.assertIn("inputs.mode", text)
+        self.assertIn(
+            "inputs.mode == 'autonomous' &&\n"
+            "          vars.KNOWLEDGE_PIPELINE_MODE == 'autonomous' &&",
+            text,
+        )
         self.assertIn("name: Maintain and attest evidence", text)
         self.assertIn("name: Curate and attest decision", text)
         self.assertIn("timeout-minutes: 90", text)

@@ -480,13 +480,19 @@ def scheduler_slot_has_prior_run(runs, slot, current_run_id):
     if not isinstance(runs, list) or type(current_run_id) is not int or current_run_id <= 0:
         raise ValueError("scheduler_history")
     expected = f"Knowledge pipeline [{slot}]"
+    current_run_found = False
+    prior_run_found = False
     for run in runs:
         if not isinstance(run, dict) or type(run.get("id")) is not int \
                 or not isinstance(run.get("display_title"), str):
             raise ValueError("scheduler_history")
-        if run["id"] != current_run_id and run["display_title"] == expected:
-            return True
-    return False
+        if run["id"] == current_run_id:
+            current_run_found = True
+        elif run["display_title"] == expected:
+            prior_run_found = True
+    if not current_run_found:
+        raise ValueError("scheduler_history")
+    return prior_run_found
 
 
 def _circleci_scheduler_runtime(runtime):
@@ -497,7 +503,9 @@ def _circleci_scheduler_runtime(runtime):
         and runtime.get("mode") == "autonomous"
         and runtime.get("scheduler_slot_valid") is True
         and isinstance(runtime.get("scheduler_slot"), str)
-        and re.fullmatch(r"circleci-[0-9]{8}-1847z", runtime["scheduler_slot"])
+        and re.fullmatch(
+            r"circleci-[0-9]{8}-1847z", runtime["scheduler_slot"],
+        ) is not None
     )
 
 
