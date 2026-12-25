@@ -1924,8 +1924,6 @@ def _authenticated_scheduler_run_title(run):
 def _authenticate_run(receipt, comment_id, endpoint, authority):
     try:
         run = endpoint.get_run(receipt["run_id"])
-        jobs_page = endpoint.get_attempt_jobs(receipt["run_id"], receipt["run_attempt"])
-        jobs = jobs_page.get("jobs") if isinstance(jobs_page, dict) else None
     except Exception:
         raise ValueError("receipt_run_unavailable") from None
     _require(isinstance(run, dict), "receipt_run")
@@ -1961,6 +1959,23 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(owner_run or scheduler_run, "receipt_run_actor")
     _require(run.get("run_attempt") == receipt["run_attempt"]
               and type(run.get("run_attempt")) is int, "receipt_run_attempt")
+    # A completed run attempt is immutable evidence. Re-read the run itself
+    # above on every authentication, then let capable adapters reuse its exact
+    # complete jobs/log evidence without sharing it across attempts.
+    if receipt["kind"] == "MAINTENANCE" and run.get("status") == "in_progress":
+        raise ValueError("receipt_run_pending")
+    _require(run.get("status") == "completed", "receipt_run_attempt")
+    try:
+        read_jobs = getattr(endpoint, "get_receipt_attempt_jobs", None)
+        if callable(read_jobs):
+            jobs_page = read_jobs(receipt["run_id"], receipt["run_attempt"], run)
+        else:
+            jobs_page = endpoint.get_attempt_jobs(
+                receipt["run_id"], receipt["run_attempt"],
+            )
+        jobs = jobs_page.get("jobs") if isinstance(jobs_page, dict) else None
+    except Exception:
+        raise ValueError("receipt_run_unavailable") from None
     _require(isinstance(jobs_page, dict) and isinstance(jobs, list)
              and type(jobs_page.get("total_count")) is int
              and jobs_page["total_count"] == len(jobs),
@@ -1977,12 +1992,6 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     matching_steps = [step for step in steps
                       if isinstance(step, dict) and step.get("name") == expected_step]
     _require(len(matching_steps) == 1, "receipt_step")
-    # A successful earlier step in an active run is not a completed-run
-    # attestation. Distinguish this expected deferral from invalid evidence.
-    # No receipt can be authenticated until the original run has completed.
-    if receipt["kind"] == "MAINTENANCE" and run.get("status") == "in_progress":
-        raise ValueError("receipt_run_pending")
-    _require(run.get("status") == "completed", "receipt_run_attempt")
     if receipt["kind"] == "MAINTENANCE" and matching_steps[0].get("conclusion") in {
         "failure", "cancelled", "timed_out",
     }:
@@ -1991,18 +2000,27 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     _require(matching_steps[0].get("conclusion") == "success", "receipt_step")
     try:
         # Reuse the exact jobs page fetched and validated above only within
-        # this authentication. Adapters without this method retain their
-        # original log contract. Every new authentication reads run/jobs anew.
-        scoped_log = getattr(endpoint, "get_receipt_step_log", None)
-        if callable(scoped_log):
-            log = scoped_log(
+        # this identity. Adapters without this method retain their log contract.
+        cached_log = getattr(endpoint, "get_cached_receipt_step_log", None)
+        log = (
+            cached_log(
                 receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
-                expected_step, jobs_page,
+                expected_step,
             )
-        else:
-            log = endpoint.get_step_log(
-                receipt["run_id"], receipt["run_attempt"], receipt["job_id"], expected_step
-            )
+            if callable(cached_log) else None
+        )
+        if log is None:
+            scoped_log = getattr(endpoint, "get_receipt_step_log", None)
+            if callable(scoped_log):
+                log = scoped_log(
+                    receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
+                    expected_step, jobs_page,
+                )
+            else:
+                log = endpoint.get_step_log(
+                    receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
+                    expected_step,
+                )
     except Exception:
         raise ValueError("receipt_log_unavailable") from None
     _require(isinstance(log, str), "receipt_log")
@@ -2014,6 +2032,17 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     expected = _expected_attestation(receipt, comment_id)
     lines = log.splitlines()
     _require(sum(line == expected for line in lines) == 1, "receipt_attestation")
+    cache_jobs = getattr(endpoint, "cache_authenticated_receipt_attempt_jobs", None)
+    if callable(cache_jobs):
+        cache_jobs(
+            receipt["run_id"], receipt["run_attempt"], run, jobs_page,
+        )
+    cache_log = getattr(endpoint, "cache_authenticated_receipt_step_log", None)
+    if callable(cache_log):
+        cache_log(
+            receipt["run_id"], receipt["run_attempt"], receipt["job_id"],
+            expected_step, log, expected,
+        )
 
 
 def _read_bound_receipt(pointer, endpoint, authority):

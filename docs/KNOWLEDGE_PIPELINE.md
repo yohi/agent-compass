@@ -683,16 +683,34 @@ raw headers, tokens or provider data are emitted. The existing manual API
 diagnostic remains useful for the shared primary quota before/after a run;
 its interval delta cannot by itself attribute requests to the pipeline.
 
-The first optimization removes the redundant jobs page read within a single
-receipt authentication. The exact run, attempt, comment, issue, jobs and log
-are still read anew for each authentication; the attestation marker and
-bindings are unchanged. No cache of mutable receipt pages, negative search
-results, live refs, or control is introduced. The deterministic regression
-fixture replays ten identical authentications against the old and new call
-graphs (60 vs 50 adapter attempts, including log reads). This is a synthetic
-baseline, not a live workload reduction claim. Use the first Owner-approved
-normal run after merge to identify remaining high-cost categories before
-choosing further optimizations or a numerical production target.
+Receipt authentication re-reads the comment, issue and current run on every
+authentication. After that fresh run read proves the exact run attempt is
+completed, the adapter may reuse previously authenticated attempt evidence.
+An uncached jobs page remains a per-authentication snapshot until the unique
+expected job and successful step, bounded log slice, and exact Receipt
+attestation marker all pass. Only then are the jobs page and log eligible for
+cache insertion. A failed Receipt cannot poison a later authentication with
+its malformed or non-attesting jobs response, and cannot invalidate evidence
+already authenticated by another Receipt. Both cache keys bind the repository,
+run ID and attempt; the log key also binds job and step. The per-adapter caches
+are bounded to 16 jobs pages / 4 MiB and 8 log slices / 8 MiB. Failed,
+incomplete, malformed or non-attesting reads are never cached. A changed run
+attempt fails against the fresh run read before reuse.
+
+No cache of mutable receipt pages, negative search results, live refs, current
+control, State or quota is introduced. The deterministic regression fixture
+replays ten distinct candidate receipts sharing one completed run attempt:
+the current uncached call graph makes 50 adapter attempts (10 each for
+comment, issue, run, jobs and step log); the optimized graph makes 32 (10 each
+for comment, issue and run, plus one jobs page and one step log), a 36%
+fixture reduction with identical authenticated receipt results. This is a
+single-endpoint mock/fixture comparison, not production evidence or a
+Token-specific rate-limit estimate. The 2026-12-26 production log reports
+`workflow_GET` deferrals but does not attribute the successful calls or
+Token/resource consumption to this receipt path; the historical production
+root cause and end-to-end reduction remain unverified. Use the first normal
+Owner-approved run after merge to compare per-stage categories, Token/resource
+remaining, and functional outcomes before selecting further optimizations.
 
 Known primary exhaustion, secondary-limit evidence or an unclassified
 rate-limit response defers further GitHub effects for the current adapter
