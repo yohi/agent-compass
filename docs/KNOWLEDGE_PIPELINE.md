@@ -685,12 +685,17 @@ its interval delta cannot by itself attribute requests to the pipeline.
 
 Receipt authentication re-reads the comment, issue and current run on every
 authentication. After that fresh run read proves the exact run attempt is
-completed, the adapter may reuse its fully paginated jobs page and a step-log
-slice containing the exact expected attestation marker. Both cache keys bind
-the repository, run ID and attempt; the log key also binds job and step. The
-per-adapter caches are bounded to 16 jobs pages / 4 MiB and 8 log slices /
-8 MiB. Failed, incomplete, malformed or non-attesting reads are never cached.
-A changed run attempt fails against the fresh run read before reuse.
+completed, the adapter may reuse previously authenticated attempt evidence.
+An uncached jobs page remains a per-authentication snapshot until the unique
+expected job and successful step, bounded log slice, and exact Receipt
+attestation marker all pass. Only then are the jobs page and log eligible for
+cache insertion. A failed Receipt cannot poison a later authentication with
+its malformed or non-attesting jobs response, and cannot invalidate evidence
+already authenticated by another Receipt. Both cache keys bind the repository,
+run ID and attempt; the log key also binds job and step. The per-adapter caches
+are bounded to 16 jobs pages / 4 MiB and 8 log slices / 8 MiB. Failed,
+incomplete, malformed or non-attesting reads are never cached. A changed run
+attempt fails against the fresh run read before reuse.
 
 No cache of mutable receipt pages, negative search results, live refs, current
 control, State or quota is introduced. The deterministic regression fixture

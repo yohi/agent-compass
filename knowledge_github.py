@@ -1735,7 +1735,27 @@ class GitHubPipelineEndpoint:
         cached = self._receipt_jobs_cache.get(key)
         if cached is not None:
             return deepcopy(cached)
-        jobs_page = self.get_attempt_jobs(run_id, run_attempt)
+        return self.get_attempt_jobs(run_id, run_attempt)
+
+    def cache_authenticated_receipt_attempt_jobs(
+        self, run_id, run_attempt, run, jobs_page,
+    ):
+        """Retain a complete jobs snapshot only after Receipt authentication."""
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        if not isinstance(run, dict) or run.get("id") != run_id \
+                or run.get("status") != "completed" \
+                or type(run.get("run_attempt")) is not int \
+                or run["run_attempt"] != run_attempt:
+            raise ValueError("github_receipt_attempt")
+        if not isinstance(jobs_page, dict) \
+                or type(jobs_page.get("total_count")) is not int \
+                or not isinstance(jobs_page.get("jobs"), list) \
+                or jobs_page["total_count"] != len(jobs_page["jobs"]):
+            return
+        key = (REPOSITORY, run_id, run_attempt)
+        if key in self._receipt_jobs_cache:
+            return
         size = len(json.dumps(
             jobs_page, ensure_ascii=False, separators=(",", ":"),
         ).encode("utf-8"))
@@ -1751,7 +1771,6 @@ class GitHubPipelineEndpoint:
                 ).encode("utf-8"))
             self._receipt_jobs_cache[key] = deepcopy(jobs_page)
             self._receipt_jobs_cache_bytes += size
-        return jobs_page
 
     @staticmethod
     def _strip_log_timestamp(line):

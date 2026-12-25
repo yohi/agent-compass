@@ -1,4 +1,5 @@
 import base64
+import copy
 from contextlib import redirect_stdout, redirect_stderr
 from datetime import date, datetime, timedelta, timezone
 import io
@@ -1474,6 +1475,174 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(outcomes, receipts * 2)
         self.assertEqual(counts, [50, 32])
 
+    def test_receipt_authentication_failure_does_not_cache_unverified_jobs(self):
+        from test_knowledge_receipts import (
+            attestation_line, authority, context_for, publish_and_attest,
+        )
+
+        fixture = ReceiptEndpoint()
+        candidates = []
+        receipts = []
+        pointers = []
+        for index in range(3):
+            candidate = {**receipt_candidate(), "candidate_id": f"{index + 1:064x}"}
+            receipt = decision_receipt(candidate)
+            fixture, pointer = publish_and_attest(receipt, fixture)
+            candidates.append(candidate)
+            receipts.append(receipt)
+            pointers.append(pointer)
+
+        run_id = receipts[0]["run_id"]
+        attempt = receipts[0]["run_attempt"]
+        issue_id = pointers[0]["issue_number"]
+        prefix = "repos/yohi/agent-compass"
+        jobs_path = (
+            f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/"
+            "jobs?per_page=100&page=1"
+        )
+        run_path = f"{prefix}/actions/runs/{run_id}"
+        comment_paths = [
+            f"{prefix}/issues/comments/{pointer['comment_id']}" for pointer in pointers
+        ]
+        issue_path = f"{prefix}/issues/{issue_id}"
+        jobs_page = fixture.get_attempt_jobs(run_id, attempt)
+        invalid_page = copy.deepcopy(jobs_page)
+        invalid_page["jobs"][0]["steps"] = None
+        log = (
+            f"KNOWLEDGE_STEP_LOG_BEGIN {knowledge_state.DECISION_STEP}\n"
+            + "\n".join(
+                attestation_line(receipt, pointer["comment_id"])
+                for receipt, pointer in zip(receipts, pointers)
+            )
+            + f"\nKNOWLEDGE_STEP_LOG_END {knowledge_state.DECISION_STEP}\n"
+        )
+        responses = {
+            **{
+                path: fixture.get_comment(issue_id, pointer["comment_id"])
+                for path, pointer in zip(comment_paths, pointers)
+            },
+            issue_path: {
+                **fixture.get_issue(issue_id),
+                "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+            },
+            run_path: fixture.get_run(run_id),
+            jobs_path: invalid_page,
+        }
+        api = RecordingAPI(responses)
+        endpoint = self.require_endpoint()(api=api, env={}, log_fetcher=lambda _: log)
+
+        with self.assertRaisesRegex(ValueError, "receipt_job_steps"):
+            knowledge_state.authenticate_receipt(
+                pointers[0], candidates[0], context_for(candidates[0]),
+                endpoint, authority(),
+            )
+
+        wrong_job_page = copy.deepcopy(jobs_page)
+        wrong_job_page["jobs"][0]["id"] += 100
+        api.responses[jobs_path] = wrong_job_page
+        with self.assertRaisesRegex(ValueError, "receipt_job_id"):
+            knowledge_state.authenticate_receipt(
+                pointers[1], candidates[1], context_for(candidates[1]),
+                endpoint, authority(),
+            )
+
+        api.responses[jobs_path] = jobs_page
+        self.assertEqual(
+            knowledge_state.authenticate_receipt(
+                pointers[2], candidates[2], context_for(candidates[2]),
+                endpoint, authority(),
+            ),
+            receipts[2],
+        )
+        self.assertEqual(sum(path == jobs_path for _, path, _ in api.calls), 3)
+        self.assertEqual(
+            endpoint.api_metrics()["categories"]["job_log_GET"]["attempted"], 1,
+        )
+
+    def test_receipt_log_failure_does_not_commit_jobs_snapshot(self):
+        from test_knowledge_receipts import (
+            attestation_line, authority, context_for, publish_and_attest,
+        )
+
+        for bad_log in ("raise", "missing-marker"):
+            with self.subTest(bad_log=bad_log):
+                fixture = ReceiptEndpoint()
+                candidates = []
+                receipts = []
+                pointers = []
+                for index in range(2):
+                    candidate = {
+                        **receipt_candidate(), "candidate_id": f"{index + 3:064x}",
+                    }
+                    receipt = decision_receipt(candidate)
+                    fixture, pointer = publish_and_attest(receipt, fixture)
+                    candidates.append(candidate)
+                    receipts.append(receipt)
+                    pointers.append(pointer)
+
+                run_id = receipts[0]["run_id"]
+                attempt = receipts[0]["run_attempt"]
+                issue_id = pointers[0]["issue_number"]
+                prefix = "repos/yohi/agent-compass"
+                jobs_path = (
+                    f"{prefix}/actions/runs/{run_id}/attempts/{attempt}/"
+                    "jobs?per_page=100&page=1"
+                )
+                comment_paths = [
+                    f"{prefix}/issues/comments/{pointer['comment_id']}"
+                    for pointer in pointers
+                ]
+                log = (
+                    f"KNOWLEDGE_STEP_LOG_BEGIN {knowledge_state.DECISION_STEP}\n"
+                    + "\n".join(
+                        attestation_line(receipt, pointer["comment_id"])
+                        for receipt, pointer in zip(receipts, pointers)
+                    )
+                    + f"\nKNOWLEDGE_STEP_LOG_END {knowledge_state.DECISION_STEP}\n"
+                )
+                log_response = [
+                    RuntimeError("synthetic log read failure")
+                    if bad_log == "raise" else
+                    log.replace(attestation_line(receipts[0], pointers[0]["comment_id"]), "")
+                ]
+                api = RecordingAPI({
+                    **{
+                        path: fixture.get_comment(issue_id, pointer["comment_id"])
+                        for path, pointer in zip(comment_paths, pointers)
+                    },
+                    f"{prefix}/issues/{issue_id}": {
+                        **fixture.get_issue(issue_id),
+                        "repository_url": (
+                            "https://api.github.com/repos/yohi/agent-compass"
+                        ),
+                    },
+                    f"{prefix}/actions/runs/{run_id}": fixture.get_run(run_id),
+                    jobs_path: fixture.get_attempt_jobs(run_id, attempt),
+                })
+                endpoint = self.require_endpoint()(
+                    api=api, env={}, log_fetcher=lambda _, response=log_response: response[0],
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "receipt_log_unavailable|receipt_attestation",
+                ):
+                    knowledge_state.authenticate_receipt(
+                        pointers[0], candidates[0], context_for(candidates[0]),
+                        endpoint, authority(),
+                    )
+
+                log_response[0] = log
+                self.assertEqual(
+                    knowledge_state.authenticate_receipt(
+                        pointers[1], candidates[1], context_for(candidates[1]),
+                        endpoint, authority(),
+                    ),
+                    receipts[1],
+                )
+                self.assertEqual(
+                    sum(path == jobs_path for _, path, _ in api.calls), 2,
+                )
+
     def test_receipt_attempt_cache_separates_run_and_attempt_identity(self):
         prefix = "repos/yohi/agent-compass/actions/runs"
         responses = {
@@ -1491,9 +1660,10 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint = self.require_endpoint()(api=api, env={})
         for run_id, attempt in ((11, 1), (11, 1), (11, 2), (12, 1)):
             run = {"id": run_id, "status": "completed", "run_attempt": attempt}
-            self.assertEqual(
-                endpoint.get_receipt_attempt_jobs(run_id, attempt, run),
-                {"total_count": 0, "jobs": []},
+            jobs_page = endpoint.get_receipt_attempt_jobs(run_id, attempt, run)
+            self.assertEqual(jobs_page, {"total_count": 0, "jobs": []})
+            endpoint.cache_authenticated_receipt_attempt_jobs(
+                run_id, attempt, run, jobs_page,
             )
         self.assertEqual(len(api.calls), 3)
 
@@ -1521,6 +1691,35 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             {"total_count": 0, "jobs": []},
         )
         self.assertEqual(len(api.calls), 2)
+
+    def test_authenticated_receipt_caches_are_bounded_and_copy_jobs(self):
+        endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})
+        step = knowledge_state.DECISION_STEP
+        for run_id in range(1, 18):
+            run = {"id": run_id, "status": "completed", "run_attempt": 1}
+            page = {"total_count": 1, "jobs": [{"id": run_id, "steps": []}]}
+            endpoint.cache_authenticated_receipt_attempt_jobs(
+                run_id, 1, run, page,
+            )
+            page["jobs"][0]["id"] = -1
+        self.assertEqual(len(endpoint._receipt_jobs_cache), 16)
+        self.assertIsNone(endpoint.get_cached_receipt_step_log(1, 1, 1, step))
+        cached = endpoint._receipt_jobs_cache[(knowledge_github.REPOSITORY, 2, 1)]
+        self.assertEqual(cached["jobs"][0]["id"], 2)
+        returned = endpoint.get_receipt_attempt_jobs(
+            2, 1, {"id": 2, "status": "completed", "run_attempt": 1},
+        )
+        returned["jobs"][0]["id"] = -2
+        self.assertEqual(cached["jobs"][0]["id"], 2)
+
+        for job_id in range(1, 10):
+            log = f"marker-{job_id}"
+            endpoint.cache_authenticated_receipt_step_log(
+                99, 1, job_id, step, log, log,
+            )
+        self.assertEqual(len(endpoint._receipt_log_cache), 8)
+        self.assertIsNone(endpoint.get_cached_receipt_step_log(99, 1, 1, step))
+        self.assertEqual(endpoint.get_cached_receipt_step_log(99, 1, 9, step), "marker-9")
 
     def test_receipt_log_cache_requires_marker_and_keeps_exact_identity(self):
         endpoint = self.require_endpoint()(api=RecordingAPI({}), env={})

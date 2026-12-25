@@ -2033,6 +2033,11 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
     expected = _expected_attestation(receipt, comment_id)
     lines = log.splitlines()
     _require(sum(line == expected for line in lines) == 1, "receipt_attestation")
+    cache_jobs = getattr(endpoint, "cache_authenticated_receipt_attempt_jobs", None)
+    if callable(cache_jobs):
+        cache_jobs(
+            receipt["run_id"], receipt["run_attempt"], run, jobs_page,
+        )
     cache_log = getattr(endpoint, "cache_authenticated_receipt_step_log", None)
     if callable(cache_log):
         cache_log(
