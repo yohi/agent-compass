@@ -1375,6 +1375,10 @@ class GitHubPipelineEndpoint:
         self._api_counts = {}
         self._api_limit = None
         self._api_remaining = {}
+        self._receipt_jobs_cache = {}
+        self._receipt_jobs_cache_bytes = 0
+        self._receipt_log_cache = {}
+        self._receipt_log_cache_bytes = 0
         self._api = api if api is not None else (
             lambda method, path, payload: self._default_api(
                 method, path, payload, observe_headers=self._observe_api_headers,
@@ -1718,6 +1722,37 @@ class GitHubPipelineEndpoint:
                 raise ValueError("github_jobs_incomplete")
         raise ValueError("github_jobs_incomplete")
 
+    def get_receipt_attempt_jobs(self, run_id, run_attempt, run):
+        """Reuse only fully fetched jobs for a freshly verified completed attempt."""
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        if not isinstance(run, dict) or run.get("id") != run_id \
+                or run.get("status") != "completed" \
+                or type(run.get("run_attempt")) is not int \
+                or run["run_attempt"] != run_attempt:
+            raise ValueError("github_receipt_attempt")
+        key = (REPOSITORY, run_id, run_attempt)
+        cached = self._receipt_jobs_cache.get(key)
+        if cached is not None:
+            return deepcopy(cached)
+        jobs_page = self.get_attempt_jobs(run_id, run_attempt)
+        size = len(json.dumps(
+            jobs_page, ensure_ascii=False, separators=(",", ":"),
+        ).encode("utf-8"))
+        if size <= 4 * 1024 * 1024:
+            while self._receipt_jobs_cache and (
+                len(self._receipt_jobs_cache) >= 16
+                or self._receipt_jobs_cache_bytes + size > 4 * 1024 * 1024
+            ):
+                oldest = next(iter(self._receipt_jobs_cache))
+                removed = self._receipt_jobs_cache.pop(oldest)
+                self._receipt_jobs_cache_bytes -= len(json.dumps(
+                    removed, ensure_ascii=False, separators=(",", ":"),
+                ).encode("utf-8"))
+            self._receipt_jobs_cache[key] = deepcopy(jobs_page)
+            self._receipt_jobs_cache_bytes += size
+        return jobs_page
+
     @staticmethod
     def _strip_log_timestamp(line):
         return re.sub(
@@ -1738,11 +1773,45 @@ class GitHubPipelineEndpoint:
         page = self.get_attempt_jobs(run_id, run_attempt)
         return self.get_receipt_step_log(run_id, run_attempt, job_id, step_name, page)
 
-    def get_receipt_step_log(self, run_id, run_attempt, job_id, step_name, jobs_page):
-        """Use only the fresh exact-attempt jobs page from this authentication.
+    def get_cached_receipt_step_log(self, run_id, run_attempt, job_id, step_name):
+        """Return only a step log previously accepted by receipt authentication."""
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        self._positive_id(job_id, "github_job_id")
+        if step_name not in {
+            knowledge_state.DECISION_STEP, knowledge_state.MAINTENANCE_STEP,
+        }:
+            raise ValueError("github_step_name")
+        key = (REPOSITORY, run_id, run_attempt, job_id, step_name)
+        return self._receipt_log_cache.get(key)
 
-        No mutable receipt, run, jobs, comment or log evidence is cached.
-        """
+    def cache_authenticated_receipt_step_log(
+        self, run_id, run_attempt, job_id, step_name, log, expected_line,
+    ):
+        """Retain a bounded completed-attempt log only after marker validation."""
+        self._positive_id(run_id, "github_run_id")
+        self._positive_id(run_attempt, "github_run_attempt")
+        self._positive_id(job_id, "github_job_id")
+        if step_name not in {
+            knowledge_state.DECISION_STEP, knowledge_state.MAINTENANCE_STEP,
+        } or not isinstance(log, str) or not isinstance(expected_line, str) \
+                or log.splitlines().count(expected_line) != 1:
+            return
+        key = (REPOSITORY, run_id, run_attempt, job_id, step_name)
+        size = len(log.encode("utf-8"))
+        if size <= 8 * 1024 * 1024 and key not in self._receipt_log_cache:
+            while self._receipt_log_cache and (
+                len(self._receipt_log_cache) >= 8
+                or self._receipt_log_cache_bytes + size > 8 * 1024 * 1024
+            ):
+                oldest = next(iter(self._receipt_log_cache))
+                removed = self._receipt_log_cache.pop(oldest)
+                self._receipt_log_cache_bytes -= len(removed.encode("utf-8"))
+            self._receipt_log_cache[key] = log
+            self._receipt_log_cache_bytes += size
+
+    def get_receipt_step_log(self, run_id, run_attempt, job_id, step_name, jobs_page):
+        """Read one step log from the supplied exact-attempt jobs page."""
         self._positive_id(run_id, "github_run_id")
         self._positive_id(run_attempt, "github_run_attempt")
         self._positive_id(job_id, "github_job_id")
