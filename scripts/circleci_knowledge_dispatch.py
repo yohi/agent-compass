@@ -322,7 +322,7 @@ def dispatch(
     except PreflightError:
         log_event("dispatch_blocked", code="DISPATCH_GUARD_FAILED", stage="dispatch_guard")
         return {'outcome': 'BLOCKED'}
-    except (PreflightError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+    except (RuntimeError, KeyError, TypeError, ValueError) as exc:
         log_event(
             "dispatch_blocked",
             code="GITHUB_REQUEST_FAILED",
@@ -332,7 +332,9 @@ def dispatch(
         return {"outcome": "BLOCKED"}
 
 
-def _diagnostic_failure(code: str, stage: str, http_status: int | None = None) -> None:
+def _diagnostic_failure(
+    code: str, stage: str, http_status: int | None = None
+) -> None:
     fields: dict[str, object] = {"code": code, "stage": stage}
     if http_status is not None:
         fields["http_status"] = http_status
@@ -340,8 +342,23 @@ def _diagnostic_failure(code: str, stage: str, http_status: int | None = None) -
     raise PreflightError(code)
 
 
-def diagnose(env: dict[str, str], *, request: Callable = github_request) -> dict[str, object]:
-    """Read-only authentication and workflow access check."""
+def _diagnostic_request(
+    request: Callable,
+    method: str,
+    path: str,
+    token: str,
+    code: str,
+    stage: str,
+) -> tuple[int, dict]:
+    try:
+        return request(method, path, token)
+    except Exception as exc:
+        _diagnostic_failure(code, stage, getattr(exc, "code", None))
+
+
+def _diagnostic_access_token(
+    env: dict[str, str], request: Callable
+) -> str:
     app_id = env.get("GITHUB_APP_ID", "")
     installation_id = env.get("GITHUB_INSTALLATION_ID", "")
     private_key = env.get("GITHUB_APP_PRIVATE_KEY", "").replace("\\n", "\n")
@@ -367,42 +384,41 @@ def diagnose(env: dict[str, str], *, request: Callable = github_request) -> dict
             },
         )
     except Exception as exc:
-        log_event(
-            "diagnostics_failed",
-            code="INSTALLATION_TOKEN_REQUEST_FAILED",
-            stage="installation_token",
-            http_status=getattr(exc, "code", None),
+        _diagnostic_failure(
+            "INSTALLATION_TOKEN_REQUEST_FAILED",
+            "installation_token",
+            getattr(exc, "code", None),
         )
-        raise PreflightError("INSTALLATION_TOKEN_REQUEST_FAILED")
     if status != 201 or not isinstance(token_data, dict):
-        log_event(
-            "diagnostics_failed",
-            code="INSTALLATION_TOKEN_REQUEST_FAILED",
-            stage="installation_token",
-            http_status=status,
+        _diagnostic_failure(
+            "INSTALLATION_TOKEN_REQUEST_FAILED", "installation_token", status
         )
-        raise PreflightError("INSTALLATION_TOKEN_REQUEST_FAILED")
     token = token_data.get("token")
     repositories = token_data.get("repositories")
+    repository = repositories[0] if isinstance(repositories, list) and len(repositories) == 1 else None
+    repository_name = repository.get("full_name") if isinstance(repository, dict) else None
     if (
         not isinstance(token, str)
         or not token
-        or not isinstance(repositories, list)
-        or len(repositories) != 1
-        or not isinstance(repositories[0], dict)
-        or repositories[0].get("id") != REPOSITORY_ID
-        or repositories[0].get("full_name", "").lower() != REPOSITORY_FULL_NAME
-        or token_data.get("permissions")
-        != {"actions": "read", "metadata": "read"}
+        or not isinstance(repository, dict)
+        or repository.get("id") != REPOSITORY_ID
+        or not isinstance(repository_name, str)
+        or repository_name.lower() != REPOSITORY_FULL_NAME
+        or token_data.get("permissions") != {"actions": "read", "metadata": "read"}
     ):
         _diagnostic_failure("INSTALLATION_SCOPE_MISMATCH", "token_scope")
+    return token
 
-    try:
-        status, repository = request(
-            "GET", f"/repos/{OWNER}/{REPOSITORY}", token
-        )
-    except Exception:
-        _diagnostic_failure("REPOSITORY_IDENTITY_MISMATCH", "repository_identity")
+
+def _diagnostic_repository(request: Callable, token: str) -> None:
+    status, repository = _diagnostic_request(
+        request,
+        "GET",
+        f"/repos/{OWNER}/{REPOSITORY}",
+        token,
+        "REPOSITORY_IDENTITY_MISMATCH",
+        "repository_identity",
+    )
     if (
         status != 200
         or not isinstance(repository, dict)
@@ -410,15 +426,18 @@ def diagnose(env: dict[str, str], *, request: Callable = github_request) -> dict
         or repository.get("full_name") != REPOSITORY_FULL_NAME
         or repository.get("default_branch") != DEFAULT_BRANCH
     ):
-        _diagnostic_failure("REPOSITORY_IDENTITY_MISMATCH", "repository_identity", status)
+        _diagnostic_failure(
+            "REPOSITORY_IDENTITY_MISMATCH", "repository_identity", status
+        )
 
+
+def _diagnostic_workflow_history(request: Callable, token: str) -> None:
     workflow_path = (
         f"/repos/{OWNER}/{REPOSITORY}/actions/workflows/{WORKFLOW_FILE}"
     )
-    try:
-        status, workflow = request("GET", workflow_path, token)
-    except Exception:
-        _diagnostic_failure("WORKFLOW_LOOKUP_FAILED", "workflow_lookup")
+    status, workflow = _diagnostic_request(
+        request, "GET", workflow_path, token, "WORKFLOW_LOOKUP_FAILED", "workflow_lookup"
+    )
     if (
         status != 200
         or not isinstance(workflow, dict)
@@ -426,22 +445,31 @@ def diagnose(env: dict[str, str], *, request: Callable = github_request) -> dict
     ):
         _diagnostic_failure("WORKFLOW_LOOKUP_FAILED", "workflow_lookup", status)
 
-    try:
-        status, history = request(
-            "GET", f"{workflow_path}/runs?per_page=1&page=1", token
-        )
-    except Exception:
-        _diagnostic_failure("RUN_HISTORY_FETCH_FAILED", "run_history")
+    status, history = _diagnostic_request(
+        request,
+        "GET",
+        f"{workflow_path}/runs?per_page=1&page=1",
+        token,
+        "RUN_HISTORY_FETCH_FAILED",
+        "run_history",
+    )
     if (
         status != 200
         or not isinstance(history, dict)
-        or not isinstance(history.get("total_count"), int)
+        or type(history.get("total_count")) is not int
         or not isinstance(history.get("workflow_runs"), list)
     ):
         _diagnostic_failure("RUN_HISTORY_FETCH_FAILED", "run_history", status)
-    log_event(
-        "diagnostics_passed", code="DIAGNOSTICS_PASSED", stage="complete"
-    )
+
+
+def diagnose(
+    env: dict[str, str], *, request: Callable = github_request
+) -> dict[str, object]:
+    """Read-only authentication, repository, workflow, and history check."""
+    token = _diagnostic_access_token(env, request)
+    _diagnostic_repository(request, token)
+    _diagnostic_workflow_history(request, token)
+    log_event("diagnostics_passed", code="DIAGNOSTICS_PASSED", stage="complete")
     return {"code": "DIAGNOSTICS_PASSED", "stage": "complete"}
 
 
