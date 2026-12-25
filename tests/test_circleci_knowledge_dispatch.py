@@ -5,6 +5,7 @@ import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -477,6 +478,91 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertNotIn("API-RESPONSE-SECRET-MARKER", output.getvalue())
         self.assertNotIn("JWT", output.getvalue())
         self.assertNotIn("FAKE-PRIVATE-KEY", output.getvalue())
+
+    def test_github_request_preserves_http_status_without_response_body(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            403,
+            "FORBIDDEN-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        with mock.patch.object(dispatch, "urlopen", side_effect=error):
+            with self.assertRaises(dispatch.GitHubRequestError) as raised:
+                dispatch.github_request("GET", "/test", "FAKE-TOKEN")
+
+        self.assertEqual(raised.exception.code, 403)
+        self.assertNotIn("FORBIDDEN-RESPONSE-BODY-MARKER", str(raised.exception))
+
+    def test_diagnostic_and_dispatch_logs_retain_http_status(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            401,
+            "UNAUTHORIZED-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        output = io.StringIO()
+        dispatch_env = self.env | {
+            "CIRCLECI_TRIGGER_TYPE": "schedule",
+            "CIRCLECI_GIT_BRANCH": "master",
+            "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+        }
+        with (
+            mock.patch.object(dispatch, "create_app_jwt", return_value="FAKE-JWT"),
+            mock.patch.object(dispatch, "urlopen", side_effect=error),
+            mock.patch.object(
+                dispatch,
+                "utc_now",
+                return_value=datetime(2026, 12, 25, 18, 50, tzinfo=timezone.utc),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "INSTALLATION_TOKEN_REQUEST_FAILED"
+            ):
+                dispatch.diagnose(self.env)
+            result = dispatch.dispatch(dispatch_env)
+
+        self.assertEqual(result["outcome"], "BLOCKED")
+        self.assertEqual(output.getvalue().count('"http_status": 401'), 2)
+        self.assertNotIn("UNAUTHORIZED-RESPONSE-BODY-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-JWT", output.getvalue())
+
+    def test_diagnostic_repository_failure_logs_http_status(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            404,
+            "NOT-FOUND-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        output = io.StringIO()
+
+        def request(method, path, token, payload=None):
+            if method == "POST":
+                return 201, {
+                    "token": "FAKE-INSTALLATION-TOKEN",
+                    "repositories": [
+                        {"id": 1473339811, "full_name": "yohi/agent-compass"}
+                    ],
+                    "permissions": {"actions": "read", "metadata": "read"},
+                }
+            return dispatch.github_request(method, path, token, payload)
+
+        with (
+            mock.patch.object(dispatch, "create_app_jwt", return_value="FAKE-JWT"),
+            mock.patch.object(dispatch, "urlopen", side_effect=error),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "REPOSITORY_IDENTITY_MISMATCH"
+            ):
+                dispatch.diagnose(self.env, request=request)
+
+        self.assertIn('"http_status": 404', output.getvalue())
+        self.assertNotIn("NOT-FOUND-RESPONSE-BODY-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-JWT", output.getvalue())
 
     def test_repository_workflow_and_history_mismatches_fail_closed(self):
         responses = {

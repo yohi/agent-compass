@@ -36,6 +36,14 @@ class PreflightError(ValueError):
     """A fail-closed input, identity, history, or dispatch check failed."""
 
 
+class GitHubRequestError(RuntimeError):
+    """A GitHub HTTP failure that retains only its safe status code."""
+
+    def __init__(self, status_code: int):
+        self.code = status_code
+        super().__init__(f"GitHub API returned HTTP {status_code}")
+
+
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -140,7 +148,7 @@ def github_request(
             raw = response.read()
             return response.status, json.loads(raw) if raw else {}
     except HTTPError as exc:
-        raise RuntimeError(f"GitHub API returned HTTP {exc.code}")
+        raise GitHubRequestError(exc.code) from None
     except (URLError, TimeoutError, OSError, json.JSONDecodeError):
         raise RuntimeError("GitHub API acceptance is unavailable or unknown")
 
