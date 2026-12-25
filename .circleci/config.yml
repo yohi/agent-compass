@@ -1,5 +1,10 @@
 version: 2.1
 
+parameters:
+  diagnose_only:
+    type: boolean
+    default: false
+
 jobs:
   dispatch_knowledge_pipeline:
     docker:
@@ -14,8 +19,23 @@ jobs:
           name: Dispatch the fixed Knowledge Pipeline slot
           command: python3 scripts/circleci_knowledge_dispatch.py
 
+  diagnose_knowledge_pipeline_auth:
+    docker:
+      - image: cimg/python:3.12
+    resource_class: small
+    steps:
+      - checkout
+      - run:
+          name: Diagnose GitHub App authentication without dispatch
+          command: python3 scripts/circleci_knowledge_dispatch.py --diagnose
+
 workflows:
   knowledge_scheduler:
-    when: pipeline.trigger.type == "schedule" and pipeline.git.branch == "master"
+    when: pipeline.trigger.type == "schedule" and pipeline.git.branch == "master" and not pipeline.parameters.diagnose_only
     jobs:
       - dispatch_knowledge_pipeline
+
+  knowledge_auth_diagnostics:
+    when: pipeline.trigger.type == "api" and pipeline.git.branch == "master" and pipeline.parameters.diagnose_only
+    jobs:
+      - diagnose_knowledge_pipeline_auth

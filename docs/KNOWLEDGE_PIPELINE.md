@@ -377,9 +377,28 @@ CircleCI is a dispatch-only scheduler; the Knowledge Pipeline still runs on
 GitHub Actions `master` under its existing non-cancelling
 `agent-compass-knowledge-writer` lock. Adding this integration does not authorize
 `pipeline/autonomous`, change quota or trusted-CI requirements, or permit CircleCI
-to run pipeline code. The checked-in `.circleci/config.yml` is schedule-only and
-the dispatcher rejects non-scheduled/non-`master` runs. Do not configure or
-enable it as part of this implementation.
+to run pipeline code. The production dispatch workflow in
+`.circleci/config.yml` is schedule-only, and the dispatcher rejects
+non-scheduled/non-`master` runs. Do not configure or
+enable the production schedule as part of this implementation.
+
+The same CircleCI config includes a separate authentication-only workflow. It
+runs only for a manually/API-triggered pipeline on `master` with the boolean
+pipeline parameter `diagnose_only=true`. A normal manual pipeline (parameter
+omitted/false), a scheduled pipeline even if the parameter is true, and any
+non-`master` pipeline run neither workflow. This diagnostic calls only the
+GitHub App token, repository, workflow, and workflow-run read APIs; it has no
+Workflow Dispatch operation. Do not set `diagnose_only` on a schedule trigger.
+
+The diagnostic requests an installation token limited to this repository and
+`actions:read` plus implicit/read-only metadata access. A successful result
+proves only that the read-only diagnostic scope can inspect the configured
+repository and workflow history. It does **not** prove the production
+dispatcher has `actions:write`, that a Workflow Dispatch would be authorized,
+or that the Knowledge Pipeline can complete. Production permission evidence
+must be verified separately by the Owner against the GitHub App configuration
+and existing least-privilege authorization; do not broaden the diagnostic token
+or use it to send a dispatch.
 
 Only the repository Owner may perform a separately approved cutover:
 
@@ -412,7 +431,9 @@ Only the repository Owner may perform a separately approved cutover:
    schedule for the `master` branch at 18:47 UTC. CircleCI may start a scheduled
    pipeline up to ten minutes after the requested time; the dispatcher accepts
    only the fixed 18:47 UTC slot during its 30-minute window. Do not add a
-   second schedule, branch, manual pipeline trigger, or alternate workflow.
+   second schedule, branch, or alternate production workflow. A manual
+   diagnostic pipeline is separate from this schedule and cannot dispatch the
+   Knowledge Pipeline.
 5. **Store credentials securely.** Add `GITHUB_APP_ID`,
    `GITHUB_INSTALLATION_ID`, and `GITHUB_APP_PRIVATE_KEY` to the CircleCI
    project environment. Alternatively, use an appropriately restricted
