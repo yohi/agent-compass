@@ -2600,6 +2600,22 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
             }
+            # A saved semantic candidate may require re-observing a source
+            # already marked STALE. Admit only its exact evidence group here;
+            # _observed_candidate_context still verifies every hash and
+            # locator before the binding can be restored.
+            context_source_ids = {
+                source_id
+                for required_sources in candidate_context_pending.values()
+                for source_id in required_sources
+            }
+            eligible.update(
+                row["id"] for row in sources
+                if isinstance(row, dict)
+                and isinstance(row.get("id"), str)
+                and row["id"] in context_source_ids
+                and row.get("verification_state") == "STALE"
+            )
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
     if stage == "curate":

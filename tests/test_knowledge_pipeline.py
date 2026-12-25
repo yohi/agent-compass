@@ -1606,6 +1606,58 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(extracted, [])
         self.assertEqual(result["due_source_ids"], [candidate["source_id"]])
 
+    def test_candidate_context_resume_reobserves_stale_evidence_source(self):
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        source_id = candidate["source_id"]
+        endpoint.snapshot["sources"][0]["verification_state"] = "STALE"
+        endpoint.snapshot["context"]["sources"][source_id]["verification_state"] = "STALE"
+        unrelated = source("unrelated-stale")
+        unrelated["verification_state"] = "STALE"
+        endpoint.snapshot["sources"].append(unrelated)
+        endpoint.snapshot["context"]["sources"][unrelated["id"]] = unrelated
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        head, state = store.load()
+        candidate["state"] = "VALIDATED"
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store.commit(head, state)
+        fetched = []
+        fingerprint = hashlib.sha256(text.encode()).hexdigest()
+
+        def fetch(row, _):
+            fetched.append(row["id"])
+            return {
+                "complete": True,
+                "normalized_content": text,
+                "final_url": row["url"],
+                "sha256": fingerprint,
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted",
+                store,
+                {"fetch_source": fetch},
+                endpoint,
+                Clock(),
+                stage="maintenance",
+            )
+
+        binding = endpoint.snapshot["context"].get("candidate_contexts", {}).get(
+            candidate["candidate_id"],
+        )
+        self.assertEqual(fetched, [source_id])
+        self.assertNotIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+            candidate, binding, endpoint.snapshot["context"],
+        ))
+        _head, updated = store.load()
+        self.assertEqual(updated["attempts"], state["attempts"])
+        self.assertEqual(updated["candidates"][candidate["candidate_id"]], candidate)
+
     def test_duplicate_extracted_candidate_is_added_to_work_once(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
         real_validate = knowledge_pipeline.validate_candidate
