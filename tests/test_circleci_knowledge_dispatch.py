@@ -1,9 +1,11 @@
+import contextlib
 import io
 import json
 import sys
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -273,6 +275,358 @@ class CircleCIConfigTests(unittest.TestCase):
         self.assertIn("CIRCLECI_GIT_BRANCH: << pipeline.git.branch >>", text)
         self.assertNotIn("\ntriggers:\n", text)
         self.assertNotIn("orb:", text)
+
+    def test_config_separates_schedule_dispatch_and_manual_diagnostics(self):
+        config_path = Path(__file__).resolve().parents[1] / ".circleci/config.yml"
+        text = config_path.read_text(encoding="utf-8")
+        normal_when = (
+            'when: pipeline.trigger.type == "schedule" and '
+            'pipeline.git.branch == "master" and not pipeline.parameters.diagnose_only'
+        )
+        diagnostic_when = (
+            'when: pipeline.trigger.type == "api" and '
+            'pipeline.git.branch == "master" and pipeline.parameters.diagnose_only'
+        )
+
+        self.assertIn("diagnose_only:\n    type: boolean\n    default: false", text)
+        self.assertIn(normal_when, text)
+        self.assertIn(diagnostic_when, text)
+        self.assertIn(
+            "python3 scripts/circleci_knowledge_dispatch.py --diagnose", text
+        )
+
+        cases = (
+            ("schedule", "master", False, True, False),
+            ("api", "master", True, False, True),
+            ("api", "master", False, False, False),
+            ("schedule", "master", True, False, False),
+            ("api", "feature", True, False, False),
+            ("webhook", "master", True, False, False),
+        )
+        for trigger, branch, diagnose_only, dispatch_enabled, diagnostics_enabled in cases:
+            with self.subTest(trigger=trigger, branch=branch, diagnose_only=diagnose_only):
+                schedule_match = (
+                    trigger == "schedule"
+                    and branch == "master"
+                    and not diagnose_only
+                )
+                diagnostic_match = (
+                    trigger == "api"
+                    and branch == "master"
+                    and diagnose_only
+                )
+                self.assertEqual(schedule_match, dispatch_enabled)
+                self.assertEqual(diagnostic_match, diagnostics_enabled)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.env = {
+            "GITHUB_APP_ID": "12345",
+            "GITHUB_INSTALLATION_ID": "67890",
+            "GITHUB_APP_PRIVATE_KEY": "FAKE-PRIVATE-KEY\\nLINE",
+        }
+
+    def successful_request(self, method, path, token, payload=None):
+        if method == "POST" and path == "/app/installations/67890/access_tokens":
+            return 201, {
+                "token": "FAKE-INSTALLATION-TOKEN",
+                "repositories": [
+                    {"id": 1473339811, "full_name": "yohi/agent-compass"}
+                ],
+                "permissions": {"actions": "read", "metadata": "read"},
+            }
+        if method == "GET" and path == "/repos/yohi/agent-compass":
+            return 200, {
+                "id": 1473339811,
+                "full_name": "yohi/agent-compass",
+                "default_branch": "master",
+            }
+        if method == "GET" and path.endswith(
+            "/actions/workflows/knowledge-pipeline.yml"
+        ):
+            return 200, {
+                "id": 42,
+                "path": ".github/workflows/knowledge-pipeline.yml",
+            }
+        if method == "GET" and "/actions/workflows/" in path and "/runs?" in path:
+            return 200, {"total_count": 0, "workflow_runs": []}
+        raise AssertionError(f"unexpected request: {method} {path}")
+
+    def test_diagnose_is_read_only_and_accepts_escaped_key_outside_slot_window(self):
+        calls = []
+
+        def request(method, path, token, payload=None):
+            calls.append((method, path, payload))
+            return self.successful_request(method, path, token, payload)
+
+        with mock.patch.object(
+            dispatch,
+            "create_app_jwt",
+            return_value="FAKE-APP-JWT",
+        ) as sign:
+            result = dispatch.diagnose(self.env, request=request)
+
+        self.assertEqual(result["code"], "DIAGNOSTICS_PASSED")
+        sign.assert_called_once_with(
+            "12345", "FAKE-PRIVATE-KEY\nLINE", mock.ANY
+        )
+        self.assertTrue(any("/runs?" in path for _, path, _ in calls))
+        self.assertFalse(any(path.endswith("/dispatches") for _, path, _ in calls))
+        token_request = calls[0][2]
+        self.assertEqual(token_request["permissions"]["actions"], "read")
+        self.assertEqual(token_request["repository_ids"], [1473339811])
+
+    def test_signing_failure_emits_fixed_code_without_exception_text(self):
+        output = io.StringIO()
+        with mock.patch.object(
+            dispatch,
+            "create_app_jwt",
+            side_effect=RuntimeError("PRIVATE-EXCEPTION-MARKER"),
+        ):
+            with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+                result = dispatch.main(["--diagnose"], self.env)
+
+        self.assertEqual(result, 1)
+        self.assertIn("JWT_SIGNING_FAILED", output.getvalue())
+        self.assertNotIn("PRIVATE-EXCEPTION-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-PRIVATE-KEY", output.getvalue())
+
+    def test_invalid_pem_is_rejected_without_printing_key_material(self):
+        output = io.StringIO()
+        env = self.env | {
+            "GITHUB_APP_PRIVATE_KEY": "NOT-A-PEM-PRIVATE-KEY-MARKER"
+        }
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            result = dispatch.main(["--diagnose"], env)
+
+        self.assertEqual(result, 1)
+        self.assertIn("JWT_SIGNING_FAILED", output.getvalue())
+        self.assertNotIn("NOT-A-PEM-PRIVATE-KEY-MARKER", output.getvalue())
+
+    def test_invalid_ids_and_missing_key_use_fixed_codes(self):
+        cases = (
+            ({"GITHUB_APP_ID": "0"}, "INVALID_APP_ID"),
+            ({"GITHUB_INSTALLATION_ID": "0"}, "INVALID_INSTALLATION_ID"),
+            ({"GITHUB_APP_PRIVATE_KEY": ""}, "PRIVATE_KEY_MISSING"),
+        )
+        for update, expected in cases:
+            with self.subTest(expected=expected):
+                env = self.env | update
+                with self.assertRaisesRegex(dispatch.PreflightError, expected):
+                    dispatch.diagnose(env, request=self.successful_request)
+
+    def test_token_scope_mismatch_stops_before_repository_reads(self):
+        calls = []
+
+        def request(method, path, token, payload=None):
+            calls.append((method, path))
+            return 201, {
+                "token": "FAKE-INSTALLATION-TOKEN",
+                "repositories": [
+                    {"id": 1473339811, "full_name": "yohi/agent-compass"}
+                ],
+                "permissions": {"actions": "write", "metadata": "read"},
+            }
+
+        with mock.patch.object(dispatch, "create_app_jwt", return_value="JWT"):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "INSTALLATION_SCOPE_MISMATCH"
+            ):
+                dispatch.diagnose(self.env, request=request)
+
+        self.assertEqual(len(calls), 1)
+
+    def test_wrong_repository_scope_is_rejected(self):
+        def request(method, path, token, payload=None):
+            if method == "POST":
+                return 201, {
+                    "token": "FAKE-INSTALLATION-TOKEN",
+                    "repositories": [
+                        {"id": 99, "full_name": "other/repository"}
+                    ],
+                    "permissions": {"actions": "read", "metadata": "read"},
+                }
+            raise AssertionError("repository read must not follow scope mismatch")
+
+        with mock.patch.object(dispatch, "create_app_jwt", return_value="JWT"):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "INSTALLATION_SCOPE_MISMATCH"
+            ):
+                dispatch.diagnose(self.env, request=request)
+
+    def test_api_failure_logs_only_fixed_code_and_http_status(self):
+        output = io.StringIO()
+
+        class SafeStatusError(Exception):
+            code = 403
+
+        def failed_request(method, path, token, payload=None):
+            raise SafeStatusError("API-RESPONSE-SECRET-MARKER")
+
+        with (
+            mock.patch.object(dispatch, "create_app_jwt", return_value="JWT"),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "INSTALLATION_TOKEN_REQUEST_FAILED"
+            ):
+                dispatch.diagnose(self.env, request=failed_request)
+
+        self.assertIn("INSTALLATION_TOKEN_REQUEST_FAILED", output.getvalue())
+        self.assertIn('"http_status": 403', output.getvalue())
+        self.assertNotIn("API-RESPONSE-SECRET-MARKER", output.getvalue())
+        self.assertNotIn("JWT", output.getvalue())
+        self.assertNotIn("FAKE-PRIVATE-KEY", output.getvalue())
+
+    def test_github_request_preserves_http_status_without_response_body(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            403,
+            "FORBIDDEN-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        with mock.patch.object(dispatch, "urlopen", side_effect=error):
+            with self.assertRaises(dispatch.GitHubRequestError) as raised:
+                dispatch.github_request("GET", "/test", "FAKE-TOKEN")
+
+        self.assertEqual(raised.exception.code, 403)
+        self.assertNotIn("FORBIDDEN-RESPONSE-BODY-MARKER", str(raised.exception))
+
+    def test_diagnostic_and_dispatch_logs_retain_http_status(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            401,
+            "UNAUTHORIZED-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        output = io.StringIO()
+        dispatch_env = self.env | {
+            "CIRCLECI_TRIGGER_TYPE": "schedule",
+            "CIRCLECI_GIT_BRANCH": "master",
+            "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+        }
+        with (
+            mock.patch.object(dispatch, "create_app_jwt", return_value="FAKE-JWT"),
+            mock.patch.object(dispatch, "urlopen", side_effect=error),
+            mock.patch.object(
+                dispatch,
+                "utc_now",
+                return_value=datetime(2026, 12, 25, 18, 50, tzinfo=timezone.utc),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "INSTALLATION_TOKEN_REQUEST_FAILED"
+            ):
+                dispatch.diagnose(self.env)
+            result = dispatch.dispatch(dispatch_env)
+
+        self.assertEqual(result["outcome"], "BLOCKED")
+        self.assertEqual(output.getvalue().count('"http_status": 401'), 2)
+        self.assertNotIn("UNAUTHORIZED-RESPONSE-BODY-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-JWT", output.getvalue())
+
+    def test_diagnostic_repository_failure_logs_http_status(self):
+        error = HTTPError(
+            "https://api.github.com/test",
+            404,
+            "NOT-FOUND-RESPONSE-BODY-MARKER",
+            {},
+            None,
+        )
+        output = io.StringIO()
+
+        def request(method, path, token, payload=None):
+            if method == "POST":
+                return 201, {
+                    "token": "FAKE-INSTALLATION-TOKEN",
+                    "repositories": [
+                        {"id": 1473339811, "full_name": "yohi/agent-compass"}
+                    ],
+                    "permissions": {"actions": "read", "metadata": "read"},
+                }
+            return dispatch.github_request(method, path, token, payload)
+
+        with (
+            mock.patch.object(dispatch, "create_app_jwt", return_value="FAKE-JWT"),
+            mock.patch.object(dispatch, "urlopen", side_effect=error),
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(
+                dispatch.PreflightError, "REPOSITORY_IDENTITY_MISMATCH"
+            ):
+                dispatch.diagnose(self.env, request=request)
+
+        self.assertIn('"http_status": 404', output.getvalue())
+        self.assertNotIn("NOT-FOUND-RESPONSE-BODY-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-JWT", output.getvalue())
+
+    def test_repository_workflow_and_history_mismatches_fail_closed(self):
+        responses = {
+            "repository": (200, {"id": 1, "full_name": "yohi/agent-compass", "default_branch": "master"}),
+            "workflow": (404, {}),
+            "history": (200, {"total_count": "invalid", "workflow_runs": []}),
+        }
+        for failure, expected in (
+            ("repository", "REPOSITORY_IDENTITY_MISMATCH"),
+            ("workflow", "WORKFLOW_LOOKUP_FAILED"),
+            ("history", "RUN_HISTORY_FETCH_FAILED"),
+        ):
+            with self.subTest(failure=failure):
+                def request(method, path, token, payload=None):
+                    if method == "POST":
+                        return self.successful_request(method, path, token, payload)
+                    if path == "/repos/yohi/agent-compass":
+                        return responses["repository"] if failure == "repository" else self.successful_request(method, path, token, payload)
+                    if "/actions/workflows/" in path and "/runs?" not in path:
+                        return responses["workflow"] if failure == "workflow" else self.successful_request(method, path, token, payload)
+                    return responses["history"] if failure == "history" else self.successful_request(method, path, token, payload)
+
+                with mock.patch.object(dispatch, "create_app_jwt", return_value="JWT"):
+                    with self.assertRaisesRegex(dispatch.PreflightError, expected):
+                        dispatch.diagnose(self.env, request=request)
+
+    def test_cli_selects_diagnostics_without_calling_dispatch(self):
+        with (
+            mock.patch.object(
+                dispatch, "diagnose", return_value={"code": "DIAGNOSTICS_PASSED"}
+            ),
+            mock.patch.object(dispatch, "dispatch") as ordinary_dispatch,
+        ):
+            result = dispatch.main(["--diagnose"], self.env)
+
+        self.assertEqual(result, 0)
+        ordinary_dispatch.assert_not_called()
+
+    def test_ordinary_dispatch_logs_fixed_stage_without_exception_text(self):
+        output = io.StringIO()
+        env = self.env | {
+            "CIRCLECI_TRIGGER_TYPE": "schedule",
+            "CIRCLECI_GIT_BRANCH": "master",
+            "KNOWLEDGE_PIPELINE_SCHEDULER": "circleci",
+        }
+
+        def failed_request(method, path, token, payload=None):
+            raise RuntimeError("RESPONSE-BODY-SECRET-MARKER")
+
+        with (
+            mock.patch.object(
+                dispatch,
+                "utc_now",
+                return_value=datetime(2026, 12, 25, 18, 50, tzinfo=timezone.utc),
+            ),
+            contextlib.redirect_stdout(output),
+        ):
+            result = dispatch.dispatch(env, request=failed_request)
+
+        self.assertEqual(result["outcome"], "BLOCKED")
+        self.assertIn("GITHUB_REQUEST_FAILED", output.getvalue())
+        self.assertIn('"stage": "dispatch"', output.getvalue())
+        self.assertNotIn("RESPONSE-BODY-SECRET-MARKER", output.getvalue())
+        self.assertNotIn("FAKE-PRIVATE-KEY", output.getvalue())
 
 
 if __name__ == "__main__":
