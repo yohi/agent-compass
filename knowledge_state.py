@@ -1998,7 +1998,6 @@ def _authenticate_run(receipt, comment_id, endpoint, authority):
         # Negative execution evidence permits a fresh observation, never adoption.
         raise ValueError("receipt_step_failed")
     _require(matching_steps[0].get("conclusion") == "success", "receipt_step")
-    expected = _expected_attestation(receipt, comment_id)
     try:
         # Reuse the exact jobs page fetched and validated above only within
         # this identity. Adapters without this method retain their log contract.
