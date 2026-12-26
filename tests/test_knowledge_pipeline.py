@@ -1483,7 +1483,10 @@ class KnowledgePipelineTests(unittest.TestCase):
         from pathlib import Path
         import knowledge_github
 
-        for scenario in ("non_due", "partial_due", "invalid_secondary", "insufficient"):
+        for scenario in (
+            "non_due", "partial_due", "invalid_secondary", "insufficient",
+            "stale_group",
+        ):
             with self.subTest(scenario=scenario):
                 text_a = "First independent source supports scoped guidance."
                 text_b = "Second independent source confirms the same scope."
@@ -1493,9 +1496,13 @@ class KnowledgePipelineTests(unittest.TestCase):
                 candidate["evidence"].extend(secondary["evidence"])
                 rows = [source("source-a"), source("source-b")]
                 for row, content in zip(rows, (text_a, text_b)):
-                    row.update(verification_state="ACTIVE", content_sha256=hashlib.sha256(
-                        content.encode(),
-                    ).hexdigest(), expires="2027-03-01")
+                    row.update(
+                        verification_state=(
+                            "STALE" if scenario == "stale_group" else "ACTIVE"
+                        ),
+                        content_sha256=hashlib.sha256(content.encode()).hexdigest(),
+                        expires="2027-03-01",
+                    )
                 endpoint = PipelineEndpoint(sources=rows)
                 context = endpoint.snapshot["context"]
                 context["sources"] = {row["id"]: row for row in rows}
@@ -1534,7 +1541,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                     self.assertEqual(len(calls), 2)
                 if scenario == "invalid_secondary":
                     self.assertNotIn(ident, bindings)
-                if scenario in {"non_due", "partial_due"}:
+                if scenario in {"non_due", "partial_due", "stale_group"}:
                     self.assertTrue(knowledge_pipeline._staged_evidence_matches(
                         candidate, bindings[ident], context,
                     ))
@@ -1565,7 +1572,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                         "curate": lambda value, binding, *_: received.append((value, binding)),
                     }, endpoint, Clock(), stage="curate",
                 )
-                if scenario in {"non_due", "partial_due"}:
+                if scenario in {"non_due", "partial_due", "stale_group"}:
                     self.assertEqual(len(received), 1)
                     self.assertEqual(received[0][1]["verified_evidence"], candidate["evidence"])
                 else:
@@ -1657,6 +1664,290 @@ class KnowledgePipelineTests(unittest.TestCase):
         _head, updated = store.load()
         self.assertEqual(updated["attempts"], state["attempts"])
         self.assertEqual(updated["candidates"][candidate["candidate_id"]], candidate)
+
+    def test_stale_semantic_context_resume_does_not_resume_pending_extraction(self):
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        source_id = candidate["source_id"]
+        candidate["state"] = "VALIDATED"
+        row = endpoint.snapshot["sources"][0]
+        row["verification_state"] = "STALE"
+        row["content_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+        endpoint.snapshot["context"]["sources"][source_id] = row
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        progress = knowledge_state.begin_extraction(
+            state, source_id, hashlib.sha256(text.encode()).hexdigest(),
+        )
+        self.assertEqual(progress["status"], "PENDING")
+        store.commit(head, state)
+        fetched, extracted = [], []
+
+        def fetch(source_row, _):
+            fetched.append(source_row["id"])
+            return {
+                "complete": True, "normalized_content": text,
+                "final_url": source_row["url"],
+                "sha256": hashlib.sha256(text.encode()).hexdigest(),
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation",
+            return_value=[{
+                "source_id": source_id, "priority": "DUE", "reason": "stale",
+            }],
+        ), patch.object(
+            knowledge_domains, "_REVALIDATION_SLOTS", 4,
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda source_row, *_: extracted.append(
+                        source_row["id"],
+                    ) or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(extracted, [])
+        self.assertEqual(result["due_source_ids"], [source_id])
+        self.assertNotIn(candidate["candidate_id"], result["held_candidate_ids"])
+        binding = endpoint.snapshot["context"]["candidate_contexts"][
+            candidate["candidate_id"]
+        ]
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+            candidate, binding, endpoint.snapshot["context"],
+        ))
+        updated = store.load()[1]
+        self.assertEqual(updated["extraction_progress"][source_id], progress)
+        self.assertEqual(updated["attempts"], state["attempts"])
+        self.assertEqual(updated["candidates"][candidate["candidate_id"]], candidate)
+
+    def test_stale_semantic_group_fit_reason_does_not_resume_pending_extraction(self):
+        text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        source_id = candidate["source_id"]
+        candidate["state"] = "VALIDATED"
+        row = endpoint.snapshot["sources"][0]
+        row["verification_state"] = "STALE"
+        endpoint.snapshot["context"]["sources"][source_id] = row
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        fingerprint = hashlib.sha256(text.encode()).hexdigest()
+        pending = knowledge_state.begin_extraction(state, source_id, fingerprint)
+        self.assertEqual(pending["status"], "PENDING")
+        store.commit(head, state)
+        fetched, extracted = [], []
+
+        def fetch(source_row, _):
+            fetched.append(source_row["id"])
+            return {
+                "complete": True, "normalized_content": text,
+                "final_url": source_row["url"], "sha256": fingerprint,
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_domains, "_REVALIDATION_SLOTS", 4,
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda source_row, *_: extracted.append(
+                        source_row["id"],
+                    ) or {"status": "CONTINUE", "candidates": []},
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(result["due_source_ids"], [source_id])
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(extracted, [])
+        self.assertNotIn(candidate["candidate_id"], result["held_candidate_ids"])
+        binding = endpoint.snapshot["context"]["candidate_contexts"][
+            candidate["candidate_id"]
+        ]
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+            candidate, binding, endpoint.snapshot["context"],
+        ))
+
+    def test_stale_pending_extraction_is_not_selected_when_semantic_group_cannot_fit(self):
+        text_a = "First source contains the saved semantic evidence."
+        text_b = "Second source is also required for the complete evidence group."
+        fingerprint_a = hashlib.sha256(text_a.encode()).hexdigest()
+        candidate = make_candidate(source_text=text_a)
+        candidate["state"] = "VALIDATED"
+        second_source_id = "copilot-instructions"
+        candidate["evidence"].extend(make_candidate(
+            source_id=second_source_id, source_text=text_b,
+        )["evidence"])
+        candidate_context = make_context(candidate)
+        first_source_id = candidate["source_id"]
+        row_a, row_b = source(first_source_id), source(second_source_id)
+        row_a.update(verification_state="STALE", content_sha256=fingerprint_a)
+        row_b.update(verification_state="ACTIVE", content_sha256=hashlib.sha256(
+            text_b.encode(),
+        ).hexdigest())
+        endpoint = PipelineEndpoint(sources=[row_a, row_b])
+        endpoint.snapshot["context"].update(candidate_context)
+        endpoint.snapshot["context"]["sources"] = {
+            row["id"]: row for row in (row_a, row_b)
+        }
+        endpoint.snapshot["context"]["candidate_contexts"] = {}
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        store = CountingStore()
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = copy.deepcopy(candidate)
+        pending = knowledge_state.begin_extraction(
+            state, first_source_id, fingerprint_a,
+        )
+        self.assertEqual(pending["status"], "PENDING")
+        store.commit(head, state)
+
+        for scenario in ("required_source_unavailable", "group_over_budget"):
+            with self.subTest(scenario=scenario):
+                row_b["verification_state"] = (
+                    "UNAVAILABLE" if scenario == "required_source_unavailable" else "ACTIVE"
+                )
+                endpoint.snapshot["sources"] = [row_a, row_b]
+                fetched, extracted = [], []
+
+                def fetch(source_row, _):
+                    fetched.append(source_row["id"])
+                    if (scenario == "required_source_unavailable"
+                            and source_row["id"] == second_source_id):
+                        raise OSError("fixture source unavailable")
+                    content = text_a if source_row["id"] == first_source_id else text_b
+                    return {
+                        "complete": True, "normalized_content": content,
+                        "final_url": source_row["url"],
+                        "sha256": hashlib.sha256(content.encode()).hexdigest(),
+                    }
+
+                limit = 4 if scenario == "required_source_unavailable" else 1
+                before = store.load()[1]
+                with patch.object(
+                    knowledge_domains, "select_revalidation",
+                    return_value=[{
+                        "source_id": first_source_id, "priority": "DUE",
+                        "reason": "stale",
+                    }],
+                ), patch.object(
+                    knowledge_domains, "_REVALIDATION_SLOTS", limit,
+                ), patch.object(
+                    knowledge_domains, "observe_source", return_value=[],
+                ):
+                    result = knowledge_pipeline.run(
+                        "assisted", store,
+                        {
+                            "fetch_source": fetch,
+                            "extract": lambda source_row, *_: extracted.append(
+                                source_row["id"],
+                            ) or {"status": "CONTINUE", "candidates": []},
+                        },
+                        endpoint, Clock(), stage="maintenance",
+                    )
+
+                self.assertEqual(fetched, [first_source_id])
+                self.assertEqual(extracted, [])
+                self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+                updated = store.load()[1]
+                self.assertEqual(updated["attempts"], before["attempts"])
+                self.assertEqual(
+                    updated["candidates"][candidate["candidate_id"]],
+                    before["candidates"][candidate["candidate_id"]],
+                )
+
+    def test_stale_semantic_group_exception_does_not_apply_to_operational_group(self):
+        today = "2026-12-05"
+        due = []
+        eligible = set()
+        stale = {"required-stale"}
+
+        selected, held = knowledge_pipeline._select_resume_sources(
+            due, set(),
+            {"semantic-candidate": stale, "operational-candidate": stale},
+            eligible, set(), today,
+            candidate_group_eligible={"semantic-candidate": stale},
+        )
+
+        self.assertEqual(
+            [row["source_id"] for row in selected],
+            ["required-stale"],
+        )
+        self.assertEqual(
+            [row["reason"] for row in selected],
+            ["candidate_context_resume"],
+        )
+        self.assertEqual(held, ["operational-candidate"])
+
+    def test_linked_batched_semantic_candidate_reobserves_its_stale_group(self):
+        prepared, store, endpoint = self._run_autonomous_flow(mode="assisted")
+        self.assertEqual(prepared["status"], "BATCH_PREPARED", prepared)
+        batch_id = prepared["batch_id"]
+        state = store.load()[1]
+        candidate_id = state["batches"][batch_id]["items"][0]["candidate_id"]
+        candidate = state["candidates"][candidate_id]
+        self.assertEqual(candidate["state"], "BATCHED")
+        source_id = candidate["source_id"]
+        source_row = endpoint.snapshot["context"]["sources"][source_id]
+        endpoint.snapshot["sources"] = [source_row]
+        content = endpoint.snapshot["context"]["source_snapshots"][source_id][
+            "normalized_content"
+        ]
+        source_row["verification_state"] = "STALE"
+        endpoint.snapshot["context"]["sources"][source_id]["verification_state"] = "STALE"
+        endpoint.snapshot["context"]["candidate_contexts"].pop(candidate_id, None)
+        endpoint.pipeline_snapshot = lambda: endpoint.snapshot
+        fetched, extracted = [], []
+
+        def fetch(row, _):
+            fetched.append(row["id"])
+            return {
+                "complete": True, "normalized_content": content,
+                "final_url": row["url"],
+                "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            }
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {
+                    "fetch_source": fetch,
+                    "extract": lambda row, *_: extracted.append(row["id"]) or {
+                        "status": "CONTINUE", "candidates": [],
+                    },
+                },
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(fetched, [source_id])
+        self.assertEqual(extracted, [])
+        self.assertNotIn(candidate_id, result["held_candidate_ids"])
+        binding = endpoint.snapshot["context"]["candidate_contexts"][candidate_id]
+        self.assertTrue(knowledge_pipeline._staged_evidence_matches(
+            candidate, binding, endpoint.snapshot["context"],
+        ))
+        final_state = store.load()[1]
+        self.assertEqual(final_state["batches"][batch_id], state["batches"][batch_id])
+        self.assertEqual(
+            final_state["candidates"][candidate_id],
+            state["candidates"][candidate_id],
+        )
 
     def test_duplicate_extracted_candidate_is_added_to_work_once(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()

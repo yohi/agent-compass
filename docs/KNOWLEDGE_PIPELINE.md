@@ -285,6 +285,10 @@ locator and the current policy/context identity must verify before a binding is
 restored. An unrelated stale source is not selected by this recovery path.
 Failure or incomplete evidence leaves the candidate held; re-observation alone
 does not authenticate a Receipt or authorize inference, adoption or publication.
+This exception is limited to semantic candidate-group fitting. It does not
+expand ACTIVE/UNVERIFIED extractor eligibility, change an extraction-resume
+purpose, or grant the same stale-source recovery to maintenance candidates.
+Normal protective due observations retain their existing selection policy.
 
 Maintenance observation is independent of whether an earlier maintenance
 receipt can be authenticated. A missing, unavailable or otherwise uncertain
