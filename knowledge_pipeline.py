@@ -1486,7 +1486,7 @@ _CURATOR_HOLD_REASONS = frozenset({
     "attestation_recovery_exhausted", "live_control_changed_before_inference",
     "inference_reconcile_required", "inference_reconciled_without_result",
     "inference_reservation_unresolved", "historical_receipt_settled",
-    "historical_receipt_owner_required",
+    "historical_receipt_owner_required", "receipt_authority_unavailable",
 })
 _CURATOR_WAIT_REASONS = frozenset({
     "reconciliation_required", "curator_provider_blocked",
@@ -3509,6 +3509,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     _curator_hold(result, ident, {"reason": "candidate_context_unavailable"})
                     continue
                 candidate_context = context
+            authority = _receipt_authority(providers, endpoint, control, runtime)
+            if authority is None:
+                # A failed authority lookup is not a candidate context defect.
+                _curator_hold(result, ident, {
+                    "reason": "receipt_authority_unavailable",
+                })
+                continue
             if validated["state"] in {"DISCOVERED", "EXTRACTED"} \
                     and _staged_evidence_matches(validated, candidate_context, context):
                 head, updated = store.load()
@@ -3533,7 +3540,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 ),
                 providers.get("fetch_evidence"),
                 clock,
-                _receipt_authority(providers, endpoint, control, runtime) or runtime,
+                authority,
             )
         except Exception:
             result["exceptions"].append({

@@ -711,7 +711,8 @@ incomplete, malformed or non-attesting reads are never cached. A changed run
 attempt fails against the fresh run read before reuse.
 
 No cache of mutable receipt pages, negative search results, live refs, current
-control, State or quota is introduced. The deterministic regression fixture
+control or quota is introduced; State reuse is keyed by commit SHA only, as
+described below. The deterministic regression fixture
 replays ten distinct candidate receipts sharing one completed run attempt:
 the current uncached call graph makes 50 adapter attempts (10 each for
 comment, issue, run, jobs and step log); the optimized graph makes 32 (10 each
@@ -735,6 +736,32 @@ remain in force. Unknown quota or ordinary API failure is not reported as
 exhaustion. Inspect fresh diagnostics before another Owner-approved run.
 Secondary remaining is not exposed. An interruption after a write still
 requires canonical readback; do not reset state or blindly retry.
+
+### State object and receipt authority reuse (#64, #68)
+
+Run 51883243752 exhausted the primary limit during curate. Three reads of
+already-known identities are now avoided within one stage process:
+
+| Reused value | Identity | Invalidation |
+| --- | --- | --- |
+| Verified State tree and files (2 entries) | commit SHA | A new ref value is a different key. The ref is read on every load. |
+| State blob from the local checkout | blob SHA-1, recomputed over the bytes | Absent or mismatched objects are read from the API. |
+| Successful receipt authority | configured issue and workflow IDs | Process lifetime only. Failures are not reused. |
+
+Only fully validated trees are retained. Every authentication still reads the
+receipt comment, issue and run fresh, and authority is rebound to the live
+control and runtime identity on each use. An injected test API disables local
+object reads unless a reader is injected too.
+
+An offline replay of the 38 curate State commits of that run, with its 211
+State loads and 61 authority lookups, reduced the replayed attempts from 1593
+to 513 with an identical final State. The replay covers State and authority
+reads only; control, master, comment and run reads are unchanged, and the
+production effect is unverified until a normal run after merge.
+
+When authority cannot be read mid-run, curate records
+`receipt_authority_unavailable` without calling the curator. Such a failure was
+previously reported as `context_invalid`.
 
 ### Reliability follow-up (#50, #42, #44)
 

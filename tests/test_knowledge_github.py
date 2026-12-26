@@ -1216,7 +1216,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         entries.append({"path": "state/untrusted", "mode": "040000",
                         "type": "tree", "sha": "2" * 40})
         with self.assertRaisesRegex(ValueError, "github_state_tree_path"):
-            endpoint.get_tree(commit_sha)
+            self.require_endpoint()(api=api, env={}).get_tree(commit_sha)
 
     def test_missing_trusted_receipt_ids_disable_receipt_authority_without_api_calls(self):
         endpoint_type = self.require_endpoint()
@@ -1302,8 +1302,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(len(api.calls), 5)
         api.calls.clear()
         self.assertEqual(read(), {meta_path: meta_a, candidate_path: candidate})
-        self.assertEqual(len(api.calls), 3)
-        self.assertEqual(api.calls[0][1], ref_path)
+        # Same commit: only the mutable ref needs the network.
+        self.assertEqual([call[1] for call in api.calls], [ref_path])
 
         responses[ref_path]["object"]["sha"] = commit_b
         api.calls.clear()
@@ -1312,8 +1312,13 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(api.calls[-1][1], f"{repo}/blobs/{state_blob_sha(meta_b)}")
         self.assertNotIn(state_blob_sha(meta_a), endpoint._state_blob_cache)
 
-        # Even a warm cache must not mask a bad tree or unavailable ref.
-        responses[f"{repo}/trees/{tree_b}?recursive=1"]["tree"][1]["size"] += 1
+        # Even a warm cache must not mask a bad tree on a new commit or an
+        # unavailable ref.
+        commit_c, tree_c = "e" * 40, "f" * 40
+        responses[ref_path]["object"]["sha"] = commit_c
+        responses[f"{repo}/commits/{commit_c}"] = {"tree": {"sha": tree_c}}
+        responses[f"{repo}/trees/{tree_c}?recursive=1"] = {
+            "truncated": False, "tree": [dict(entry(meta_path, meta_b), size=1)]}
         with self.assertRaisesRegex(ValueError, "github_state_blob_size"):
             read()
         responses[ref_path] = knowledge_github.GitHubAPIError(503)
@@ -1971,6 +1976,81 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         self.assertEqual(created["id"], comment_id)
         self.assertEqual(comment["body"], "receipt")
         self.assertEqual(len(api.calls), 3)
+
+    def _state_read_fixture(self, contents, commits=("a" * 40,)):
+        repo = "repos/yohi/agent-compass/git"
+        responses = {}
+        for index, (commit, content) in enumerate(zip(commits, contents)):
+            tree = format(index + 11, "040x")
+            sha = state_blob_sha(content)
+            responses[f"{repo}/commits/{commit}"] = {"tree": {"sha": tree}}
+            responses[f"{repo}/trees/{tree}?recursive=1"] = {
+                "truncated": False, "tree": [{
+                    "path": "state/meta.json", "mode": "100644", "type": "blob",
+                    "sha": sha, "size": len(content)}]}
+            responses[f"{repo}/blobs/{sha}"] = {
+                "sha": sha, "encoding": "base64", "size": len(content),
+                "content": base64.b64encode(content).decode("ascii")}
+        return RecordingAPI(responses)
+
+    def test_same_commit_state_tree_is_reused_and_new_commit_is_read(self):
+        commits = ("a" * 40, "b" * 40)
+        api = self._state_read_fixture((b"first", b"second"), commits)
+        endpoint = self.require_endpoint()(api=api, env={})
+        first = endpoint.get_tree(commits[0])
+        first["state/meta.json"] = b"mutated by caller"
+        api.calls.clear()
+        self.assertEqual(endpoint.get_tree(commits[0]), {"state/meta.json": b"first"})
+        self.assertEqual(api.calls, [])
+        self.assertEqual(endpoint.get_tree(commits[1]), {"state/meta.json": b"second"})
+        self.assertEqual(len(api.calls), 3)
+
+    def test_local_state_blob_is_used_only_when_its_digest_matches(self):
+        commit = "a" * 40
+        content = b"local state blob"
+        for local, expected_calls in ((content, 2), (b"tampered", 3), (None, 3)):
+            with self.subTest(local=local):
+                api = self._state_read_fixture((content,), (commit,))
+                endpoint = self.require_endpoint()(
+                    api=api, env={}, local_blob_reader=lambda _sha: local,
+                )
+                self.assertEqual(endpoint.get_tree(commit), {"state/meta.json": content})
+                self.assertEqual(len(api.calls), expected_calls)
+
+    def test_default_local_blob_reader_reads_checkout_objects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
+            sha = subprocess.run(
+                ["git", "-C", directory, "hash-object", "-w", "--stdin"],
+                input=b"checked out", capture_output=True, check=True,
+            ).stdout.decode("ascii").strip()
+            endpoint = self.require_endpoint()(env={}, root=directory)
+            self.assertEqual(endpoint._local_blob_reader(sha), b"checked out")
+            self.assertIsNone(endpoint._local_blob_reader("0" * 40))
+
+    def test_only_successful_receipt_authority_is_reused(self):
+        workflow_path = "repos/yohi/agent-compass/actions/workflows/123"
+        api = RecordingAPI({
+            workflow_path: knowledge_github.GitHubAPIError(503),
+            "repos/yohi/agent-compass/issues/42": {
+                "number": 42,
+                "url": "https://api.github.com/repos/yohi/agent-compass/issues/42",
+                "repository_url": "https://api.github.com/repos/yohi/agent-compass",
+            },
+        })
+        endpoint = self.require_endpoint()(api=api, env={
+            "KNOWLEDGE_RECEIPT_ISSUE_NUMBER": "42",
+            "KNOWLEDGE_PIPELINE_WORKFLOW_ID": "123",
+        })
+        self.assertIsNone(endpoint.receipt_authority())
+        api.responses[workflow_path] = {
+            "id": 123, "path": ".github/workflows/knowledge-pipeline.yml",
+        }
+        first = endpoint.receipt_authority()
+        first["issue_number"] = 999
+        api.calls.clear()
+        self.assertEqual(endpoint.receipt_authority()["issue_number"], 42)
+        self.assertEqual(api.calls, [])
 
     def test_receipt_authority_requires_exact_configured_workflow_and_issue(self):
         endpoint_type = self.require_endpoint()
