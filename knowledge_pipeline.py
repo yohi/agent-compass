@@ -2188,11 +2188,13 @@ def _persisted_dependency_closure_available(candidate, persisted_candidates):
 
 
 def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
-                           blocked, today):
+                           blocked, today, *, candidate_group_eligible=None):
     """Allocate complete candidate groups, not isolated secondary sources."""
     selected = list(due)
+    initially_present = {row["source_id"] for row in selected}
     limit = knowledge_domains._REVALIDATION_SLOTS
     protected = set(extraction_pending)
+    candidate_group_eligible = candidate_group_eligible or {}
     # Preserve routine revalidation slots from candidate-context resumption.
     # Changed-only rows are not part of that reservation.
     routine = [row["source_id"] for row in selected
@@ -2202,10 +2204,11 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     def order(ident):
         return hashlib.sha256((today + "\0" + ident).encode()).hexdigest(), ident
 
-    def fit(required, reason):
+    def fit(required, reason, allowed):
         present = {row["source_id"] for row in selected}
         missing = required - present
-        if required & blocked or not missing <= eligible:
+        if required & blocked or not missing <= allowed \
+                or not (required - initially_present) <= allowed:
             return False
         victims = [
             index for index in range(len(selected) - 1, -1, -1)
@@ -2219,7 +2222,7 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
         selected[:] = [row for index, row in enumerate(selected) if index not in removed]
         selected.extend({
             "source_id": ident, "priority": "DUE",
-            "reason": "extraction_resume" if ident in extraction_pending else reason,
+            "reason": reason,
         } for ident in sorted(missing, key=order))
         protected.update(required)
         return True
@@ -2228,7 +2231,7 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     present = {row["source_id"] for row in selected}
     pending = sorted((extraction_pending & eligible) - present - blocked, key=order)
     if pending:
-        fit({pending[0]}, "extraction_resume")
+        fit({pending[0]}, "extraction_resume", eligible)
 
     # A group covered by due selection must not be made incomplete by eviction.
     present = {row["source_id"] for row in selected}
@@ -2237,7 +2240,8 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
             protected.update(required)
     deferred = []
     for ident in sorted(candidate_groups, key=order):
-        if not fit(candidate_groups[ident], "candidate_context_resume"):
+        allowed = candidate_group_eligible.get(ident, eligible)
+        if not fit(candidate_groups[ident], "candidate_context_resume", allowed):
             deferred.append(ident)
     return selected, deferred
 
@@ -2495,7 +2499,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
 
     extraction_pending = set()
     candidate_context_pending = {}
+    semantic_candidate_context_pending = {}
     eligible = set()
+    candidate_group_eligible = {}
     registration_resume_candidates = []
     try:
         snapshot = endpoint.pipeline_snapshot()
@@ -2587,6 +2593,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                     "SOURCE_REGISTER", "MODEL_REGISTER", "MODEL_LIFECYCLE_UPDATE",
                 }
             }
+            semantic_candidate_context_pending = dict(candidate_context_pending)
             candidate_context_pending.update({
                 candidate["candidate_id"]: {candidate["source_id"]}
                 for candidate in state["candidates"].values()
@@ -2599,6 +2606,24 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
+            }
+            # Keep the historical ACTIVE/UNVERIFIED set for extraction and
+            # single-source cursor recovery. Only an exact saved SEMANTIC
+            # evidence group may additionally fit a registered STALE source.
+            stale_semantic_groups = {
+                candidate_id: {
+                    row["id"] for row in sources
+                    if isinstance(row, dict)
+                    and isinstance(row.get("id"), str)
+                    and row["id"] in required
+                    and row.get("verification_state") == "STALE"
+                }
+                for candidate_id, required
+                in semantic_candidate_context_pending.items()
+            }
+            candidate_group_eligible = {
+                candidate_id: eligible | stale_sources
+                for candidate_id, stale_sources in stale_semantic_groups.items()
             }
     except Exception:
         return _summary("SNAPSHOT_UNAVAILABLE")
@@ -2853,6 +2878,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         due, deferred = _select_resume_sources(
             due, extraction_pending, candidate_context_pending, eligible,
             observation_blocked_source_ids, today,
+            candidate_group_eligible=candidate_group_eligible,
         )
         if deferred:
             result["candidate_context_holds"] = [
