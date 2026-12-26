@@ -2235,7 +2235,7 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
 
     # A group covered by due selection must not be made incomplete by eviction.
     present = {row["source_id"] for row in selected}
-    for ident, required in candidate_groups.items():
+    for required in candidate_groups.values():
         if required <= present and not required & blocked:
             protected.update(required)
     deferred = []
