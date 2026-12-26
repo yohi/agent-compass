@@ -1460,6 +1460,26 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(chosen, due)
         self.assertEqual(held, ["candidate-a"])
 
+    def test_curator_is_not_called_when_receipt_authority_becomes_unavailable(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        state = empty_state()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        endpoint = PipelineEndpoint()
+        answers = [endpoint.receipt_authority()]
+        endpoint.receipt_authority = lambda: answers.pop() if answers else None
+        store = CountingStore(state)
+        result = knowledge_pipeline.run(
+            "assisted", store,
+            {"curate": lambda *_: self.fail("curator reached without authority")},
+            endpoint, Clock(),
+        )
+        self.assertEqual(result["curator_holds"], [{
+            "candidate_id": candidate["candidate_id"],
+            "reason": "receipt_authority_unavailable",
+        }])
+        self.assertEqual(store.load()[1], state)
+
     def test_candidate_groups_preserve_routine_reservation_without_protective_due(self):
         due = [
             {"source_id": "routine-a", "priority": "DUE", "reason": "unverified_source"},

@@ -1371,6 +1371,7 @@ class GitHubPipelineEndpoint:
     def __init__(
         self, *, api=None, env=None, stdout=None, log_fetcher=None, root=None,
         source_fetcher=None, publication_builder=None, portal_verifier=None,
+        local_blob_reader=None,
     ):
         self._api_counts = {}
         self._api_limit = None
@@ -1387,6 +1388,10 @@ class GitHubPipelineEndpoint:
         self.env = dict(os.environ if env is None else env)
         self.stdout = sys.stdout if stdout is None else stdout
         self._log_fetcher = log_fetcher or self._download_job_log
+        # An injected API has no relationship to the local object database.
+        self._local_blob_reader = local_blob_reader or (
+            self._read_checkout_blob if api is None else lambda _sha: None
+        )
         self._source_fetcher = source_fetcher or compass.fetch_document
         self._publication_builder = publication_builder
         self._portal_verifier = portal_verifier
@@ -1402,8 +1407,14 @@ class GitHubPipelineEndpoint:
         self._pending_effect = None
         self._publication_manifests = {}
         # Immutable verified bytes from the last fully read state tree only.
-        # Never cache the ref, commit/tree responses, control, or receipt evidence.
+        # Never cache the ref, control, or receipt evidence.
         self._state_blob_cache = {}
+        # Fully verified state trees by commit SHA: (tree SHA, files). A commit
+        # SHA fixes both; the ref naming the current commit is always re-read.
+        self._state_tree_cache = {}
+        # Successful receipt authority only. Every authentication still reads
+        # the receipt comment, issue and run fresh.
+        self._receipt_authority_cache = None
         # Commit-addressed policy identities only; never cache mutable run/receipt proof.
         self._receipt_policy_cache = {}
         self._maintenance_issuer_cache = {}
@@ -1911,6 +1922,17 @@ class GitHubPipelineEndpoint:
     def _local_head(self):
         head = self._git_output("rev-parse", "HEAD")
         return self._checked_sha(head, "github_checkout_sha")
+
+    def _read_checkout_blob(self, blob_sha):
+        """Return a blob already present in the checkout, or None."""
+        try:
+            return subprocess.run(
+                ["git", "--no-replace-objects", "cat-file", "blob", blob_sha],
+                cwd=self.root, capture_output=True, check=True, timeout=15,
+                shell=False,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
 
     def _git_blob(self, commit, path):
         self._checked_sha(commit, "github_checkout_sha")
@@ -5029,6 +5051,9 @@ class GitHubPipelineEndpoint:
 
     def get_tree(self, commit):
         self._checked_sha(commit, "github_tree_commit")
+        cached = self._state_tree_cache.get(commit)
+        if cached is not None:
+            return dict(cached[1])
         commit_data = self._request(
             "GET", f"repos/{REPOSITORY}/git/commits/{commit}",
         )
@@ -5065,6 +5090,15 @@ class GitHubPipelineEndpoint:
             if content is None:
                 content = self._state_blob_cache.get(blob_sha)
             if content is None:
+                # The checkout already holds most state objects. Accept one
+                # only when its bytes hash to the SHA the live tree names.
+                local = self._local_blob_reader(blob_sha)
+                if local is not None and hashlib.sha1(
+                    f"blob {len(local)}\0".encode("ascii") + local,
+                    usedforsecurity=False,
+                ).hexdigest() == blob_sha:
+                    content = local
+            if content is None:
                 blob = self._request(
                     "GET", f"repos/{REPOSITORY}/git/blobs/{blob_sha}",
                 )
@@ -5098,6 +5132,9 @@ class GitHubPipelineEndpoint:
         # Replace rather than accumulate historical blobs. Failed reads never
         # populate the cache, and each tree still enforces all size/path limits.
         self._state_blob_cache = next_cache
+        while len(self._state_tree_cache) >= 2:
+            self._state_tree_cache.pop(next(iter(self._state_tree_cache)))
+        self._state_tree_cache[commit] = (tree_sha, dict(files))
         return files
 
     def create_commit(self, parent, files):
@@ -5109,11 +5146,17 @@ class GitHubPipelineEndpoint:
                     for path, content in files.items()
                 ):
             raise ValueError("github_state_files")
-        parent_data = self._request(
-            "GET", f"repos/{REPOSITORY}/git/commits/{parent}",
-        )
-        parent_tree = parent_data.get("tree") if isinstance(parent_data, dict) else None
-        base_tree = parent_tree.get("sha") if isinstance(parent_tree, dict) else None
+        cached = self._state_tree_cache.get(parent)
+        if cached is not None:
+            base_tree = cached[0]
+        else:
+            parent_data = self._request(
+                "GET", f"repos/{REPOSITORY}/git/commits/{parent}",
+            )
+            parent_tree = parent_data.get("tree") \
+                if isinstance(parent_data, dict) else None
+            base_tree = parent_tree.get("sha") \
+                if isinstance(parent_tree, dict) else None
         self._checked_sha(base_tree, "github_state_parent_tree")
         entries = []
         for path, content in sorted(files.items()):
@@ -5291,6 +5334,8 @@ class GitHubPipelineEndpoint:
         )
         if issue_number is None or workflow_id is None:
             return None
+        if self._receipt_authority_cache is not None:
+            return dict(self._receipt_authority_cache)
         try:
             workflow = self._request(
                 "GET",
@@ -5308,7 +5353,7 @@ class GitHubPipelineEndpoint:
             return None
         if issue.get("number") != issue_number:
             return None
-        return {
+        self._receipt_authority_cache = {
             "repository": REPOSITORY,
             "issue_number": issue_number,
             "workflow_id": workflow_id,
@@ -5320,6 +5365,7 @@ class GitHubPipelineEndpoint:
             "github_app_id": _GITHUB_APP_ID,
             "github_app_slug": _GITHUB_APP_SLUG,
         }
+        return dict(self._receipt_authority_cache)
 
 
 def _report_rate_limit_hold(endpoint, result):
