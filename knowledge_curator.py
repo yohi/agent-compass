@@ -272,6 +272,7 @@ class CuratorProvider:
         self.endpoint = endpoint
         check_catalog = advisory.openrouter_free if catalog_check is None else catalog_check
         self.routes = []
+        self.unavailable_routes = set()
         for route in routes if isinstance(routes, list) else []:
             if not isinstance(route, dict):
                 continue
@@ -281,6 +282,9 @@ class CuratorProvider:
                         or not check_catalog(route.get("model"), key):
                     continue
             self.routes.append(deepcopy(route))
+
+    def mark_route_unavailable(self, route):
+        self.unavailable_routes.add((route["provider"], route["model"]))
 
     @classmethod
     def from_environment(cls, env, event, endpoint, *, catalog_check=None):
@@ -421,6 +425,10 @@ def _routes_for(provider):
         if type(route["max_tokens"]) is not int or not 512 <= route["max_tokens"] <= 16384:
             continue
         if "reasoning_effort" in route and route["reasoning_effort"] not in {"low", "medium", "high"}:
+            continue
+        if (route["provider"], route["model"]) in getattr(
+            provider, "unavailable_routes", (),
+        ):
             continue
         result.append(deepcopy(route))
     return result
@@ -602,6 +610,8 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         )
     routes = _routes_for(provider)
     if not routes:
+        if getattr(provider, "unavailable_routes", ()):
+            return _result(candidate, "RECOVERABLE", "curator_routes_unavailable")
         return _save_result(store, candidate, "OWNER_REQUIRED", "no_free_curator_route")
     endpoint = _endpoint_for(provider)
     route_index = min(route_offset, len(routes) - 1)
@@ -749,6 +759,14 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
         print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "
               f"{candidate['candidate_id']} {reservation['reservation_id']} "
               f"stage={failure_stage} code={code}", flush=True)
+        if failure_stage == "transport" and code in {"http_404", "http_410"}:
+            mark_unavailable = getattr(provider, "mark_route_unavailable", None)
+            if callable(mark_unavailable):
+                mark_unavailable(route)
+            return _result(
+                candidate, "RECOVERABLE", "curator_route_unavailable",
+                reservation_id=reservation["reservation_id"],
+            )
         if not technical_retry and candidate["attempts"]["recovery"] == 0 \
                 and candidate["attempts"]["curation"] < 4:
             return _infer_one(

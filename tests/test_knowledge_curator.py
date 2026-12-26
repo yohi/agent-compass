@@ -871,6 +871,82 @@ class KnowledgeCuratorTests(unittest.TestCase):
         _, state = self.store.load()
         self.assertEqual(state["candidates"][other["candidate_id"]]["attempts"]["curation"], 1)
 
+    def test_http_404_route_is_not_retried_and_reservation_is_preserved(self):
+        from urllib.error import HTTPError
+
+        self.provider.responses = [
+            HTTPError("https://private.invalid/secret", 404, "secret", None, None),
+            raw_envelope(decision_for(self.candidate)),
+        ]
+        other = copy.deepcopy(self.candidate)
+        other["candidate_id"] = "f" * 64
+        head, state = self.store.load()
+        state["candidates"][other["candidate_id"]] = copy.deepcopy(other)
+        self.store.commit(head, state)
+
+        with patch("builtins.print") as output:
+            result = self.run_curate()
+            independent = self.run_curate(other, context_for(other), run_id=940)
+
+        self.assertEqual(self.provider.calls, 1)
+        self.assertEqual(result["state"], "RECOVERABLE")
+        self.assertEqual(independent["state"], "RECOVERABLE")
+        self.assertEqual(independent["reason"], "curator_routes_unavailable")
+        messages = " ".join(str(call.args[0]) for call in output.call_args_list)
+        self.assertIn("code=http_404", messages)
+        self.assertNotIn("private", messages)
+        self.assertNotIn("secret", messages)
+        _, state = self.store.load()
+        self.assertEqual(len(state["attempts"]), 1)
+        reservation = next(iter(state["attempts"].values()))
+        self.assertEqual(reservation["status"], "RESERVED")
+        self.assertEqual(reservation["provider"], "groq")
+        self.assertEqual(reservation["model"], "openai/gpt-oss-120b")
+
+    def test_http_404_route_suppression_keeps_alternative_for_independent_candidates(self):
+        from urllib.error import HTTPError
+
+        first_route = self.provider.routes[0]
+        other_route = {
+            "provider": "groq", "model": "meta-llama/llama-4-scout-17b-16e-instruct",
+            "max_tokens": 1024,
+        }
+        self.provider.routes.append(other_route)
+        self.provider.route_calls = []
+        original_answer = self.provider.answer_items
+
+        def answer(route, prompt):
+            self.provider.route_calls.append(route["model"])
+            return original_answer(route, prompt)
+
+        self.provider.answer_items = answer
+        other = copy.deepcopy(self.candidate)
+        other["candidate_id"] = "f" * 64
+        head, state = self.store.load()
+        state["candidates"][other["candidate_id"]] = copy.deepcopy(other)
+        self.store.commit(head, state)
+        self.provider.responses = [
+            HTTPError("https://private.invalid/secret", 404, "secret", None, None),
+            raw_envelope(decision_for(other)),
+        ]
+
+        failed = self.run_curate()
+        independent = self.run_curate(other, context_for(other), run_id=940)
+
+        self.assertEqual(failed["state"], "RECOVERABLE")
+        self.assertEqual(independent["state"], "RECOVERABLE")
+        self.assertEqual(self.provider.calls, 2)
+        self.assertEqual(self.provider.route_calls, [
+            first_route["model"], other_route["model"],
+        ])
+        _, state = self.store.load()
+        self.assertEqual(len(state["attempts"]), 2)
+        failed_reservation = next(
+            row for row in state["attempts"].values()
+            if row["candidate_id"] == self.candidate["candidate_id"]
+        )
+        self.assertEqual(failed_reservation["status"], "RESERVED")
+
     def test_curator_failure_diagnostic_redacts_response_and_credentials(self):
         from urllib.error import HTTPError
         self.provider.responses = [
@@ -1982,6 +2058,10 @@ class MockProvider:
         self.calls = 0
         self.prompts = []
         self.on_answer = None
+        self.unavailable_routes = set()
+
+    def mark_route_unavailable(self, route):
+        self.unavailable_routes.add((route["provider"], route["model"]))
 
     def answer_items(self, route, prompt):
         self.calls += 1
