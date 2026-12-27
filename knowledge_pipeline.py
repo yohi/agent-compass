@@ -1487,6 +1487,7 @@ _CURATOR_HOLD_REASONS = frozenset({
     "inference_reconcile_required", "inference_reconciled_without_result",
     "inference_reservation_unresolved", "historical_receipt_settled",
     "historical_receipt_owner_required", "receipt_authority_unavailable",
+    "curator_route_unavailable", "curator_routes_unavailable",
 })
 _CURATOR_WAIT_REASONS = frozenset({
     "reconciliation_required", "curator_provider_blocked",

@@ -5525,6 +5525,8 @@ class KnowledgePipelineTests(unittest.TestCase):
             ("prompt_unavailable", "prompt_unavailable"),
             ("receipt_lookup_unavailable", "receipt_lookup_unavailable"),
             ("technical_recovery_exhausted", "technical_recovery_exhausted"),
+            ("curator_route_unavailable", "curator_route_unavailable"),
+            ("curator_routes_unavailable", "curator_routes_unavailable"),
             ("untrusted provider response with credentials", "curation_not_eligible"),
             ({"untrusted": "object"}, "curation_not_eligible"),
         ):
@@ -5542,6 +5544,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                 self.assertEqual(result["curator_holds"], [{
                     "candidate_id": candidate["candidate_id"], "reason": expected,
                 }])
+                self.assertEqual(
+                    result["held_candidate_ids"], [candidate["candidate_id"]],
+                )
+                self.assertEqual(result["quota_holds"], 0)
                 self.assertEqual(result["publication"], "NOT_ATTEMPTED")
 
     def test_unknown_quota_wait_detail_is_redacted(self):
