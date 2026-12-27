@@ -1289,13 +1289,13 @@ class KnowledgeCuratorTests(unittest.TestCase):
         finally:
             self.endpoint.comments[key] = comment
 
-        # No authentication exception may bypass the existing RESERVED guard.
+        # A reserved attempt does not hide multiple authenticated decisions.
         unresolved_state = copy.deepcopy(before)
         unresolved_state["attempts"][old_id]["status"] = "RESERVED"
         self.store = InMemoryStore(unresolved_state)
         unresolved = self.run_curate(adopted["candidate"], context, run_id=984)
         self.assertFalse(unresolved.get("authenticated", False))
-        self.assertEqual(unresolved["reason"], "noncuration_candidate_has_reserved_attempt")
+        self.assertEqual(unresolved["reason"], "multiple_authenticated_receipts")
         self.assertEqual(self.store.load()[1], unresolved_state)
         self.assertEqual(self.provider.calls, 2)
 
@@ -1624,6 +1624,83 @@ class KnowledgeCuratorTests(unittest.TestCase):
         self.assertEqual(self.provider.calls, 1)
         _, state = self.store.load()
         self.assertEqual(state["candidates"][self.candidate["candidate_id"]]["state"], "BATCHED")
+
+    def test_batched_candidate_reuses_consumed_receipt_with_separate_reserved_attempt(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.attest(pending)
+        authenticated = self.run_curate(pending["candidate"], run_id=987)
+        self.assertTrue(authenticated["authenticated"])
+        self.assertEqual(authenticated["decision"]["verdict"], "ADOPT")
+
+        head, state = self.store.load()
+        candidate_id = self.candidate["candidate_id"]
+        state["candidates"][candidate_id]["state"] = "BATCHED"
+        outstanding = reserve(
+            state,
+            candidate_id,
+            {
+                "kind": "curator",
+                "provider": "groq",
+                "model": "openai/gpt-oss-120b",
+                "purpose": "initial",
+            },
+            self.clock(),
+        )
+        self.assertEqual(outstanding["status"], "RESERVED")
+        self.store.commit(head, state)
+        before = copy.deepcopy(state)
+
+        replayed = self.run_curate(authenticated["candidate"], run_id=988)
+
+        self.assertTrue(replayed.get("authenticated", False), replayed)
+        self.assertEqual(replayed["state"], "BATCHED")
+        self.assertEqual(replayed["decision"]["verdict"], "ADOPT")
+        self.assertEqual(self.provider.calls, 1)
+        _, after = self.store.load()
+        self.assertEqual(after["attempts"], before["attempts"])
+        self.assertEqual(after["attempts"][outstanding["reservation_id"]]["status"], "RESERVED")
+        self.assertEqual(after["budgets"], before["budgets"])
+
+    def test_batched_candidate_rejects_unattested_receipt_for_separate_reservation(self):
+        self.provider.responses = [raw_envelope(decision_for(self.candidate))]
+        pending = self.run_curate()
+        self.attest(pending)
+        authenticated = self.run_curate(pending["candidate"], run_id=987)
+        self.assertTrue(authenticated["authenticated"])
+
+        head, state = self.store.load()
+        candidate_id = self.candidate["candidate_id"]
+        state["candidates"][candidate_id]["state"] = "BATCHED"
+        outstanding = reserve(
+            state,
+            candidate_id,
+            {
+                "kind": "curator",
+                "provider": "groq",
+                "model": "openai/gpt-oss-120b",
+                "purpose": "initial",
+            },
+            self.clock(),
+        )
+        self.store.commit(head, state)
+        unauthenticated = copy.deepcopy(authenticated["decision"])
+        unauthenticated["reservation_id"] = outstanding["reservation_id"]
+        self.endpoint.create_comment(
+            self.endpoint.issue_number,
+            knowledge_state._comment_body(unauthenticated),
+        )
+        before = copy.deepcopy(self.store.load()[1])
+
+        replayed = self.run_curate(authenticated["candidate"], run_id=988)
+
+        self.assertFalse(replayed.get("authenticated", False), replayed)
+        self.assertEqual(replayed["state"], "BATCHED", replayed)
+        self.assertEqual(replayed["reason"], "receipt_conflict")
+        self.assertEqual(self.provider.calls, 1)
+        _, after = self.store.load()
+        self.assertEqual(after, before)
+        self.assertEqual(after["attempts"][outstanding["reservation_id"]]["status"], "RESERVED")
 
     def test_saved_evidence_purpose_survives_wait_quota(self):
         expanded = copy.deepcopy(self.candidate)

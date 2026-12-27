@@ -857,14 +857,11 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
             )
     elif working["state"] in _NONCURATION_STATES:
         # A persisted post-curation candidate must be justified by its already
-        # consumed authenticated decision. Never infer again, or silently
-        # adopt it, when the durable reservation/state pairing is contradictory.
-        if reservations:
-            return _save_result(
-                store, working, "OWNER_REQUIRED",
-                "noncuration_candidate_has_reserved_attempt",
-            )
-        reservations = _consumed_reservation_records(
+        # authenticated decision. Inspect every durable attempt first: a
+        # separate unresolved reservation must not hide an independently
+        # authenticated decision, but it remains unresolved unless its own
+        # receipt is authenticated.
+        reservations = _curator_attempt_records(
             state, working["candidate_id"],
         )
     reservations = [
@@ -1134,6 +1131,11 @@ def curate(candidate: dict, context: dict, store: object, provider: object,
     if working["state"] in _TERMINAL_STATES:
         return _result(working, working["state"], "terminal_candidate")
     if working["state"] in _NONCURATION_STATES:
+        if any(row["status"] == "RESERVED" for row in reservations):
+            return _save_result(
+                store, working, "OWNER_REQUIRED",
+                "noncuration_candidate_has_reserved_attempt",
+            )
         return _save_result(store, working, "RECOVERABLE", "authenticated_receipt_unavailable")
 
     if progress["pending_operation"] is not None:
