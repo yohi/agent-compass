@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import unittest
+from datetime import date, timedelta
 
 import compass
 import knowledge_domains
@@ -366,7 +367,7 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         )
         self.assertEqual(constrained[0]["source_id"], "unavailable")
 
-    def test_due_selection_is_fair_and_never_repeats_a_source(self):
+    def test_protective_sources_precede_routine_without_duplicate_sources(self):
         urgent = [
             source_row(f"urgent-{index:02}", state="UNAVAILABLE",
                        expires="2026-12-01")
@@ -388,13 +389,61 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         ids = [item["source_id"] for item in selected]
         self.assertEqual(len(ids), 10)
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(sum(item.startswith("routine-") for item in ids), 2)
-        self.assertEqual(
-            {item for item in ids if item.startswith("routine-")},
-            {"routine-00", "routine-01"},
+        self.assertEqual(sum(item.startswith("urgent-") for item in ids), 10)
+        self.assertFalse(any(item.startswith("routine-") for item in ids))
+
+    def test_full_protective_pool_cannot_be_overtaken_by_nonurgent_reserve(self):
+        protective = [
+            source_row(f"protective-{index:02}", state="UNAVAILABLE")
+            for index in range(10)
+        ]
+        routine = [
+            source_row(f"routine-{index:02}", expires="2026-12-06")
+            for index in range(4)
+        ]
+        observations = [
+            {"source_id": row["id"], "kind": "unavailable"}
+            for row in protective
+        ]
+
+        selected = knowledge_domains.select_revalidation(
+            [*protective, *routine], [], observations, TODAY, limit=10,
         )
 
-    def test_unused_nonurgent_reserve_reuses_remaining_capacity(self):
+        self.assertEqual(
+            {item["source_id"] for item in selected},
+            {row["id"] for row in protective},
+        )
+
+    def test_expired_stale_source_remains_protective(self):
+        stale_expired = source_row(
+            "stale-expired", state="STALE", expires="2026-12-03",
+        )
+
+        selected = knowledge_domains.select_revalidation(
+            [stale_expired], [], [], TODAY, limit=1,
+        )
+
+        self.assertEqual(selected, [{
+            "source_id": "stale-expired",
+            "priority": "PROTECTIVE",
+            "reason": "expired",
+        }])
+
+    def test_stale_source_expiring_within_seven_days_uses_expiry_priority(self):
+        stale_due = source_row(
+            "stale-due", state="STALE", expires="2026-12-06",
+        )
+        active_due = source_row("active-due", expires="2026-12-09")
+
+        selected = knowledge_domains.select_revalidation(
+            [active_due, stale_due], [], [], TODAY, limit=1,
+        )
+
+        self.assertEqual(selected[0]["source_id"], "stale-due")
+        self.assertEqual(selected[0]["reason"], "expires_within_seven_days")
+
+    def test_full_protective_pool_does_not_reallocate_into_nonurgent_source(self):
         urgent = [
             source_row(f"urgent-{index:02}", state="UNAVAILABLE", expires="2026-12-01")
             for index in range(12)
@@ -409,9 +458,7 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         )
 
         self.assertEqual(len(selected), 10)
-        self.assertEqual(
-            sum(item["source_id"] == "routine-only" for item in selected), 1,
-        )
+        self.assertNotIn("routine-only", {item["source_id"] for item in selected})
 
     def test_unselected_unavailable_source_is_prioritized_on_the_next_day(self):
         urgent = [
@@ -421,7 +468,7 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
                 expires="2026-11-30",
                 last_attempt_at="2026-12-02T00:00:00Z",
             )
-            for index in range(9)
+            for index in range(11)
         ]
         routine = [
             source_row(f"routine-{index:02}", expires="2026-12-06")
@@ -442,6 +489,44 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         )
 
         self.assertIn(omitted, {item["source_id"] for item in second})
+
+    def test_stale_pool_rotates_with_one_protective_slot_per_day(self):
+        stale = [
+            source_row(
+                f"stale-{index:02}", state="STALE", expires="2027-12-31",
+            )
+            for index in range(20)
+        ]
+        for protective_count in (0, 4, 9):
+            protective = [
+                source_row(f"protective-{index:02}", state="UNAVAILABLE")
+                for index in range(protective_count)
+            ]
+            observations = [
+                {"source_id": row["id"], "kind": "unavailable"}
+                for row in protective
+            ]
+            selected_once = set()
+
+            for offset in range(30):
+                today = (date.fromisoformat(TODAY) + timedelta(days=offset)).isoformat()
+                selected = knowledge_domains.select_revalidation(
+                    [*protective, *stale], [], observations, today, limit=10,
+                )
+                self.assertLessEqual(len(selected), 10)
+                self.assertEqual(
+                    len({row["source_id"] for row in selected}), len(selected),
+                )
+                self.assertEqual(
+                    sum(row["priority"] == "PROTECTIVE" for row in selected),
+                    protective_count,
+                )
+                selected_once.update(
+                    row["source_id"] for row in selected
+                    if row["source_id"].startswith("stale-")
+                )
+
+            self.assertEqual(selected_once, {row["id"] for row in stale})
 
     def test_same_hash_verification_emits_refresh_without_inference(self):
         source = source_row()

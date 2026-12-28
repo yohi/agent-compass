@@ -288,7 +288,49 @@ does not authenticate a Receipt or authorize inference, adoption or publication.
 This exception is limited to semantic candidate-group fitting. It does not
 expand ACTIVE/UNVERIFIED extractor eligibility, change an extraction-resume
 purpose, or grant the same stale-source recovery to maintenance candidates.
-Normal protective due observations retain their existing selection policy.
+
+### Bounded source-selection fairness
+
+Maintenance selects at most ten unique source observations per run. Explicit
+protective signals remain non-evictable: expired sources, `UNAVAILABLE` or
+`WITHDRAWN` sources, and observations indicating conflict, withdrawal or
+unavailability. A bare `STALE` state (including a changed-only observation)
+is flexible revalidation work, not an inferred emergency. This distinction
+changes ordering only; it does not make a stale source eligible for extraction
+or relax the exact semantic-group checks above.
+
+Flexible due sources are sorted by priority and source identity, then selected
+at evenly spaced positions from a UTC-day-rotated pool. The offset advances by
+one position per day, independent of the ten-source ceiling. This prevents a
+smaller effective allocation from repeatedly selecting only the same stride
+classes in a fixed pool. The opportunity bound applies only while the pool and
+priority stay fixed and at least one slot remains available; it is not an
+unconditional maximum-wait guarantee. Protective sources are selected before
+flexible work. Any remaining capacity retains the existing minimum
+non-protective reservation against context-group eviction. If protection fills
+all ten slots, routine and context work defer.
+Complete saved semantic context groups may replace flexible selections when
+they fit; protective selections, pending extraction work and the existing
+ten-source ceiling are preserved. Sources serving multiple purposes are fetched
+once. Incomplete groups remain held, and unused purpose capacity returns to the
+remaining eligible work.
+Fetch failure or exhausted time/API budget may defer progress without
+manufacturing a new observation or Candidate.
+
+The run summary reports the capacity and unique selected count, counts by
+protective revalidation, candidate-context recovery, extraction resume and
+routine/aged revalidation, reallocated source identities, due identities not
+selected and their known days since last attempt, deferred context candidates,
+initially selected Due identities displaced by fitting, and selected
+protective source identities. `due_carry` and the summary's all-Due-unselected
+IDs use the same post-allocation remainder. Unknown attempt ages remain null.
+The summary reports whether protective sources filled every selected slot as
+an observed capacity fact; it does not infer that protection was the sole
+cause of a deferred candidate. Selection opportunity is not a successful fetch
+or Context recovery. These are run-local diagnostics, not a durable fairness
+cursor. A successful fetch still must satisfy the existing complete-snapshot,
+final-URL, content-hash, Evidence and current Context checks before it can
+support any candidate or Receipt.
 
 Maintenance observation is independent of whether an earlier maintenance
 receipt can be authenticated. A missing, unavailable or otherwise uncertain

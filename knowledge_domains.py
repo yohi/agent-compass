@@ -768,10 +768,32 @@ def select_revalidation(
             continue
         state = source.get("verification_state", "UNVERIFIED")
         signals = observation_kinds.get(source_id, set())
-        if signals - {"changed"} or state in {"UNAVAILABLE", "STALE", "WITHDRAWN"}:
+        if signals - {"changed"} or state in {"UNAVAILABLE", "WITHDRAWN"}:
             reason = sorted(signals)[0] if signals else state.lower()
             attempt_order = last_attempt if isinstance(last_attempt, str) else ""
             urgent.append((1, attempt_order, source_id, reason))
+            continue
+        if state == "STALE":
+            expiry = source.get("expires")
+            if expiry is None:
+                inspected = source.get("inspected")
+                if isinstance(inspected, str):
+                    expiry = (_utc_day(inspected) + timedelta(days=90)).isoformat()
+            if expiry is not None:
+                expires = _utc_day(expiry)
+                if expires <= today:
+                    urgent.append((0, expires.isoformat(), source_id, "expired"))
+                    continue
+                if expires <= due_limit:
+                    routine.append((
+                        0, expires.isoformat(), source_id,
+                        "expires_within_seven_days",
+                    ))
+                    continue
+            routine.append((
+                1, today.isoformat(), source_id,
+                "changed" if signals else "stale",
+            ))
             continue
         if state not in {"ACTIVE", "UNVERIFIED"}:
             continue
@@ -786,7 +808,8 @@ def select_revalidation(
                 urgent.append((0, expires.isoformat(), source_id, "expired"))
             elif expires <= due_limit:
                 routine.append((
-                    0, expires.isoformat(), source_id, "expires_within_seven_days",
+                    0, expires.isoformat(), source_id,
+                    "expires_within_seven_days",
                 ))
             if expires <= today or expires <= due_limit:
                 continue
@@ -797,26 +820,46 @@ def select_revalidation(
         ):
             routine.append((1, today.isoformat(), source_id, "evidence_not_active"))
         elif signals:
-            changed_only.append((today.isoformat(), source_id, "changed"))
+            changed_only.append((source_id, "changed"))
 
     urgent.sort()
-    routine.sort()
-    changed_only.sort()
-    if urgent and routine:
-        reserved = min(_REVALIDATION_RESERVED_NONURGENT, len(routine), limit)
-        chosen_routine = routine[:reserved]
-        urgent_slots = min(len(urgent), limit - len(chosen_routine))
-        chosen_urgent = urgent[:urgent_slots]
-        remaining = limit - len(chosen_routine) - len(chosen_urgent)
-        chosen_routine.extend(
-            routine[reserved:reserved + remaining],
+    # UTC-day rotation ages flexible pools without durable state. Full STALE
+    # pools rotate too, because a later context fit can evict most selections.
+    # Sorting identities before rotation keeps the result reproducible for the
+    # same input and date.
+    priority_groups = {}
+    for item in routine:
+        priority_groups.setdefault(item[0], []).append(item)
+
+    def rotated_subset(items, slots, *, rotate_full_pool=False):
+        if not items or slots <= 0:
+            return []
+        offset = today.toordinal() % len(items)
+        rotated = items[offset:] + items[:offset]
+        if slots >= len(items):
+            if rotate_full_pool:
+                return rotated
+            return items
+        return [
+            rotated[(index * len(rotated)) // slots]
+            for index in range(slots)
+        ]
+
+    routine = []
+    flexible_slots = max(0, limit - min(len(urgent), limit))
+    for priority in sorted(priority_groups):
+        group = sorted(priority_groups[priority], key=lambda item: (item[1], item[2]))
+        chosen = rotated_subset(
+            group, flexible_slots,
+            rotate_full_pool=True,
         )
-    elif urgent:
-        chosen_urgent, chosen_routine = urgent[:limit], []
-    else:
-        chosen_urgent, chosen_routine = [], routine[:limit]
-    remaining = limit - len(chosen_urgent) - len(chosen_routine)
-    chosen_changed = changed_only[:max(0, remaining)]
+        routine.extend(chosen)
+        flexible_slots -= len(chosen)
+    changed_only.sort()
+    chosen_urgent = urgent[:limit]
+    chosen_routine = routine
+    remaining = max(0, limit - len(chosen_urgent) - len(chosen_routine))
+    chosen_changed = rotated_subset(changed_only, remaining)
     selected = [
         {"source_id": source_id, "priority": "PROTECTIVE", "reason": reason}
         for _, _, source_id, reason in chosen_urgent
@@ -827,7 +870,7 @@ def select_revalidation(
     )
     selected.extend(
         {"source_id": source_id, "priority": "DUE", "reason": reason}
-        for _, source_id, reason in chosen_changed
+        for source_id, reason in chosen_changed
     )
     return selected
 
