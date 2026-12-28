@@ -77,6 +77,11 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(result, raw)
         self.assertEqual(opener.open.call_count, 2)
 
+    def test_pinned_url_rejects_path_traversal_segments(self):
+        project, _, _, _ = self.fixture()
+        with self.assertRaisesRegex(ValueError, "invalid pinned URL path"):
+            pilot.pinned_url(project, "../AGENTS.md")
+
     def test_real_auditor_profile_and_no_replace_claim(self):
         project, _, raw, _ = self.fixture()
         result = pilot.evaluate(project, raw, self.registry)

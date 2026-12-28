@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import auditor
@@ -36,11 +36,21 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("pilot redirects are not allowed")
 
 
+def pinned_url(project, path):
+    path_parts = path.split("/")
+    require(path_parts and all(part not in {"", ".", ".."} for part in path_parts),
+            "invalid pinned URL path")
+    repo = "/".join(quote(part, safe="") for part in project["repo"].split("/"))
+    commit = quote(project["commit"], safe="")
+    pinned_path = "/".join(quote(part, safe="") for part in path_parts)
+    return f"https://raw.githubusercontent.com/{repo}/{commit}/{pinned_path}"
+
+
 def fetch_pinned(project, path, expected_blob):
     require(REPO.fullmatch(project["repo"]) and HEX.fullmatch(project["commit"])
             and HEX.fullmatch(expected_blob), "invalid pinned source")
     require(path in {"AGENTS.md", "tests/core/evidence-provenance.test.ts"}, "unapproved pilot path")
-    url = f"https://raw.githubusercontent.com/{project['repo']}/{project['commit']}/{path}"
+    url = pinned_url(project, path)
     request = Request(url, headers={"User-Agent": "AgentCompass-pilot"})
     for attempt in range(3):
         try:

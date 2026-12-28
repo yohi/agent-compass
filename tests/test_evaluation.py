@@ -57,12 +57,14 @@ class EvaluationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "AGENTS.md").symlink_to(ROOT / "AGENTS.md")
+            commit = self.current_commit()
+            environment = evaluation.current_environment()
             with self.assertRaisesRegex(ValueError, "evaluation input must stay within root"):
                 evaluation.run_case(
                     "bp-001-root-agent-command-contract",
                     root,
-                    commit=self.current_commit(),
-                    environment=evaluation.current_environment(),
+                    commit=commit,
+                    environment=environment,
                 )
 
     def test_validation_rejects_input_digest_mismatch(self):
