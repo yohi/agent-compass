@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "bp-001-root-agent-command-contract",
+      "practice_id": "BP-001",
+      "claim": "The repository root AGENTS.md contains the declared local validation commands.",
+      "scope": {
+        "kind": "repository_root",
+        "path": "AGENTS.md"
+      },
+      "method": "static_instruction_artifact_check",
+      "input": {
+        "path": "AGENTS.md",
+        "sha256": "da9e09741ac4addf099de7c1b382eb986af74337701faae58f3291011c6a9f8d"
+      },
+      "checks": [
+        {
+          "id": "registry-validation-command",
+          "contains": "python compass.py validate"
+        },
+        {
+          "id": "render-check-command",
+          "contains": "python compass.py render --check"
+        },
+        {
+          "id": "test-command",
+          "contains": "python -m unittest discover -s tests -v"
+        }
+      ],
+      "limitations": [
+        "Checks only the presence and declared commands in this repository's root AGENTS.md.",
+        "Does not verify that a harness loads the file, follows its instructions, or improves task outcomes.",
+        "A result applies only to this file digest and the recorded repository commit."
+      ],
+      "reproduction": [
+        "Run python3 pilot.py eval list.",
+        "On a clean checkout, run python3 pilot.py eval run --case bp-001-root-agent-command-contract.",
+        "Validate the emitted record with python3 pilot.py eval validate --evidence <new-evidence-file>."
+      ]
+    }
+  ]
+}
