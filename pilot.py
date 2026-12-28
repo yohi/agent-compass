@@ -144,6 +144,11 @@ def evaluation_cli(argv):
     run = commands.add_parser("run", help="run one local deterministic evaluation case")
     run.add_argument("--case", required=True)
     run.add_argument("--output", type=Path, help="write evidence to a new local file")
+    observe = commands.add_parser(
+        "observe", help="record a reported Runtime Observation without executing a probe"
+    )
+    observe.add_argument("--input", type=Path, required=True)
+    observe.add_argument("--output", type=Path, required=True)
     validate = commands.add_parser("validate", help="validate one Evidence JSON file")
     validate.add_argument("--evidence", type=Path, required=True)
     candidate = commands.add_parser("candidate", help="print a non-mutating Practice Registry candidate")
@@ -155,6 +160,7 @@ def evaluation_cli(argv):
         return
     _, _, practices = compass.load_registry()
     if args.command == "run":
+        case = evaluation._case_by_id(args.case, cases)
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
             capture_output=True, check=True, timeout=10,
@@ -167,6 +173,8 @@ def evaluation_cli(argv):
         evidence = evaluation.run_case(
             args.case, ROOT, commit=head, environment=evaluation.current_environment()
         )
+        if case["method"] == "fixed_command_execution":
+            evaluation._require_command_checkout(ROOT, head, ROOT)
         serialized = json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:
@@ -174,13 +182,45 @@ def evaluation_cli(argv):
         else:
             print(serialized, end="")
         return
+    if args.command == "observe":
+        observation = compass.read_json(args.input)
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+            capture_output=True, check=True, timeout=10,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=ROOT, text=True,
+            capture_output=True, check=True, timeout=10,
+        ).stdout
+        compass.require(not status, "observation requires a clean worktree")
+        evidence = evaluation.record_runtime_observation(
+            observation,
+            cases,
+            commit=head,
+            environment=evaluation.current_environment(),
+            git_root=ROOT,
+        )
+        serialized = json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
+        with args.output.open("x", encoding="utf-8") as stream:
+            stream.write(serialized)
+        return
     evidence = compass.read_json(args.evidence)
     evaluation.validate_evidence(evidence, cases, practices)
     if args.command == "validate":
+        evidence_kind = evidence.get("evidence_kind", "static_artifact")
         print(json.dumps({
             "valid": True,
-            "deterministic_reproduction": "verified",
-            "execution_attestation": "unverified",
+            "evidence_kind": evidence_kind,
+            "deterministic_reproduction": (
+                "verified"
+                if evidence.get("schema_version") == 1
+                and evidence.get("execution_status") == "executed"
+                else "not_performed"
+            ),
+            "command_reexecution": (
+                "not_performed" if evidence_kind == "command_execution" else "not_applicable"
+            ),
+            "execution_attestation": evidence.get("execution_attestation", "unverified"),
             "evaluation_id": evidence["evaluation_id"],
             "practice_id": evidence["practice_id"],
             "result": evidence["result"],

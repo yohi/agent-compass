@@ -65,25 +65,94 @@ does not invoke an LLM or provider:
 
 ```sh
 python3 pilot.py eval list
-python3 pilot.py eval run --case bp-001-root-agent-command-contract --output /tmp/agent-compass-evidence.json
+python3 pilot.py eval run --case bp-001-root-validation-command-execution-current-python --output /tmp/agent-compass-evidence.json
 python3 pilot.py eval validate --evidence /tmp/agent-compass-evidence.json
 python3 pilot.py eval candidate --evidence /tmp/agent-compass-evidence.json
 ```
 
-`eval run` requires a clean checkout, records the current commit and runtime
-environment, and prints a digest-bound record. `--output` creates a new local
-file without replacing an existing file. The case checks only that the
-fixed repository-root `AGENTS.md` contains three declared validation commands.
-It does not test instruction loading or agent behavior, and its result must not
-be interpreted as evidence of Practice effectiveness. Validation rejects
-synthetic provenance, mismatched identities or scope, invalid digests, and
-results inconsistent with the target commit's Git blob. Validation does not
-authenticate the original executor, timestamp, or environment. `eval candidate`
-retains the narrow case result but returns `decision: no_change` and the current
-Practice-wide value; it never proposes promoting that value and does not change
-Practice or Model Selection state. The production
-evaluation evidence registry stays empty unless a separately authorized,
-reviewed evidence publication is made.
+`eval run` accepts only the current checkout rooted at this module, with the
+requested commit equal to its `HEAD` and a clean tracked/untracked worktree.
+It rechecks that identity before and after fixed commands and before saving
+evidence. Use a disposable, isolated clean checkout; these checks detect
+checkout changes but do not lock out concurrent writers, so they are not a
+complete TOCTOU defense. Evidence is not emitted as successful if a check
+detects a changed `HEAD` or dirty worktree.
+
+Only fixed command IDs `validate`, `render-check`, and `unittest` are accepted;
+arbitrary shell input is not accepted. Each ID uses this process's
+`sys.executable` and a fixed argv, not a PATH lookup of the literal `python3`
+launcher shown in `AGENTS.md`; launcher resolution/availability is therefore
+outside this Case's claim. Each command runs with a bounded timeout and output
+capture. Evidence stores exit status, elapsed time, byte counts and SHA-256
+output digests, never output text. Launch failure, nonzero exit, timeout, and
+output-limit termination remain distinct. Command execution is local evidence,
+not an independent attestation or proof of Practice effectiveness.
+
+`eval observe` requires a clean worktree, wraps a closed JSON report, and never
+runs a probe. The input
+schema is version 1 and requires `practice_id`, `claim`, `case_id`, `harness_id`,
+`harness_version` (or `UNKNOWN`), `harness_version_source`, `skill_id`,
+`skill_source_sha256`, `explicit_load`, `trigger_info`, `permission_check`,
+`scope`, `observed_at`, and non-empty `limitations`. The only observation cases
+are BP-002 `code-search` loading and BP-050
+`verification-before-completion` trigger/permission reporting. Example:
+
+```json
+{
+  "schema_version": 1,
+  "practice_id": "BP-050",
+  "claim": "A reported OpenCode session exposed the scoped Skill trigger information and records whether permission settings were checked.",
+  "case_id": "bp-050-opencode-skill-trigger-permission-observation",
+  "harness_id": "opencode",
+  "harness_version": "UNKNOWN",
+  "harness_version_source": "unknown",
+  "skill_id": "verification-before-completion",
+  "skill_source_sha256": "<64 lowercase hex characters>",
+  "explicit_load": "unknown",
+  "trigger_info": "observed",
+  "permission_check": "not_checked",
+  "scope": {
+    "kind": "harness_skill",
+    "harness_id": "opencode",
+    "skill_id": "verification-before-completion"
+  },
+  "observed_at": "2026-12-28T09:00:00Z",
+  "limitations": ["Reported only; not independently attested."]
+}
+```
+
+```sh
+python3 pilot.py eval observe --input /tmp/agent-compass-observation.json --output /tmp/agent-compass-runtime-evidence.json
+python3 pilot.py eval validate --evidence /tmp/agent-compass-runtime-evidence.json
+python3 pilot.py eval candidate --evidence /tmp/agent-compass-runtime-evidence.json
+```
+
+The recorder rejects unknown fields, mismatched case/Practice/claim/scope,
+invalid digests, and self-claimed provenance or attestation. Runtime
+Observations always remain `reported_runtime_observation`,
+`execution_attestation: unverified`, `execution_status: UNKNOWN`, and
+`result: not_verified`. `not_checked` is preserved and never implies that
+permissions were enforced. No session logs are collected, and validation does
+not authenticate the reporter, harness version, Skill source, or timestamp.
+
+Evidence schema v1 is limited to static instruction-artifact Cases; its
+historical Case identities and valid executed records remain unchanged. A v1
+record reports deterministic reproduction as verified only when its executed
+observations are recomputed against the pinned input. A non-executed static v1
+record may remain valid as `not_verified`, but reports reproduction as
+`not_performed`. Command Execution and Runtime Observation require their
+matching schema-v2 Evidence kinds. `eval validate` checks a record but does not
+rerun commands or observations. `eval candidate` keeps `decision: no_change`
+and never changes Practice or Model Selection state. Static API metadata can
+describe versioned Evidence, while the production evaluation evidence registry
+remains empty unless a separately authorized, reviewed publication is made.
+The prior v2 Case ID `bp-001-root-validation-command-execution` remains the
+original contract for already-created Evidence and cannot be used to generate
+new Evidence. Validate or create a non-mutating candidate from existing
+historical Evidence with `eval validate` or `eval candidate`; do not rerun the
+historical Case. The clarified `sys.executable` contract uses the distinct Case ID
+`bp-001-root-validation-command-execution-current-python`; existing Evidence is
+not rewritten or regenerated to adopt it.
 
 日本語: 実プロジェクトの固定コミットを対象に読み取り専用評価を行う。
 Justiceの調査タスクでのみ、現行指示と限定変更候補を比較する準備を行う。

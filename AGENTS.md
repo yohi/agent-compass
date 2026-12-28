@@ -4,9 +4,9 @@ Agent Compass maintains an evidence-based registry of agent and model guidance.
 See README.md for the operating model and registry/ for canonical data.
 
 ## Commands
-- python compass.py validate
-- python compass.py render --check
-- python -m unittest discover -s tests -v
+- python3 compass.py validate
+- python3 compass.py render --check
+- python3 -m unittest discover -s tests -v
 - python compass.py render (after registry edits)
 
 ## Constraints

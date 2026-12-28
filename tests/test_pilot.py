@@ -39,6 +39,33 @@ class PilotTests(unittest.TestCase):
         except SystemExit as exc:
             return exc.code
 
+    @staticmethod
+    def runtime_observation_input():
+        return {
+            "schema_version": 1,
+            "practice_id": "BP-002",
+            "claim": (
+                "A reported OpenCode session explicitly loaded the scoped Skill "
+                "and returned its reusable instructions."
+            ),
+            "case_id": "bp-002-opencode-skill-load-observation",
+            "harness_id": "opencode",
+            "harness_version": "UNKNOWN",
+            "harness_version_source": "unknown",
+            "skill_id": "code-search",
+            "skill_source_sha256": "a" * 64,
+            "explicit_load": "observed",
+            "trigger_info": "unknown",
+            "permission_check": "not_checked",
+            "scope": {
+                "kind": "harness_skill",
+                "harness_id": "opencode",
+                "skill_id": "code-search",
+            },
+            "observed_at": "2026-12-28T09:00:00Z",
+            "limitations": ["Reported only; not independently attested."],
+        }
+
     def test_blob_and_variant(self):
         project, case, raw, _ = self.fixture()
         changed = pilot.variant(raw, case)
@@ -115,6 +142,167 @@ class PilotTests(unittest.TestCase):
         self.assertIn("bp-001-root-agent-command-contract", output.getvalue())
         self.assertIn("BP-001", output.getvalue())
 
+    def test_eval_reports_command_evidence_without_claiming_reexecution(self):
+        cases = evaluation.load_cases(pilot.ROOT / "registry/evaluation-cases.json")
+        case = next(
+            item for item in cases["cases"]
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
+        )
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
+            capture_output=True, check=True,
+        ).stdout.strip()
+        test_command = (sys.executable, "-c", "print('fixed test fixture')")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(
+                    evaluation,
+                    "_command_checkout_state",
+                    return_value=(pilot.ROOT.resolve(), commit, ""),
+                ),
+                patch.dict(
+                    evaluation.COMMANDS,
+                    {
+                        "validate": test_command,
+                        "render-check": test_command,
+                        "unittest": test_command,
+                    },
+                ),
+            ):
+                evidence = evaluation._run_command_case(
+                    case,
+                    pilot.ROOT,
+                    commit=commit,
+                    environment=evaluation.current_environment(),
+                    git_root=pilot.ROOT,
+                )
+            path = root / "evidence.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            validation_output = io.StringIO()
+            candidate_output = io.StringIO()
+            with redirect_stdout(validation_output):
+                self.assertIsNone(self.invoke_main(["eval", "validate", "--evidence", str(path)]))
+            with redirect_stdout(candidate_output):
+                self.assertIsNone(self.invoke_main(["eval", "candidate", "--evidence", str(path)]))
+        validation = json.loads(validation_output.getvalue())
+        candidate = json.loads(candidate_output.getvalue())
+        self.assertTrue(validation["valid"])
+        self.assertEqual(validation["evidence_kind"], "command_execution")
+        self.assertEqual(validation["execution_attestation"], "unverified")
+        self.assertEqual(validation["command_reexecution"], "not_performed")
+        self.assertEqual(candidate["evidence_kind"], "command_execution")
+        self.assertEqual(candidate["deterministic_reproduction"], "not_performed")
+        self.assertEqual(candidate["execution_attestation"], "unverified")
+        self.assertEqual(
+            candidate["evidence"]["observations"][0]["execution_status"],
+            "completed",
+        )
+        self.assertEqual(
+            candidate["evidence"]["execution_attestation"],
+            "unverified",
+        )
+        self.assertEqual(candidate["decision"], "no_change")
+        self.assertFalse(candidate["automatic_write"])
+
+    def test_eval_validate_does_not_claim_reproduction_for_nonexecuted_v1_static(self):
+        cases = evaluation.load_cases(pilot.ROOT / "registry/evaluation-cases.json")
+        case = next(
+            item for item in cases["cases"]
+            if item["id"] == "bp-001-root-agent-command-contract"
+        )
+        commit = "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a"
+        evidence = {
+            "schema_version": 1,
+            "evaluation_id": "",
+            "practice_id": case["practice_id"],
+            "case_id": case["id"],
+            "claim": case["claim"],
+            "scope": case["scope"],
+            "method": case["method"],
+            "execution_status": "NOT_RUN",
+            "result": "not_verified",
+            "provenance": "local_execution",
+            "target_commit": commit,
+            "environment": evaluation.current_environment(),
+            "input_sha256": case["input"]["sha256"],
+            "case_sha256": evaluation._case_digest(case),
+            "observations": [],
+            "observations_sha256": evaluation._digest([]),
+            "executed_at": "2026-12-28T09:00:00Z",
+            "limitations": case["limitations"],
+            "reproduction": case["reproduction"],
+            "evidence_ref": "",
+            "evidence_sha256": "",
+        }
+        evidence["evaluation_id"] = evaluation._evaluation_id(
+            evidence["case_id"],
+            evidence["target_commit"],
+            evidence["input_sha256"],
+            evidence["observations_sha256"],
+            evidence["environment"],
+        )
+        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertIsNone(self.invoke_main([
+                    "eval", "validate", "--evidence", str(path),
+                ]))
+        validation = json.loads(output.getvalue())
+        self.assertTrue(validation["valid"])
+        self.assertEqual(validation["evidence_kind"], "static_artifact")
+        self.assertEqual(validation["deterministic_reproduction"], "not_performed")
+
+    def test_eval_observe_wraps_closed_input_without_running_probe(self):
+        observation = self.runtime_observation_input()
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "input.json"
+            output_path = Path(tmp) / "evidence.json"
+            input_path.write_text(json.dumps(observation), encoding="utf-8")
+            real_run = subprocess.run
+
+            def git_run(args, **kwargs):
+                if args == ["git", "status", "--porcelain"]:
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                return real_run(args, **kwargs)
+
+            with (
+                patch.object(pilot.subprocess, "run", side_effect=git_run),
+                patch.object(evaluation, "_execute_command", side_effect=AssertionError("probe executed")),
+            ):
+                result = self.invoke_main([
+                    "eval", "observe", "--input", str(input_path),
+                    "--output", str(output_path),
+                ])
+            self.assertIsNone(result)
+            evidence = json.loads(output_path.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["provenance"], "reported_runtime_observation")
+            self.assertEqual(evidence["execution_attestation"], "unverified")
+            self.assertEqual(evidence["execution_status"], "UNKNOWN")
+
+    def test_eval_observe_rejects_dirty_worktree_before_recording(self):
+        observation = self.runtime_observation_input()
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "input.json"
+            output_path = Path(tmp) / "evidence.json"
+            input_path.write_text(json.dumps(observation), encoding="utf-8")
+            git_run, _ = self.mock_eval_run_git(status=" M registry/evaluation-cases.json\n")
+            with (
+                git_run,
+                self.assertRaisesRegex(ValueError, "observation requires a clean worktree"),
+                patch.object(evaluation, "record_runtime_observation") as record,
+            ):
+                self.invoke_main([
+                    "eval", "observe", "--input", str(input_path),
+                    "--output", str(output_path),
+                ])
+            record.assert_not_called()
+            self.assertFalse(output_path.exists())
+
     @staticmethod
     def mock_eval_run_git(*, status=""):
         commit = "a" * 40
@@ -188,19 +376,68 @@ class PilotTests(unittest.TestCase):
                 ])
             self.assertEqual(path.read_bytes(), prior_contents)
 
+    def test_eval_run_discards_command_evidence_if_checkout_changes_before_save(self):
+        git_run, commit = self.mock_eval_run_git()
+        evidence = {
+            "schema_version": 2,
+            "evidence_kind": "command_execution",
+            "case_id": "bp-001-root-validation-command-execution-current-python",
+            "target_commit": commit,
+            "result": "supported",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            with (
+                git_run,
+                patch.object(pilot.evaluation, "run_case", return_value=evidence),
+                patch.object(
+                    pilot.evaluation,
+                    "_require_command_checkout",
+                    side_effect=ValueError("command execution target commit differs from checkout HEAD"),
+                ) as require_checkout,
+                self.assertRaisesRegex(ValueError, "differs from checkout HEAD"),
+            ):
+                self.invoke_main([
+                    "eval", "run", "--case", evidence["case_id"],
+                    "--output", str(path),
+                ])
+            require_checkout.assert_called_once_with(pilot.ROOT, commit, pilot.ROOT)
+            self.assertFalse(path.exists())
+
     def test_eval_candidate_validates_evidence_without_mutating_practices(self):
-        evidence = evaluation.run_case(
-            "bp-001-root-agent-command-contract",
-            pilot.ROOT,
-            commit=subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=pilot.ROOT,
-                text=True,
-                capture_output=True,
-                check=True,
-            ).stdout.strip(),
-            environment=evaluation.current_environment(),
-        )
+        current_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
+            capture_output=True, check=True,
+        ).stdout.strip()
+        def completed_command(command_id):
+            digest = hashlib.sha256(b"").hexdigest()
+            return {
+                "id": command_id,
+                "command_id": command_id,
+                "execution_status": "completed",
+                "exit_code": 0,
+                "elapsed_ms": 1,
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "stdout_sha256": digest,
+                "stderr_sha256": digest,
+            }
+
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(pilot.ROOT.resolve(), current_commit, ""),
+            ),
+            patch.object(evaluation, "_execute_command", side_effect=completed_command),
+        ):
+            evidence = evaluation.run_case(
+                "bp-001-root-validation-command-execution-current-python",
+                pilot.ROOT,
+                commit=current_commit,
+                environment=evaluation.current_environment(),
+                git_root=pilot.ROOT,
+            )
         practices_file = pilot.ROOT / "registry/practices.json"
         model_selection_file = pilot.ROOT / "registry/model-selection.json"
         before_bytes = (practices_file.read_bytes(), model_selection_file.read_bytes())
@@ -216,7 +453,7 @@ class PilotTests(unittest.TestCase):
                 )
             validation = json.loads(validation_output.getvalue())
             self.assertTrue(validation["valid"])
-            self.assertEqual(validation["deterministic_reproduction"], "verified")
+            self.assertEqual(validation["deterministic_reproduction"], "not_performed")
             self.assertEqual(validation["execution_attestation"], "unverified")
             output = io.StringIO()
             with redirect_stdout(output):
@@ -232,7 +469,7 @@ class PilotTests(unittest.TestCase):
         )
         self.assertNotIn("proposed_local_eval", candidate)
         self.assertFalse(candidate["automatic_write"])
-        self.assertEqual(candidate["deterministic_reproduction"], "verified")
+        self.assertEqual(candidate["deterministic_reproduction"], "not_performed")
         self.assertEqual(candidate["execution_attestation"], "unverified")
         _, _, practices_after = pilot.compass.load_registry()
         self.assertEqual(practices_after, before)
@@ -241,15 +478,37 @@ class PilotTests(unittest.TestCase):
         )
 
     def test_eval_validate_rejects_self_consistent_unavailable_commit(self):
-        evidence = evaluation.run_case(
-            "bp-001-root-agent-command-contract",
-            pilot.ROOT,
-            commit=subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
-                capture_output=True, check=True,
-            ).stdout.strip(),
-            environment=evaluation.current_environment(),
-        )
+        current_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
+            capture_output=True, check=True,
+        ).stdout.strip()
+        digest = hashlib.sha256(b"").hexdigest()
+        command_result = {
+            "id": "validate",
+            "command_id": "validate",
+            "execution_status": "completed",
+            "exit_code": 0,
+            "elapsed_ms": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_sha256": digest,
+            "stderr_sha256": digest,
+        }
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(pilot.ROOT.resolve(), current_commit, ""),
+            ),
+            patch.object(evaluation, "_execute_command", return_value=command_result),
+        ):
+            evidence = evaluation.run_case(
+                "bp-001-root-validation-command-execution-current-python",
+                pilot.ROOT,
+                commit=current_commit,
+                environment=evaluation.current_environment(),
+                git_root=pilot.ROOT,
+            )
         reseal_with_unavailable_commit(evidence)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "evidence.json"

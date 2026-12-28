@@ -120,7 +120,13 @@ function appendEmpiricalEvaluation(cardNode,p){
     const group=el("div",undefined,"evaluation-case");
     group.append(el("p",item.claim,"evaluation-claim"));
     group.append(el("p",tr("評価ケース：","Case: ")+item.id,"muted"));
-    group.append(el("p",tr("方法：","Method: ")+item.method,"muted"));
+    const kindLabels={
+      static_instruction_artifact_check:tr("静的Artifact","Static Artifact"),
+      fixed_command_execution:tr("Command Execution","Command Execution"),
+      reported_runtime_observation:tr("Runtime Observation","Runtime Observation"),
+    };
+    group.append(el("p",tr("証拠種別：","Evidence type: ")
+      +(kindLabels[item.method]||item.method),"tag"));
     group.append(el("p",tr("範囲：","Scope: ")+JSON.stringify(item.scope),"muted"));
     const matching=records.filter(record=>record.case_id===item.id);
     if(!matching.length){
@@ -130,7 +136,7 @@ function appendEmpiricalEvaluation(cardNode,p){
       ),"tag"));
     }
     for(const record of matching){
-      const fixture=record.provenance!=="local_execution";
+      const fixture=record.provenance==="synthetic_fixture";
       const executionLabels={
         NOT_RUN:tr("未実行（明示record）","NOT_RUN (explicit record)"),
         failed:tr("失敗（明示record）","Failed (explicit record)"),
@@ -145,7 +151,30 @@ function appendEmpiricalEvaluation(cardNode,p){
       };
       group.append(el("p",fixture
         ?tr("合成Fixture · 実測結果ではありません","SYNTHETIC FIXTURE · not an actual measurement")
-        :tr("ローカル実行証拠","Local execution evidence"),"tag"));
+        :record.evidence_kind==="runtime_observation"
+          ?tr("報告されたRuntime Observation · 独立検証なし","Reported Runtime Observation · not independently verified")
+          :record.evidence_kind==="command_execution"
+            ?tr("固定allowlistによるCommand Execution","Command Execution from fixed allowlist")
+            :tr("静的Artifact評価","Static Artifact evaluation"),"tag"));
+      if(record.evidence_kind==="runtime_observation"){
+        group.append(el("p",tr("来歴：","Provenance: ")+record.provenance
+          +" · "+tr("実行証明：","Execution attestation: ")
+          +(record.execution_attestation||"unverified"),"muted"));
+        const observation=record.observations||{};
+        for(const field of ["harness_version","explicit_load","trigger_info","permission_check"]){
+          if(Object.prototype.hasOwnProperty.call(observation,field)){
+            group.append(el("p",field+": "+observation[field],"muted"));
+          }
+        }
+      }else if(record.evidence_kind==="command_execution"){
+        group.append(el("p",tr("出力本文は保存せず、byte数とdigestのみ記録。再実行なし。","Output text is not retained; only byte counts and digests are recorded. No re-execution."),"muted"));
+        for(const observation of record.observations||[]){
+          group.append(el("p",observation.command_id+": "+observation.execution_status
+            +" · exit "+observation.exit_code
+            +" · stdout "+observation.stdout_bytes+" B"
+            +" · stderr "+observation.stderr_bytes+" B","muted"));
+        }
+      }
       group.append(el("p",tr("実行状態：","Execution: ")
         +(executionLabels[record.execution_status]||record.execution_status)
         +" · "+tr("判定：","Result: ")
