@@ -58,6 +58,33 @@ No LLM runtime is invoked by this pilot. Execution status stays NOT_RUN until
 observed model trials exist. Neither the auditor nor generator results alone
 can establish improved task success or reduced token use.
 
+## Offline deterministic evaluation
+
+The separate local-evaluation path does not extend the model A/B pilot and
+does not invoke an LLM or provider:
+
+```sh
+python3 pilot.py eval list
+python3 pilot.py eval run --case bp-001-root-agent-command-contract --output /tmp/agent-compass-evidence.json
+python3 pilot.py eval validate --evidence /tmp/agent-compass-evidence.json
+python3 pilot.py eval candidate --evidence /tmp/agent-compass-evidence.json
+```
+
+`eval run` requires a clean checkout, records the current commit and runtime
+environment, and prints a digest-bound record. `--output` creates a new local
+file without replacing an existing file. The case checks only that the
+fixed repository-root `AGENTS.md` contains three declared validation commands.
+It does not test instruction loading or agent behavior, and its result must not
+be interpreted as evidence of Practice effectiveness. Validation rejects
+synthetic provenance, mismatched identities or scope, invalid digests, and
+results inconsistent with the target commit's Git blob. Validation does not
+authenticate the original executor, timestamp, or environment. `eval candidate`
+retains the narrow case result but returns `decision: no_change` and the current
+Practice-wide value; it never proposes promoting that value and does not change
+Practice or Model Selection state. The production
+evaluation evidence registry stays empty unless a separately authorized,
+reviewed evidence publication is made.
+
 日本語: 実プロジェクトの固定コミットを対象に読み取り専用評価を行う。
 Justiceの調査タスクでのみ、現行指示と限定変更候補を比較する準備を行う。
 実測していないモデル性能やトークン削減率を結果として登録しない。

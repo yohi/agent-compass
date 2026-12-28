@@ -84,6 +84,11 @@ python compass.py generate --harness opencode --model kimi-k3 --framework superp
 python compass.py audit ./AGENTS.md --harness opencode --model kimi-k3
 python compass.py monitor --state .local-state.json --output .local-report.json
 python discovery.py --state .local-discovery.json
+# Local deterministic evaluation; run requires a clean worktree:
+python3 pilot.py eval list
+python3 pilot.py eval run --case bp-001-root-agent-command-contract --output /tmp/agent-compass-evidence.json
+python3 pilot.py eval validate --evidence /tmp/agent-compass-evidence.json
+python3 pilot.py eval candidate --evidence /tmp/agent-compass-evidence.json
 # Model selection (only confirm after checking operational constraints):
 python model_selection.py --task long-horizon-coding --available kimi-k2.7-code --available kimi-k3 --constraints-confirmed
 # Optional developer tools:
@@ -94,6 +99,13 @@ uv run --extra dev ruff check .
 Generate into a new directory. The generator never installs or overwrites
 existing AGENTS.md files; the auditor never edits input and does not issue
 semantic compliance or safety verdicts. Omit `--constraints-confirmed` unless model access, provider/harness compatibility, required features, permission and budget have actually been checked. Selection returns conditional candidates or `INSUFFICIENT_EVIDENCE`, never a ranking. See [the selection contract](docs/MODEL_SELECTION.md).
+
+The local evaluation CLI is offline and does not call a model or provider.
+It writes Evidence only to stdout or a new caller-selected local file. Candidate
+output is advisory: it never updates `registry/practices.json`. The initial
+case checks one fixed root `AGENTS.md` artifact and does not establish that an
+agent loaded, followed, or benefited from those instructions. Keep generated
+Evidence private until the Human Owner separately approves publication.
 
 ## Knowledge registries / ナレッジの管理境界
 

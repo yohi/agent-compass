@@ -12,9 +12,85 @@ from unittest.mock import patch
 import build_site
 import check_portal as health
 import compass
+import evaluation
 import generator
 
 class SiteTests(unittest.TestCase):
+    def test_static_api_keeps_evaluation_cases_and_evidence_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            build_site.build(output, strict_history=False)
+            self.assertTrue((output / "api/v1/evaluation-cases.json").is_file())
+            self.assertTrue((output / "api/v1/evaluation-evidence.json").is_file())
+            cases = json.loads(
+                (output / "api/v1/evaluation-cases.json").read_text(encoding="utf-8")
+            )
+            evidence = json.loads(
+                (output / "api/v1/evaluation-evidence.json").read_text(encoding="utf-8")
+            )
+            data = json.loads((output / "data.json").read_text(encoding="utf-8"))
+            manifest = json.loads(
+                (output / "api/v1/manifest.json").read_text(encoding="utf-8")
+            )
+            api_bytes = {
+                path: (output / path).read_bytes()
+                for path in (
+                    "api/v1/evaluation-cases.json",
+                    "api/v1/evaluation-evidence.json",
+                )
+            }
+
+        self.assertEqual(cases["schema_version"], 1)
+        self.assertEqual(cases["evaluation_cases"][0]["practice_id"], "BP-001")
+        self.assertEqual(evidence, {"schema_version": 1, "evaluations": []})
+        self.assertEqual(data["evaluation_cases"], cases["evaluation_cases"])
+        self.assertEqual(data["evaluation_evidence"], [])
+        for path, raw in api_bytes.items():
+            self.assertEqual(
+                manifest["files"][path],
+                {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
+            )
+
+    def test_public_build_rejects_self_consistent_evidence_for_missing_commit(self):
+        source_commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=build_site.ROOT, text=True,
+            capture_output=True, check=True,
+        ).stdout.strip()
+        evidence = evaluation.run_case(
+            "bp-001-root-agent-command-contract",
+            build_site.ROOT,
+            commit=source_commit,
+            environment=evaluation.current_environment(),
+        )
+        evidence["target_commit"] = "f" * 40
+        evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
+        evidence["evaluation_id"] = evaluation._evaluation_id(
+            evidence["case_id"], evidence["target_commit"], evidence["input_sha256"],
+            evidence["observations_sha256"], evidence["environment"],
+        )
+        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        original_snapshot = build_site.registry_snapshot
+
+        def snapshot_with_forged_evidence(repo, commit, destination):
+            result = original_snapshot(repo, commit, destination)
+            registry = result / "registry" / "evaluation-evidence.json"
+            registry.write_text(
+                json.dumps({"schema_version": 1, "evaluations": [evidence]}),
+                encoding="utf-8",
+            )
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            with (
+                patch.object(build_site, "attribution_commit", return_value=source_commit),
+                patch.object(build_site, "registry_snapshot", side_effect=snapshot_with_forged_evidence),
+                self.assertRaisesRegex(ValueError, "target commit is unavailable"),
+            ):
+                build_site.build(output, strict_history=True)
+            self.assertFalse(output.exists())
+
     def test_public_portal_color_schemes_have_distinct_palettes(self):
         stylesheet = (build_site.ROOT / "web" / "style.css").read_text(
             encoding="utf-8",

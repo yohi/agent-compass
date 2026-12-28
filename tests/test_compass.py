@@ -1,8 +1,14 @@
 import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
 import compass
+import evaluation
+from evaluation_test_helpers import reseal_with_unavailable_commit
 
 
 class RegistryTests(unittest.TestCase):
@@ -19,6 +25,80 @@ class RegistryTests(unittest.TestCase):
     def test_model_unknown(self):
         with self.assertRaises(ValueError):
             compass.main(["show", "--target", "unknown"])
+
+    def copied_registry(self, directory):
+        target = Path(directory) / "registry"
+        shutil.copytree(compass.ROOT / "registry", target)
+        return target
+
+    def test_registry_rejects_invalid_evaluation_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            path = registry / "evaluation-cases.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["cases"][0]["unknown"] = "must be rejected"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "case fields"):
+                compass.load_registry(Path(tmp))
+
+    def test_registry_rejects_synthetic_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            evidence = evaluation.run_case(
+                "bp-001-root-agent-command-contract",
+                compass.ROOT,
+                commit=subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=compass.ROOT,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout.strip(),
+                environment=evaluation.current_environment(),
+            )
+            evidence["provenance"] = "synthetic_fixture"
+            path = registry / "evaluation-evidence.json"
+            path.write_text(
+                json.dumps({"schema_version": 1, "evaluations": [evidence]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "synthetic"):
+                compass.load_registry(Path(tmp))
+
+    def test_registry_rejects_self_consistent_evidence_for_missing_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            evidence = evaluation.run_case(
+                "bp-001-root-agent-command-contract",
+                compass.ROOT,
+                commit=subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=compass.ROOT, text=True,
+                    capture_output=True, check=True,
+                ).stdout.strip(),
+                environment=evaluation.current_environment(),
+            )
+            reseal_with_unavailable_commit(evidence)
+            (registry / "evaluation-evidence.json").write_text(
+                json.dumps({"schema_version": 1, "evaluations": [evidence]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "target commit is unavailable"):
+                compass.load_registry(Path(tmp), git_root=compass.ROOT)
+
+    def test_legacy_registry_without_both_evaluation_files_remains_loadable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            (registry / "evaluation-cases.json").unlink()
+            (registry / "evaluation-evidence.json").unlink()
+            loaded = compass.load_registry(Path(tmp))
+        self.assertEqual(len(loaded[2]), 76)
+
+    def test_registry_rejects_only_one_evaluation_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            (registry / "evaluation-evidence.json").unlink()
+            with self.assertRaisesRegex(ValueError, "evaluation registry files"):
+                compass.load_registry(Path(tmp))
 
 
 class MonitorTests(unittest.TestCase):

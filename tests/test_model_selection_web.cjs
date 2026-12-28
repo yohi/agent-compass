@@ -19,6 +19,27 @@ const path = "api/v1/model-selection.json";
 const normal = {schema_version:1, version:"test", registry_sha256:"a".repeat(64),
   last_knowledge_update:"2026-12-04T18:00:00Z",
   practices:[], sources:[], targets:[], generation:{harnesses:{}, frameworks:[]}};
+const empiricalRegistry=({
+  publisher="Fixture",
+  evaluationCases=[],
+  evaluationEvidence=[],
+}={})=>({
+  ...normal,
+  targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+  sources:[{id:"SRC-1",publisher,url:"https://fixture.example/source"}],
+  practices:[{
+    id:"BP-001",target:"opencode",category:"review",status:"active",
+    ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+    reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+  }],
+  evaluation_cases:evaluationCases,
+  evaluation_evidence:evaluationEvidence,
+});
+const empiricalCase=(limitations=["No behavior claim."])=>({
+  id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
+  method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
+  limitations,reproduction:["Run the fixture."],
+});
 function fixtureFor(value){
   const bytes=Buffer.from(JSON.stringify(value));
   const manifest={schema_version:1, base_url:"https://yohi.github.io/agent-compass/",
@@ -256,16 +277,7 @@ test("overview restores saved JST and rejects an invalid timezone preference",as
   }
 });
 test("practice cards localize not_verified and apply role-specific badges",async()=>{
-  const registry={
-    ...normal,
-    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
-    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
-    practices:[{
-      id:"BP-001",target:"opencode",category:"review",status:"active",
-      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
-      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
-    }],
-  };
+  const registry=empiricalRegistry();
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);
@@ -281,6 +293,8 @@ test("practice cards localize not_verified and apply role-specific badges",async
         role+" should have a semantic badge class");
     }
     assert.equal(registry.practices[0].local_eval,"not_verified");
+    assert.match(card.textContent,/評価ケースなし/);
+    assert.doesNotMatch(card.textContent,/状態は未検証のまま/);
     assert.ok(descendants.some(node=>node!==badge
       &&node.textContent.includes("2026-12-01")));
     h.get("language").fire("click");
@@ -289,6 +303,88 @@ test("practice cards localize not_verified and apply role-specific badges",async
     visitEnglish(englishCard);
     assert.equal(englishNodes.find(node=>(node.className||"").includes("tag-evaluation")).textContent,"not_verified");
     assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"Display in JST");
+  }finally{
+    h.cleanup();
+  }
+});
+test("missing public empirical evidence is unknown rather than explicit NOT_RUN in both languages",async()=>{
+  const registry=empiricalRegistry({evaluationCases:[empiricalCase()]});
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    let card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/公開実測証拠なし/);
+    assert.match(card.textContent,/実行状態は未観測/);
+    assert.doesNotMatch(card.textContent,/NOT_RUN/);
+    h.get("language").fire("click");
+    card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/No published empirical evidence/);
+    assert.match(card.textContent,/Execution status is unobserved/);
+    assert.doesNotMatch(card.textContent,/NOT_RUN/);
+  }finally{
+    h.cleanup();
+  }
+});
+test("explicit execution states and result labels stay distinct in Japanese and English",async()=>{
+  const registry=empiricalRegistry({
+    evaluationCases:[empiricalCase()],
+    evaluationEvidence:[
+      ["NOT_RUN","not_verified"],["failed","not_verified"],["UNKNOWN","not_verified"],
+      ["executed","supported"],["executed","mixed"],["executed","contradicted"],
+    ].map(([execution_status,result],index)=>({
+      evaluation_id:"EV-"+index,practice_id:"BP-001",case_id:"CASE-1",
+      execution_status,result,provenance:"synthetic_fixture",
+      environment:{python:"fixture"},target_commit:"a".repeat(40),
+      evidence_ref:"synthetic://fixture/EV-"+index,
+    })),
+  });
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    let card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/合成Fixture/);
+    assert.match(card.textContent,/未実行/);
+    assert.match(card.textContent,/失敗/);
+    assert.match(card.textContent,/不明（明示record）/);
+    assert.match(card.textContent,/支持/);
+    assert.match(card.textContent,/一部一致/);
+    assert.match(card.textContent,/反証/);
+    h.get("language").fire("click");
+    card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/SYNTHETIC FIXTURE/);
+    assert.match(card.textContent,/NOT_RUN \(explicit record\)/);
+    assert.match(card.textContent,/Failed \(explicit record\)/);
+    assert.match(card.textContent,/UNKNOWN \(explicit record\)/);
+    assert.match(card.textContent,/Supported/);
+    assert.match(card.textContent,/Mixed/);
+    assert.match(card.textContent,/Contradicted/);
+  }finally{
+    h.cleanup();
+  }
+});
+test("practice cards separate official sources from explicitly synthetic empirical fixtures",async()=>{
+  const registry=empiricalRegistry({
+    publisher:"Official Publisher",
+    evaluationCases:[empiricalCase(["Does not measure agent effectiveness."])],
+    evaluationEvidence:[{
+      evaluation_id:"EV-FIXTURE",practice_id:"BP-001",case_id:"CASE-1",
+      execution_status:"executed",result:"supported",provenance:"synthetic_fixture",
+      environment:{python:"fixture"},target_commit:"a".repeat(40),
+      evidence_ref:"synthetic://fixture/EV-FIXTURE",
+    }],
+  });
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    const card=h.get("practice-list").children[0];
+    const text=card.textContent;
+    assert.match(text,/Official Publisher/);
+    assert.match(text,/ローカル実測証拠/);
+    assert.match(text,/A narrow fixture claim\./);
+    assert.match(text,/合成Fixture/);
+    assert.match(text,/Does not measure agent effectiveness\./);
+    assert.match(text,/EV-FIXTURE/);
+    assert.equal(registry.practices[0].local_eval,"not_verified");
   }finally{
     h.cleanup();
   }

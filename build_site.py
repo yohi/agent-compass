@@ -13,6 +13,7 @@ import tempfile
 import agent_exports
 import auditor
 import compass
+import evaluation
 import generator
 import knowledge_changelog
 import model_selection
@@ -24,6 +25,8 @@ REGISTRY_INPUTS = (
     "registry/practices.json",
     "registry/sources.json",
     "registry/targets.json",
+    "registry/evaluation-cases.json",
+    "registry/evaluation-evidence.json",
     "registry/generation.json",
     "registry/model-selection.json",
     "registry/audit.json",
@@ -83,12 +86,21 @@ def registry_snapshot(repo, commit, destination):
     return destination
 
 
-def _load_registry_inputs(root, today_utc):
-    sources, targets, practices = compass.load_registry(root)
+def _load_registry_inputs(root, today_utc, *, git_root=None):
+    sources, targets, practices = compass.load_registry(
+        root, git_root=Path(root) if git_root is None else git_root
+    )
     data = generator.load_generation(targets, practices, root)
     rules = auditor.load_rules(practices, root)
     selection = model_selection.snapshot(model_selection.load(root), today_utc)
-    return sources, targets, practices, data, rules, selection
+    evaluation_cases = evaluation.load_cases(Path(root) / "registry" / "evaluation-cases.json")
+    evaluation_evidence = compass.read_json(
+        Path(root) / "registry" / "evaluation-evidence.json"
+    )
+    return (
+        sources, targets, practices, data, rules, selection,
+        evaluation_cases, evaluation_evidence,
+    )
 
 
 def build(
@@ -108,14 +120,14 @@ def build(
     if source_commit is None and strict_history:
         raise ValueError("strict public build requires registry data from an exact Git tree")
     if source_commit is None:
-        sources, targets, practices, data, rules, selection = _load_registry_inputs(
-            ROOT, today_utc,
+        sources, targets, practices, data, rules, selection, evaluation_cases, evaluation_evidence = _load_registry_inputs(
+            ROOT, today_utc, git_root=ROOT,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="agent-compass-registry-") as temporary:
             registry_root = registry_snapshot(ROOT, source_commit, temporary)
-            sources, targets, practices, data, rules, selection = _load_registry_inputs(
-                registry_root, today_utc,
+            sources, targets, practices, data, rules, selection, evaluation_cases, evaluation_evidence = _load_registry_inputs(
+                registry_root, today_utc, git_root=ROOT,
             )
     if source_commit is not None and attribution_commit() != source_commit:
         if strict_history:
@@ -169,6 +181,8 @@ def build(
         },
         "profiles": profiles,
         "model_selection": selection,
+        "evaluation_cases": evaluation_cases["cases"],
+        "evaluation_evidence": evaluation_evidence["evaluations"],
     }
     metadata.update(knowledge_changelog.snapshot_metadata(
         changelog,
