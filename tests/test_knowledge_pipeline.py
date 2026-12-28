@@ -1164,6 +1164,71 @@ class KnowledgePipelineTests(unittest.TestCase):
                     {f"stale-{index:02}" for index in range(pool_size)},
                 )
 
+    def test_mixed_full_due_pool_rotates_only_stale_context_fit_remainders(self):
+        stale_ids = {f"stale-{index:02}" for index in range(9)}
+        context_ids = {f"context-{index:02}" for index in range(8)}
+        sources = [
+            {
+                "id": ident,
+                "verification_state": "STALE",
+                "last_attempt_at": "2026-11-01T00:00:00Z",
+            }
+            for ident in sorted(stale_ids)
+        ] + [{
+            "id": "zz-unverified",
+            "verification_state": "UNVERIFIED",
+            "content_sha256": None,
+            "last_attempt_at": None,
+        }] + [
+            {
+                "id": ident, "verification_state": "ACTIVE",
+                "content_sha256": "a" * 64, "expires": "2027-12-31",
+                "last_attempt_at": None,
+            }
+            for ident in sorted(context_ids)
+        ]
+        selected_stale_once = set()
+
+        for offset in range(30):
+            today = (
+                datetime(2026, 12, 1, tzinfo=timezone.utc)
+                + timedelta(days=offset)
+            ).date().isoformat()
+            due = knowledge_domains.select_revalidation(sources, [], [], today)
+            due_ids = [row["source_id"] for row in due]
+            self.assertEqual(len(due_ids), 10)
+            self.assertEqual(due_ids.count("zz-unverified"), 1)
+            self.assertEqual(due_ids.index("zz-unverified"), 9)
+            self.assertEqual(
+                {ident for ident in due_ids if ident.startswith("stale-")},
+                stale_ids,
+            )
+
+            selected, held = knowledge_pipeline._select_resume_sources(
+                due, set(), {"candidate": context_ids},
+                {row["id"] for row in sources}, set(), today,
+            )
+            repeated_due = knowledge_domains.select_revalidation(
+                sources, [], [], today,
+            )
+            repeated, repeated_held = knowledge_pipeline._select_resume_sources(
+                repeated_due, set(), {"candidate": context_ids},
+                {row["id"] for row in sources}, set(), today,
+            )
+            selected_ids = [row["source_id"] for row in selected]
+
+            self.assertEqual(selected, repeated)
+            self.assertEqual(held, repeated_held)
+            self.assertEqual(len(selected_ids), len(set(selected_ids)))
+            self.assertLessEqual(len(selected_ids), 10)
+            self.assertTrue(context_ids <= set(selected_ids))
+            self.assertEqual(held, [])
+            selected_stale_once.update(
+                ident for ident in selected_ids if ident in stale_ids
+            )
+
+        self.assertEqual(selected_stale_once, stale_ids)
+
     def test_explicit_protective_sources_are_not_evicted_for_context(self):
         due = [
             {
