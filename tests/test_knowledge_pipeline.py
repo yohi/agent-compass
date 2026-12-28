@@ -1,4 +1,5 @@
 import copy
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -508,6 +509,45 @@ def raising_exchange(error):
         raise error
 
     return exchange
+
+
+def provider_pipeline_fixture(
+    test_case, *, store_type=CountingStore, status=429,
+    reason="rate limited", response_body=None,
+):
+    from urllib.error import HTTPError
+
+    candidate = make_candidate()
+    candidate["state"] = "VALIDATED"
+    state = empty_state()
+    state["candidates"][candidate["candidate_id"]] = candidate
+    store = store_type(state)
+    endpoint = ReceiptPipelineEndpoint()
+    route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
+    provider = knowledge_curator.CuratorProvider(
+        [route], {"groq": "synthetic-key"}, endpoint,
+    )
+    http_error = HTTPError(
+        "https://provider.invalid/chat/completions",
+        status,
+        reason,
+        {},
+        response_body,
+    )
+    test_case.addCleanup(http_error.close)
+    return candidate, store, endpoint, route, provider, http_error
+
+
+@contextmanager
+def fenced_provider_http_error(provider, endpoint, http_error):
+    with patch(
+        "advisory._prepare_http_json",
+        side_effect=lambda *_args, **_kwargs: raising_exchange(http_error),
+    ) as transport, patch("knowledge_curator.time.sleep"):
+        fenced = knowledge_pipeline._FencedProvider(
+            provider, endpoint, 7, endpoint.runtime,
+        )
+        yield fenced, transport
 
 
 def stale_recovered_under_dual_change(candidate, endpoint, *, runtime_blob="d" * 40):
@@ -2873,34 +2913,12 @@ class KnowledgePipelineTests(unittest.TestCase):
 
     def test_confirmed_provider_http_error_is_consumed_after_successful_fence(self):
         from io import BytesIO
-        from urllib.error import HTTPError
 
-        candidate = make_candidate()
-        candidate["state"] = "VALIDATED"
-        state = empty_state()
-        state["candidates"][candidate["candidate_id"]] = candidate
-        store = CountingStore(state)
-        endpoint = ReceiptPipelineEndpoint()
-        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
-        provider = knowledge_curator.CuratorProvider(
-            [route], {"groq": "synthetic-key"}, endpoint,
-        )
         response_stream = BytesIO(b"not found")
-        http_error = HTTPError(
-            "https://provider.invalid/chat/completions",
-            404,
-            "not found",
-            {},
-            response_stream,
+        candidate, store, endpoint, _, provider, http_error = provider_pipeline_fixture(
+            self, status=404, reason="not found", response_body=response_stream,
         )
-        self.addCleanup(http_error.close)
-        with patch(
-            "advisory._prepare_http_json",
-            side_effect=lambda *_args, **_kwargs: raising_exchange(http_error),
-        ) as transport, patch("knowledge_curator.time.sleep"):
-            fenced = knowledge_pipeline._FencedProvider(
-                provider, endpoint, 7, endpoint.runtime,
-            )
+        with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             outcome = knowledge_curator.curate(
                 candidate, make_context(candidate), store, fenced, None,
                 AdvancingFixtureClock(), pipeline_authority(endpoint),
@@ -2919,22 +2937,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertTrue(response_stream.closed)
 
     def test_provider_http_error_with_failed_post_effect_fence_stays_reserved(self):
-        from urllib.error import HTTPError
-
-        candidate = make_candidate()
-        candidate["state"] = "VALIDATED"
-        state = empty_state()
-        state["candidates"][candidate["candidate_id"]] = candidate
-        store = CountingStore(state)
-        endpoint = ReceiptPipelineEndpoint()
-        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
-        provider = knowledge_curator.CuratorProvider(
-            [route], {"groq": "synthetic-key"}, endpoint,
-        )
-        http_error = HTTPError(
-            "https://provider.invalid/chat/completions", 429, "rate limited", {}, None,
-        )
-        self.addCleanup(http_error.close)
+        candidate, store, endpoint, _, provider, http_error = provider_pipeline_fixture(self)
         original_read = endpoint.read_master_control
         reads = 0
 
@@ -2946,13 +2949,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             return original_read()
 
         endpoint.read_master_control = interrupted_post_read
-        with patch(
-            "advisory._prepare_http_json",
-            side_effect=lambda *_args, **_kwargs: raising_exchange(http_error),
-        ) as transport, patch("knowledge_curator.time.sleep"):
-            fenced = knowledge_pipeline._FencedProvider(
-                provider, endpoint, 7, endpoint.runtime,
-            )
+        with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             outcome = knowledge_curator.curate(
                 candidate, make_context(candidate), store, fenced, None,
                 AdvancingFixtureClock(), pipeline_authority(endpoint),
@@ -3300,13 +3297,6 @@ class KnowledgePipelineTests(unittest.TestCase):
                 self.assertFalse(outcome.get("authenticated"))
 
     def test_provider_response_settlement_commit_failure_does_not_retry(self):
-        from urllib.error import HTTPError
-
-        candidate = make_candidate()
-        candidate["state"] = "VALIDATED"
-        state = empty_state()
-        state["candidates"][candidate["candidate_id"]] = candidate
-
         class FailingSettlementStore(CountingStore):
             def commit(self, expected_head, next_state):
                 if self.commit_calls == 1:
@@ -3314,23 +3304,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                     raise OSError("synthetic settlement write failure")
                 return super().commit(expected_head, next_state)
 
-        store = FailingSettlementStore(state)
-        endpoint = ReceiptPipelineEndpoint()
-        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
-        provider = knowledge_curator.CuratorProvider(
-            [route], {"groq": "synthetic-key"}, endpoint,
+        candidate, store, endpoint, _, provider, http_error = provider_pipeline_fixture(
+            self, store_type=FailingSettlementStore,
         )
-        http_error = HTTPError(
-            "https://provider.invalid/chat/completions", 429, "rate limited", {}, None,
-        )
-        self.addCleanup(http_error.close)
-        with patch(
-            "advisory._prepare_http_json",
-            side_effect=lambda *_args, **_kwargs: raising_exchange(http_error),
-        ) as transport, patch("knowledge_curator.time.sleep"):
-            fenced = knowledge_pipeline._FencedProvider(
-                provider, endpoint, 7, endpoint.runtime,
-            )
+        with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             with self.assertRaisesRegex(OSError, "synthetic settlement write failure"):
                 knowledge_curator.curate(
                     candidate, make_context(candidate), store, fenced, None,
@@ -3345,26 +3322,9 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(durable["budgets"]["curator"]["monthly"], 1)
 
     def test_http_error_during_provider_request_preparation_is_not_a_response(self):
-        from urllib.error import HTTPError
-
-        candidate = make_candidate()
-        candidate["state"] = "VALIDATED"
-        state = empty_state()
-        state["candidates"][candidate["candidate_id"]] = candidate
-        store = CountingStore(state)
-        endpoint = ReceiptPipelineEndpoint()
-        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
-        provider = knowledge_curator.CuratorProvider(
-            [route], {"groq": "synthetic-key"}, endpoint,
+        candidate, store, endpoint, _, provider, setup_error = provider_pipeline_fixture(
+            self, status=404, reason="synthetic setup error",
         )
-        setup_error = HTTPError(
-            "https://provider.invalid/chat/completions",
-            404,
-            "synthetic setup error",
-            {},
-            None,
-        )
-        self.addCleanup(setup_error.close)
         prepared = 0
 
         def fail_during_setup(*_args, **_kwargs):
@@ -3402,13 +3362,6 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(durable["budgets"]["curator"]["monthly"], 2)
 
     def test_provider_response_settlement_cas_conflict_does_not_retry(self):
-        from urllib.error import HTTPError
-
-        candidate = make_candidate()
-        candidate["state"] = "VALIDATED"
-        state = empty_state()
-        state["candidates"][candidate["candidate_id"]] = candidate
-
         class ConflictingSettlementStore(CountingStore):
             def commit(self, expected_head, next_state):
                 if self.commit_calls == 1:
@@ -3417,23 +3370,10 @@ class KnowledgePipelineTests(unittest.TestCase):
                     super().commit(current_head, current)
                 return super().commit(expected_head, next_state)
 
-        store = ConflictingSettlementStore(state)
-        endpoint = ReceiptPipelineEndpoint()
-        route = {"provider": "groq", "model": "openai/gpt-oss-120b", "max_tokens": 1024}
-        provider = knowledge_curator.CuratorProvider(
-            [route], {"groq": "synthetic-key"}, endpoint,
+        candidate, store, endpoint, _, provider, http_error = provider_pipeline_fixture(
+            self, store_type=ConflictingSettlementStore,
         )
-        http_error = HTTPError(
-            "https://provider.invalid/chat/completions", 429, "rate limited", {}, None,
-        )
-        self.addCleanup(http_error.close)
-        with patch(
-            "advisory._prepare_http_json",
-            side_effect=lambda *_args, **_kwargs: raising_exchange(http_error),
-        ) as transport, patch("knowledge_curator.time.sleep"):
-            fenced = knowledge_pipeline._FencedProvider(
-                provider, endpoint, 7, endpoint.runtime,
-            )
+        with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             with self.assertRaisesRegex(ValueError, "state_head_changed"):
                 knowledge_curator.curate(
                     candidate, make_context(candidate), store, fenced, None,
