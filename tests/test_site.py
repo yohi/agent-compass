@@ -45,23 +45,53 @@ class SiteTests(unittest.TestCase):
         self.assertEqual(evidence, {"schema_version": 1, "evaluations": []})
         self.assertEqual(data["evaluation_cases"], cases["evaluation_cases"])
         self.assertEqual(data["evaluation_evidence"], [])
+        methods = {item["method"] for item in cases["evaluation_cases"]}
+        self.assertTrue({
+            "static_instruction_artifact_check",
+            "fixed_command_execution",
+            "reported_runtime_observation",
+        }.issubset(methods))
+        app_source = (build_site.ROOT / "web/app.js").read_text(encoding="utf-8")
+        self.assertIn("Static Artifact", app_source)
+        self.assertIn("Command Execution", app_source)
+        self.assertIn("Runtime Observation", app_source)
+        self.assertIn("reported_runtime_observation", app_source)
+        self.assertIn("execution_attestation", app_source)
         for path, raw in api_bytes.items():
             self.assertEqual(
                 manifest["files"][path],
                 {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
             )
 
+    def test_root_agent_commands_use_python3_launcher(self):
+        instructions = (build_site.ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        command_lines = instructions.split("## Commands\n", 1)[1].split("\n\n", 1)[0].splitlines()
+        self.assertEqual(
+            command_lines[:3],
+            [
+                "- python3 compass.py validate",
+                "- python3 compass.py render --check",
+                "- python3 -m unittest discover -s tests -v",
+            ],
+        )
+
     def test_public_build_rejects_self_consistent_evidence_for_missing_commit(self):
         source_commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=build_site.ROOT, text=True,
             capture_output=True, check=True,
         ).stdout.strip()
-        evidence = evaluation.run_case(
-            "bp-001-root-agent-command-contract",
-            build_site.ROOT,
-            commit=source_commit,
-            environment=evaluation.current_environment(),
-        )
+        old_commit = "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a"
+        old_agents = evaluation.read_case_blob(build_site.ROOT, old_commit, "AGENTS.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            evaluation_root = Path(tmp)
+            (evaluation_root / "AGENTS.md").write_bytes(old_agents)
+            evidence = evaluation.run_case(
+                "bp-001-root-agent-command-contract",
+                evaluation_root,
+                commit=old_commit,
+                environment=evaluation.current_environment(),
+                git_root=build_site.ROOT,
+            )
         evidence["target_commit"] = "f" * 40
         evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
         evidence["evaluation_id"] = evaluation._evaluation_id(
