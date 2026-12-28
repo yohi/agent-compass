@@ -6,6 +6,7 @@ import json
 import platform
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 
@@ -25,6 +26,8 @@ EVIDENCE_FIELDS = {
 }
 STATUSES = {"executed", "NOT_RUN", "failed", "UNKNOWN"}
 RESULTS = {"supported", "mixed", "contradicted", "not_verified"}
+ENVIRONMENT_FIELDS = {"python", "os", "os_release"}
+MAX_CASE_BLOB_BYTES = 1024 * 1024
 
 
 def _require(condition, message):
@@ -115,13 +118,69 @@ def _case_by_id(case_id, cases):
     return matches[0]
 
 
-def run_case(case_id, root, *, commit, environment):
+def read_case_blob(git_root, commit, case_path):
+    _require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid target commit")
+    _require(case_path == "AGENTS.md", "unsupported evaluation input path")
+    root = Path(git_root).resolve(strict=True)
+
+    def git_output(*args):
+        try:
+            result = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(root), *args],
+                check=False,
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise ValueError("target commit is unavailable") from exc
+        _require(result.returncode == 0, "target commit is unavailable")
+        return result.stdout
+
+    repository_root = git_output("rev-parse", "--show-toplevel").decode().strip()
+    _require(Path(repository_root).resolve() == root, "target Git root is invalid")
+    resolved_commit = git_output("rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
+    _require(resolved_commit == commit, "target commit is unavailable")
+    blob_oid = git_output("rev-parse", "--verify", f"{commit}:{case_path}").decode().strip()
+    _require(re.fullmatch(r"[0-9a-f]{40}", blob_oid) is not None,
+             "target case blob is unavailable")
+    object_type = git_output("cat-file", "-t", blob_oid).decode().strip()
+    _require(object_type == "blob", "target case blob is unavailable")
+    try:
+        blob_size = int(git_output("cat-file", "-s", blob_oid).decode().strip())
+    except ValueError as exc:
+        raise ValueError("target case blob is unavailable") from exc
+    _require(0 <= blob_size <= MAX_CASE_BLOB_BYTES, "target case blob exceeds size limit")
+    raw = git_output("cat-file", "blob", blob_oid)
+    _require(len(raw) == blob_size, "target case blob is unavailable")
+    return raw
+
+
+def _validated_environment(environment):
+    return (
+        isinstance(environment, dict)
+        and set(environment) == ENVIRONMENT_FIELDS
+        and all(
+            isinstance(value, str) and value and len(value) <= 128
+            for value in environment.values()
+        )
+    )
+
+
+def _observe(case, raw):
+    text = raw.decode("utf-8")
+    return [
+        {"id": check["id"], "passed": check["contains"] in text}
+        for check in case["checks"]
+    ]
+
+
+def run_case(case_id, root, *, commit, environment, git_root=None):
     cases = load_cases(ROOT / "registry/evaluation-cases.json")
     case = _case_by_id(case_id, cases)
     _require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid target commit")
-    _require(isinstance(environment, dict) and environment
-             and all(isinstance(key, str) and isinstance(value, str) and value
-                     for key, value in environment.items()), "invalid execution environment")
+    _require(_validated_environment(environment), "invalid execution environment")
+    git_root = root if git_root is None else git_root
+    committed_raw = read_case_blob(git_root, commit, case["input"]["path"])
     root_path = Path(root).resolve()
     path = (root_path / case["input"]["path"]).resolve(strict=True)
     try:
@@ -129,13 +188,10 @@ def run_case(case_id, root, *, commit, environment):
     except ValueError as exc:
         raise ValueError("evaluation input must stay within root") from exc
     raw = path.read_bytes()
-    input_sha256 = _sha256(raw)
+    _require(raw == committed_raw, "working input does not match target commit blob")
+    input_sha256 = _sha256(committed_raw)
     _require(input_sha256 == case["input"]["sha256"], "evaluation input identity mismatch")
-    text = raw.decode("utf-8")
-    observations = [
-        {"id": check["id"], "passed": check["contains"] in text}
-        for check in case["checks"]
-    ]
+    observations = _observe(case, committed_raw)
     passed = [item["passed"] for item in observations]
     if all(passed):
         result = "supported"
@@ -196,9 +252,7 @@ def _validate_evidence_context(evidence, case, practices, expected_commit):
              and COMMIT.fullmatch(evidence["target_commit"]), "invalid target commit")
     if expected_commit is not None:
         _require(evidence["target_commit"] == expected_commit, "target commit mismatch")
-    _require(isinstance(evidence["environment"], dict) and evidence["environment"]
-             and all(isinstance(key, str) and isinstance(value, str) and value
-                     for key, value in evidence["environment"].items()),
+    _require(_validated_environment(evidence["environment"]),
              "invalid execution environment")
     _require(evidence["input_sha256"] == case["input"]["sha256"]
              and SHA256.fullmatch(evidence["input_sha256"]), "input identity mismatch")
@@ -220,7 +274,7 @@ def _validate_evidence_context(evidence, case, practices, expected_commit):
              "missing evidence reference")
 
 
-def _validate_observations(evidence, case):
+def _validate_observations(evidence, case, committed_raw):
     if evidence["execution_status"] != "executed":
         _require(evidence["result"] == "not_verified",
                  "NOT_RUN or failed execution cannot support a result")
@@ -238,6 +292,11 @@ def _validate_observations(evidence, case):
     )
     _require(evidence["result"] == _derive_result(observations),
              "evaluation result conflicts with observations")
+    expected = _observe(case, committed_raw)
+    _require(observations == expected,
+             "evaluation observations do not match target blob")
+    _require(evidence["result"] == _derive_result(expected),
+             "evaluation result does not match target blob")
 
 
 def _validate_evidence_digests(evidence):
@@ -261,7 +320,7 @@ def _validate_evidence_digests(evidence):
              "evidence digest mismatch")
 
 
-def validate_evidence(evidence, cases, practices, *, expected_commit=None):
+def validate_evidence(evidence, cases, practices, *, expected_commit=None, git_root=ROOT):
     _require(isinstance(evidence, dict) and set(evidence) == EVIDENCE_FIELDS,
              "invalid evidence fields")
     _require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1,
@@ -269,18 +328,28 @@ def validate_evidence(evidence, cases, practices, *, expected_commit=None):
     _require(evidence["provenance"] == "local_execution", "synthetic evidence cannot be accepted")
     case = _case_by_id(evidence["case_id"], cases)
     _validate_evidence_context(evidence, case, practices, expected_commit)
-    _validate_observations(evidence, case)
+    committed_raw = read_case_blob(git_root, evidence["target_commit"], case["input"]["path"])
+    input_sha256 = _sha256(committed_raw)
+    _require(input_sha256 == case["input"]["sha256"]
+             and evidence["input_sha256"] == input_sha256,
+             "input identity mismatch with target commit blob")
+    _validate_observations(evidence, case, committed_raw)
     _validate_evidence_digests(evidence)
     return evidence
 
 
-def registry_candidate(evidence, cases, practices):
-    validate_evidence(evidence, cases, practices)
+def registry_candidate(evidence, cases, practices, *, git_root=ROOT):
+    validate_evidence(evidence, cases, practices, git_root=git_root)
     return {
         "schema_version": 1,
         "practice_id": evidence["practice_id"],
         "case_id": evidence["case_id"],
-        "proposed_local_eval": evidence["result"],
+        "case_result": evidence["result"],
+        "decision": "no_change",
+        "practice_local_eval": practices[evidence["practice_id"]]["local_eval"],
+        "reason": "case-level result does not change Practice-wide state",
+        "deterministic_reproduction": "verified",
+        "execution_attestation": "unverified",
         "evidence_ref": evidence["evidence_ref"],
         "evidence": {
             key: evidence[key]

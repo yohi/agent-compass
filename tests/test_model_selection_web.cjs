@@ -281,6 +281,8 @@ test("practice cards localize not_verified and apply role-specific badges",async
         role+" should have a semantic badge class");
     }
     assert.equal(registry.practices[0].local_eval,"not_verified");
+    assert.match(card.textContent,/評価ケースなし/);
+    assert.doesNotMatch(card.textContent,/状態は未検証のまま/);
     assert.ok(descendants.some(node=>node!==badge
       &&node.textContent.includes("2026-12-01")));
     h.get("language").fire("click");
@@ -289,6 +291,88 @@ test("practice cards localize not_verified and apply role-specific badges",async
     visitEnglish(englishCard);
     assert.equal(englishNodes.find(node=>(node.className||"").includes("tag-evaluation")).textContent,"not_verified");
     assert.equal(h.get("timezone-toggle").getAttribute("aria-label"),"Display in JST");
+  }finally{
+    h.cleanup();
+  }
+});
+test("missing public empirical evidence is unknown rather than explicit NOT_RUN in both languages",async()=>{
+  const registry={
+    ...normal,
+    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
+    practices:[{
+      id:"BP-001",target:"opencode",category:"review",status:"active",
+      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+    }],
+    evaluation_cases:[{
+      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
+      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
+      limitations:["No behavior claim."],reproduction:["Run the fixture."],
+    }],
+    evaluation_evidence:[],
+  };
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    let card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/公開実測証拠なし/);
+    assert.match(card.textContent,/実行状態は未観測/);
+    assert.doesNotMatch(card.textContent,/NOT_RUN/);
+    h.get("language").fire("click");
+    card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/No published empirical evidence/);
+    assert.match(card.textContent,/Execution status is unobserved/);
+    assert.doesNotMatch(card.textContent,/NOT_RUN/);
+  }finally{
+    h.cleanup();
+  }
+});
+test("explicit execution states and result labels stay distinct in Japanese and English",async()=>{
+  const registry={
+    ...normal,
+    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
+    practices:[{
+      id:"BP-001",target:"opencode",category:"review",status:"active",
+      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+    }],
+    evaluation_cases:[{
+      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
+      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
+      limitations:["No behavior claim."],reproduction:["Run the fixture."],
+    }],
+    evaluation_evidence:[
+      ["NOT_RUN","not_verified"],["failed","not_verified"],["UNKNOWN","not_verified"],
+      ["executed","supported"],["executed","mixed"],["executed","contradicted"],
+    ].map(([execution_status,result],index)=>({
+      evaluation_id:"EV-"+index,practice_id:"BP-001",case_id:"CASE-1",
+      execution_status,result,provenance:"synthetic_fixture",
+      environment:{python:"fixture"},target_commit:"a".repeat(40),
+      evidence_ref:"synthetic://fixture/EV-"+index,
+    })),
+  };
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    let card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/合成Fixture/);
+    assert.match(card.textContent,/未実行/);
+    assert.match(card.textContent,/失敗/);
+    assert.match(card.textContent,/不明（明示record）/);
+    assert.match(card.textContent,/支持/);
+    assert.match(card.textContent,/一部一致/);
+    assert.match(card.textContent,/反証/);
+    h.get("language").fire("click");
+    card=h.get("practice-list").children[0];
+    assert.match(card.textContent,/SYNTHETIC FIXTURE/);
+    assert.match(card.textContent,/NOT_RUN \(explicit record\)/);
+    assert.match(card.textContent,/Failed \(explicit record\)/);
+    assert.match(card.textContent,/UNKNOWN \(explicit record\)/);
+    assert.match(card.textContent,/Supported/);
+    assert.match(card.textContent,/Mixed/);
+    assert.match(card.textContent,/Contradicted/);
   }finally{
     h.cleanup();
   }

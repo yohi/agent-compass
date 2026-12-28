@@ -86,8 +86,10 @@ def registry_snapshot(repo, commit, destination):
     return destination
 
 
-def _load_registry_inputs(root, today_utc):
-    sources, targets, practices = compass.load_registry(root)
+def _load_registry_inputs(root, today_utc, *, git_root=None):
+    sources, targets, practices = compass.load_registry(
+        root, git_root=Path(root) if git_root is None else git_root
+    )
     data = generator.load_generation(targets, practices, root)
     rules = auditor.load_rules(practices, root)
     selection = model_selection.snapshot(model_selection.load(root), today_utc)
@@ -119,13 +121,13 @@ def build(
         raise ValueError("strict public build requires registry data from an exact Git tree")
     if source_commit is None:
         sources, targets, practices, data, rules, selection, evaluation_cases, evaluation_evidence = _load_registry_inputs(
-            ROOT, today_utc,
+            ROOT, today_utc, git_root=ROOT,
         )
     else:
         with tempfile.TemporaryDirectory(prefix="agent-compass-registry-") as temporary:
             registry_root = registry_snapshot(ROOT, source_commit, temporary)
             sources, targets, practices, data, rules, selection, evaluation_cases, evaluation_evidence = _load_registry_inputs(
-                registry_root, today_utc,
+                registry_root, today_utc, git_root=ROOT,
             )
     if source_commit is not None and attribution_commit() != source_commit:
         if strict_history:

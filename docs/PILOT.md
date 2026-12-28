@@ -77,8 +77,11 @@ fixed repository-root `AGENTS.md` contains three declared validation commands.
 It does not test instruction loading or agent behavior, and its result must not
 be interpreted as evidence of Practice effectiveness. Validation rejects
 synthetic provenance, mismatched identities or scope, invalid digests, and
-results inconsistent with observed checks. `eval candidate` prints a proposal
-only; it does not change Practice or Model Selection state. The production
+results inconsistent with the target commit's Git blob. Validation does not
+authenticate the original executor, timestamp, or environment. `eval candidate`
+retains the narrow case result but returns `decision: no_change` and the current
+Practice-wide value; it never proposes promoting that value and does not change
+Practice or Model Selection state. The production
 evaluation evidence registry stays empty unless a separately authorized,
 reviewed evidence publication is made.
 

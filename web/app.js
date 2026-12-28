@@ -111,7 +111,10 @@ function appendEmpiricalEvaluation(cardNode,p){
   const cases=(data.evaluation_cases||[]).filter(item=>item.practice_id===p.id);
   const records=(data.evaluation_evidence||[]).filter(item=>item.practice_id===p.id);
   if(!cases.length){
-    section.append(el("p",tr("評価ケースなし。状態は未検証のままです。","No evaluation case. Status remains not_verified."),"muted"));
+    section.append(el("p",tr(
+      "評価ケースなし。公開実測証拠なし。Practice状態はここから判断できません。",
+      "No evaluation case or published empirical evidence. Practice status cannot be inferred here."
+    ),"muted"));
   }
   for(const item of cases){
     const group=el("div",undefined,"evaluation-case");
@@ -121,15 +124,32 @@ function appendEmpiricalEvaluation(cardNode,p){
     group.append(el("p",tr("範囲：","Scope: ")+JSON.stringify(item.scope),"muted"));
     const matching=records.filter(record=>record.case_id===item.id);
     if(!matching.length){
-      group.append(el("p",tr("NOT_RUN · 未検証。公開済み実測証拠はありません。","NOT_RUN · not_verified. No published empirical evidence."),"tag"));
+      group.append(el("p",tr(
+        "公開実測証拠なし。実行状態は未観測（UNKNOWN）。",
+        "No published empirical evidence. Execution status is unobserved (UNKNOWN)."
+      ),"tag"));
     }
     for(const record of matching){
       const fixture=record.provenance!=="local_execution";
+      const executionLabels={
+        NOT_RUN:tr("未実行（明示record）","NOT_RUN (explicit record)"),
+        failed:tr("失敗（明示record）","Failed (explicit record)"),
+        UNKNOWN:tr("不明（明示record）","UNKNOWN (explicit record)"),
+        executed:tr("実行済み","Executed"),
+      };
+      const resultLabels={
+        supported:tr("支持","Supported"),
+        mixed:tr("一部一致","Mixed"),
+        contradicted:tr("反証","Contradicted"),
+        not_verified:tr("未検証","Not verified"),
+      };
       group.append(el("p",fixture
         ?tr("合成Fixture · 実測結果ではありません","SYNTHETIC FIXTURE · not an actual measurement")
         :tr("ローカル実行証拠","Local execution evidence"),"tag"));
-      group.append(el("p",tr("実行状態：","Execution: ")+record.execution_status
-        +" · "+tr("判定：","Result: ")+record.result,"muted"));
+      group.append(el("p",tr("実行状態：","Execution: ")
+        +(executionLabels[record.execution_status]||record.execution_status)
+        +" · "+tr("判定：","Result: ")
+        +(resultLabels[record.result]||record.result),"muted"));
       group.append(el("p",tr("環境：","Environment: ")+JSON.stringify(record.environment),"muted"));
       group.append(el("p",tr("対象Commit：","Target commit: ")+record.target_commit,"muted"));
       group.append(el("p",tr("証拠参照：","Evidence reference: ")+record.evidence_ref,"muted"));

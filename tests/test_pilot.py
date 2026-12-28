@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from urllib.error import HTTPError
@@ -139,20 +140,65 @@ class PilotTests(unittest.TestCase):
                 self.assertIsNone(
                     self.invoke_main(["eval", "validate", "--evidence", str(path)])
                 )
-            self.assertTrue(json.loads(validation_output.getvalue())["valid"])
+            validation = json.loads(validation_output.getvalue())
+            self.assertTrue(validation["valid"])
+            self.assertEqual(validation["deterministic_reproduction"], "verified")
+            self.assertEqual(validation["execution_attestation"], "unverified")
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertIsNone(
                     self.invoke_main(["eval", "candidate", "--evidence", str(path)])
                 )
         candidate = json.loads(output.getvalue())
-        self.assertEqual(candidate["proposed_local_eval"], "supported")
+        self.assertEqual(candidate["case_result"], "supported")
+        self.assertEqual(candidate["decision"], "no_change")
+        self.assertEqual(
+            candidate["practice_local_eval"],
+            pilot.compass.load_registry()[2]["BP-001"]["local_eval"],
+        )
+        self.assertNotIn("proposed_local_eval", candidate)
         self.assertFalse(candidate["automatic_write"])
+        self.assertEqual(candidate["deterministic_reproduction"], "verified")
+        self.assertEqual(candidate["execution_attestation"], "unverified")
         _, _, practices_after = pilot.compass.load_registry()
         self.assertEqual(practices_after, before)
         self.assertEqual(
             before_bytes, (practices_file.read_bytes(), model_selection_file.read_bytes())
         )
+
+    def test_eval_validate_rejects_self_consistent_unavailable_commit(self):
+        evidence = evaluation.run_case(
+            "bp-001-root-agent-command-contract",
+            pilot.ROOT,
+            commit=subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
+                capture_output=True, check=True,
+            ).stdout.strip(),
+            environment=evaluation.current_environment(),
+        )
+        evidence["target_commit"] = "f" * 40
+        evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
+        evidence["evaluation_id"] = evaluation._evaluation_id(
+            evidence["case_id"], evidence["target_commit"], evidence["input_sha256"],
+            evidence["observations_sha256"], evidence["environment"],
+        )
+        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            for command in ("validate", "candidate"):
+                with self.subTest(command=command):
+                    result = subprocess.run(
+                        [
+                            sys.executable, "pilot.py", "eval", command,
+                            "--evidence", str(path),
+                        ],
+                        cwd=pilot.ROOT, text=True, capture_output=True,
+                        check=False, timeout=10,
+                    )
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("target commit is unavailable", result.stderr)
 
 
 if __name__ == "__main__":

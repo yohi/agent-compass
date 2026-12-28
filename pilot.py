@@ -179,6 +179,8 @@ def evaluation_cli(argv):
     if args.command == "validate":
         print(json.dumps({
             "valid": True,
+            "deterministic_reproduction": "verified",
+            "execution_attestation": "unverified",
             "evaluation_id": evidence["evaluation_id"],
             "practice_id": evidence["practice_id"],
             "result": evidence["result"],

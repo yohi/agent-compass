@@ -56,7 +56,7 @@ def safe_url(url, hosts):
     return url
 
 
-def load_registry(root=ROOT):
+def load_registry(root=ROOT, *, git_root=None):
     sources, targets, practices = (
         index(read_json(Path(root) / "registry" / (name + ".json")))
         for name in ("sources", "targets", "practices")
@@ -97,11 +97,15 @@ def load_registry(root=ROOT):
                 all(s in sources for s in practice["evidence"]), "invalid evidence reference")
         require(all(practice[k] for k in ("en", "ja", "scope", "category", "reviewed")),
                 "missing practice metadata")
-    _validate_evaluation_registry(root, practices)
+    _validate_evaluation_registry(
+        root,
+        practices,
+        git_root=Path(root) if git_root is None else Path(git_root),
+    )
     return sources, targets, practices
 
 
-def _validate_evaluation_registry(root, practices):
+def _validate_evaluation_registry(root, practices, *, git_root):
     cases_path = Path(root) / "registry" / "evaluation-cases.json"
     evidence_path = Path(root) / "registry" / "evaluation-evidence.json"
     require(cases_path.exists() == evidence_path.exists(),
@@ -118,7 +122,9 @@ def _validate_evaluation_registry(root, practices):
                 "invalid evaluation evidence registry")
         evaluation_ids = set()
         for record in evaluation_data["evaluations"]:
-            evaluation.validate_evidence(record, evaluation_cases, practices)
+            evaluation.validate_evidence(
+                record, evaluation_cases, practices, git_root=git_root
+            )
             require(record["evaluation_id"] not in evaluation_ids,
                     "duplicate evaluation evidence identity")
             evaluation_ids.add(record["evaluation_id"])

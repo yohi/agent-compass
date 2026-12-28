@@ -34,6 +34,20 @@ class EvaluationTests(unittest.TestCase):
             environment=evaluation.current_environment(),
         )
 
+    @staticmethod
+    def reseal(evidence):
+        evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
+        evidence["evaluation_id"] = evaluation._evaluation_id(
+            evidence["case_id"],
+            evidence["target_commit"],
+            evidence["input_sha256"],
+            evidence["observations_sha256"],
+            evidence["environment"],
+        )
+        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        return evidence
+
     def test_case_has_a_scoped_bp001_claim_and_fixed_input_identity(self):
         case = self.cases["cases"][0]
         self.assertEqual(case["practice_id"], "BP-001")
@@ -65,6 +79,7 @@ class EvaluationTests(unittest.TestCase):
                     root,
                     commit=commit,
                     environment=environment,
+                    git_root=ROOT,
                 )
 
     def test_validation_rejects_input_digest_mismatch(self):
@@ -126,6 +141,62 @@ class EvaluationTests(unittest.TestCase):
                 expected_commit="a" * 40,
             )
 
+    def test_validation_rejects_self_consistent_evidence_for_missing_commit(self):
+        evidence = self.evidence()
+        evidence["target_commit"] = "f" * 40
+        self.reseal(evidence)
+        with self.assertRaisesRegex(ValueError, "target commit is unavailable"):
+            evaluation.validate_evidence(evidence, self.cases, self.practices)
+
+    def test_validation_rejects_unapproved_environment_metadata(self):
+        evidence = self.evidence()
+        evidence["environment"]["access_token"] = "fixture-secret"
+        self.reseal(evidence)
+        with self.assertRaisesRegex(ValueError, "invalid execution environment"):
+            evaluation.validate_evidence(evidence, self.cases, self.practices)
+
+    def test_validation_recomputes_observations_against_commit_blob(self):
+        evidence = self.evidence()
+        evidence["observations"][0]["passed"] = False
+        evidence["result"] = "mixed"
+        self.reseal(evidence)
+        with self.assertRaisesRegex(ValueError, "observations do not match target blob"):
+            evaluation.validate_evidence(evidence, self.cases, self.practices)
+
+    def test_validation_rejects_commit_with_different_case_input_blob(self):
+        evidence = self.evidence()
+        evidence["target_commit"] = "aba41ba398847d6b6efe2cd31992c73dcd988b88"
+        self.reseal(evidence)
+        with self.assertRaisesRegex(ValueError, "input identity mismatch"):
+            evaluation.validate_evidence(evidence, self.cases, self.practices)
+
+    def test_valid_evidence_reproduces_from_current_commit_blob(self):
+        evidence = self.evidence()
+        result = evaluation.validate_evidence(evidence, self.cases, self.practices)
+        self.assertEqual(result["target_commit"], self.current_commit())
+        self.assertEqual(result["result"], "supported")
+
+    def test_blob_reader_rejects_commit_without_fixed_input_blob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=10)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=Fixture",
+                 "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty",
+                 "-qm", "fixture"],
+                check=True,
+                timeout=10,
+            )
+            commit = subprocess.run(
+                ["git", "-C", str(root), "rev-parse", "HEAD"],
+                check=True,
+                text=True,
+                capture_output=True,
+                timeout=10,
+            ).stdout.strip()
+            with self.assertRaisesRegex(ValueError, "target commit is unavailable"):
+                evaluation.read_case_blob(root, commit, "AGENTS.md")
+
     def test_validation_rejects_synthetic_fixture_as_local_execution(self):
         evidence = self.evidence()
         evidence["provenance"] = "synthetic_fixture"
@@ -137,7 +208,10 @@ class EvaluationTests(unittest.TestCase):
         before = copy.deepcopy(self.practices["BP-001"])
         candidate = evaluation.registry_candidate(evidence, self.cases, self.practices)
         self.assertEqual(candidate["practice_id"], "BP-001")
-        self.assertEqual(candidate["proposed_local_eval"], "supported")
+        self.assertEqual(candidate["case_result"], "supported")
+        self.assertEqual(candidate["decision"], "no_change")
+        self.assertEqual(candidate["practice_local_eval"], before["local_eval"])
+        self.assertNotIn("proposed_local_eval", candidate)
         self.assertFalse(candidate["automatic_write"])
         self.assertIn("evidence", candidate)
         self.assertEqual(candidate["evidence"]["target_commit"], self.current_commit())
@@ -148,6 +222,20 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(candidate["evidence"]["scope"]["path"], "AGENTS.md")
         self.assertNotIn(str(ROOT), json.dumps(candidate))
         self.assertEqual(self.practices["BP-001"], before)
+
+    def test_candidate_rejects_mixed_or_contradicted_case_result_as_practice_change(self):
+        for result, passed in (
+            ("mixed", [False, True, True]),
+            ("contradicted", [False, False, False]),
+        ):
+            with self.subTest(result=result):
+                evidence = self.evidence()
+                for observation, value in zip(evidence["observations"], passed):
+                    observation["passed"] = value
+                evidence["result"] = result
+                self.reseal(evidence)
+                with self.assertRaisesRegex(ValueError, "observations do not match target blob"):
+                    evaluation.registry_candidate(evidence, self.cases, self.practices)
 
     def test_empty_production_evidence_registry_stays_empty(self):
         data = json.loads((ROOT / "registry/evaluation-evidence.json").read_text(encoding="utf-8"))

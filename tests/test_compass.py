@@ -64,6 +64,33 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "synthetic"):
                 compass.load_registry(Path(tmp))
 
+    def test_registry_rejects_self_consistent_evidence_for_missing_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            evidence = evaluation.run_case(
+                "bp-001-root-agent-command-contract",
+                compass.ROOT,
+                commit=subprocess.run(
+                    ["git", "rev-parse", "HEAD"], cwd=compass.ROOT, text=True,
+                    capture_output=True, check=True,
+                ).stdout.strip(),
+                environment=evaluation.current_environment(),
+            )
+            evidence["target_commit"] = "f" * 40
+            evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
+            evidence["evaluation_id"] = evaluation._evaluation_id(
+                evidence["case_id"], evidence["target_commit"], evidence["input_sha256"],
+                evidence["observations_sha256"], evidence["environment"],
+            )
+            evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+            evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+            (registry / "evaluation-evidence.json").write_text(
+                json.dumps({"schema_version": 1, "evaluations": [evidence]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "target commit is unavailable"):
+                compass.load_registry(Path(tmp), git_root=compass.ROOT)
+
     def test_legacy_registry_without_both_evaluation_files_remains_loadable(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = self.copied_registry(tmp)
