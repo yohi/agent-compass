@@ -1,19 +1,19 @@
 """Offline, evidence-bound local evaluations; never mutates Practice state."""
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
 import platform
-from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import tempfile
-
+from contextlib import suppress
+from datetime import datetime, timezone
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -353,23 +353,34 @@ def _execute_command(command_id):
             reader.start()
 
         status = "completed"
-        while True:
-            if output_limit.is_set():
-                status = "output_limited"
+        try:
+            while True:
+                if output_limit.is_set():
+                    status = "output_limited"
+                    _terminate_process(process)
+                    break
+                if time.monotonic() - started > COMMAND_TIMEOUT_SECONDS:
+                    status = "timed_out"
+                    _terminate_process(process)
+                    break
+                if process.poll() is not None and all(not reader.is_alive() for reader in readers):
+                    break
+                time.sleep(0.01)
+            return_code = process.wait()
+            for reader in readers:
+                reader.join(timeout=5)
+            process.stdout.close()
+            process.stderr.close()
+        except BaseException:
+            with suppress(BaseException):
                 _terminate_process(process)
-                break
-            if time.monotonic() - started > COMMAND_TIMEOUT_SECONDS:
-                status = "timed_out"
-                _terminate_process(process)
-                break
-            if process.poll() is not None and all(not reader.is_alive() for reader in readers):
-                break
-            time.sleep(0.01)
-        return_code = process.wait()
-        for reader in readers:
-            reader.join(timeout=5)
-        process.stdout.close()
-        process.stderr.close()
+            for reader in readers:
+                with suppress(BaseException):
+                    reader.join(timeout=5)
+            for stream in (process.stdout, process.stderr):
+                with suppress(BaseException):
+                    stream.close()
+            raise
 
     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
     if output_limit.is_set():
@@ -856,9 +867,13 @@ def _validate_command_observations(evidence, case):
         for field in ("elapsed_ms", "stdout_bytes", "stderr_bytes"):
             _require(type(item[field]) is int and item[field] >= 0,
                      "invalid command measurement")
+        output_limit = (
+            COMMAND_OUTPUT_LIMIT_BYTES
+            if status == "completed"
+            else COMMAND_OUTPUT_LIMIT_BYTES + COMMAND_OUTPUT_CHUNK_BYTES * 2
+        )
         _require(
-            item["stdout_bytes"] + item["stderr_bytes"]
-            <= COMMAND_OUTPUT_LIMIT_BYTES + COMMAND_OUTPUT_CHUNK_BYTES * 2,
+            item["stdout_bytes"] + item["stderr_bytes"] <= output_limit,
             "command output exceeded bounded capture",
         )
         _require(

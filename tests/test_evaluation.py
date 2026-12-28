@@ -208,6 +208,71 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(timed_out["execution_status"], "timed_out")
         self.assertEqual(output_limited["execution_status"], "output_limited")
 
+    def test_command_validation_applies_strict_limit_only_to_completed_output(self):
+        case = {
+            "checks": [
+                {"id": "validate", "command_id": "validate"},
+            ],
+        }
+        observation = {
+            "id": "validate",
+            "command_id": "validate",
+            "execution_status": "completed",
+            "exit_code": 0,
+            "elapsed_ms": 1,
+            "stdout_bytes": evaluation.COMMAND_OUTPUT_LIMIT_BYTES + 1,
+            "stderr_bytes": 0,
+            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+        evidence = {"observations": [observation], "result": "supported"}
+
+        with self.assertRaisesRegex(ValueError, "output exceeded bounded capture"):
+            evaluation._validate_command_observations(evidence, case)
+
+        observation["execution_status"] = "output_limited"
+        observation["exit_code"] = -9
+        observation["stdout_bytes"] = (
+            evaluation.COMMAND_OUTPUT_LIMIT_BYTES + evaluation.COMMAND_OUTPUT_CHUNK_BYTES * 2
+        )
+        evidence["result"] = "not_verified"
+        evaluation._validate_command_observations(evidence, case)
+
+    @unittest.skipUnless(os.name == "posix", "process-group termination is POSIX-specific")
+    def test_interrupted_command_wait_terminates_process_and_closes_pipes(self):
+        processes = []
+        real_popen = subprocess.Popen
+
+        def capture_process(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        def interrupt_wait(_seconds):
+            raise InterruptedError("wait interrupted")
+
+        try:
+            with (
+                patch.dict(
+                    evaluation.COMMANDS,
+                    {"validate": (sys.executable, "-c", "import time; time.sleep(30)")},
+                ),
+                patch.object(evaluation.subprocess, "Popen", side_effect=capture_process),
+                patch.object(evaluation.time, "sleep", side_effect=interrupt_wait),
+                self.assertRaisesRegex(InterruptedError, "wait interrupted"),
+            ):
+                evaluation._execute_command("validate")
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    evaluation._terminate_process(process)
+
+        self.assertEqual(len(processes), 1)
+        process = processes[0]
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
+
     @unittest.skipUnless(os.name == "posix", "process-group termination is POSIX-specific")
     def assert_timeout_terminates_child(self, *, parent_sleeps):
         with tempfile.TemporaryDirectory() as tmp:
