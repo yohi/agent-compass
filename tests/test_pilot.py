@@ -115,6 +115,79 @@ class PilotTests(unittest.TestCase):
         self.assertIn("bp-001-root-agent-command-contract", output.getvalue())
         self.assertIn("BP-001", output.getvalue())
 
+    @staticmethod
+    def mock_eval_run_git(*, status=""):
+        commit = "a" * 40
+
+        def run(args, **kwargs):
+            if args == ["git", "rev-parse", "HEAD"]:
+                stdout = commit + "\n"
+            elif args == ["git", "status", "--porcelain"]:
+                stdout = status
+            else:
+                raise AssertionError(f"unexpected subprocess command: {args}")
+            return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+        return patch.object(pilot.subprocess, "run", side_effect=run), commit
+
+    def test_eval_run_prints_evidence_to_stdout(self):
+        evidence = {
+            "case_id": "bp-001-root-agent-command-contract",
+            "target_commit": "a" * 40,
+            "result": "supported",
+        }
+        git_run, commit = self.mock_eval_run_git()
+        output = io.StringIO()
+        with (
+            git_run,
+            patch.object(pilot.evaluation, "run_case", return_value=evidence) as run_case,
+            redirect_stdout(output),
+        ):
+            self.assertIsNone(
+                self.invoke_main(["eval", "run", "--case", evidence["case_id"]])
+            )
+        self.assertEqual(json.loads(output.getvalue()), evidence)
+        run_case.assert_called_once_with(
+            evidence["case_id"],
+            pilot.ROOT,
+            commit=commit,
+            environment=evaluation.current_environment(),
+        )
+
+    def test_eval_run_rejects_dirty_worktree_before_running_case(self):
+        git_run, _ = self.mock_eval_run_git(status=" M pilot.py\n")
+        with (
+            git_run,
+            patch.object(pilot.evaluation, "run_case") as run_case,
+            self.assertRaisesRegex(ValueError, "evaluation requires a clean worktree"),
+        ):
+            self.invoke_main([
+                "eval", "run", "--case", "bp-001-root-agent-command-contract"
+            ])
+        run_case.assert_not_called()
+
+    def test_eval_run_does_not_replace_existing_output_file(self):
+        evidence = {
+            "case_id": "bp-001-root-agent-command-contract",
+            "target_commit": "a" * 40,
+            "result": "supported",
+        }
+        git_run, _ = self.mock_eval_run_git()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            prior_contents = b"keep this existing evidence\n"
+            path.write_bytes(prior_contents)
+            with (
+                git_run,
+                patch.object(pilot.evaluation, "run_case", return_value=evidence),
+                self.assertRaises(FileExistsError),
+            ):
+                self.invoke_main([
+                    "eval", "run", "--case", evidence["case_id"],
+                    "--output", str(path),
+                ])
+            self.assertEqual(path.read_bytes(), prior_contents)
+
     def test_eval_candidate_validates_evidence_without_mutating_practices(self):
         evidence = evaluation.run_case(
             "bp-001-root-agent-command-contract",
