@@ -19,6 +19,27 @@ const path = "api/v1/model-selection.json";
 const normal = {schema_version:1, version:"test", registry_sha256:"a".repeat(64),
   last_knowledge_update:"2026-12-04T18:00:00Z",
   practices:[], sources:[], targets:[], generation:{harnesses:{}, frameworks:[]}};
+const empiricalRegistry=({
+  publisher="Fixture",
+  evaluationCases=[],
+  evaluationEvidence=[],
+}={})=>({
+  ...normal,
+  targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+  sources:[{id:"SRC-1",publisher,url:"https://fixture.example/source"}],
+  practices:[{
+    id:"BP-001",target:"opencode",category:"review",status:"active",
+    ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+    reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+  }],
+  evaluation_cases:evaluationCases,
+  evaluation_evidence:evaluationEvidence,
+});
+const empiricalCase=(limitations=["No behavior claim."])=>({
+  id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
+  method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
+  limitations,reproduction:["Run the fixture."],
+});
 function fixtureFor(value){
   const bytes=Buffer.from(JSON.stringify(value));
   const manifest={schema_version:1, base_url:"https://yohi.github.io/agent-compass/",
@@ -256,16 +277,7 @@ test("overview restores saved JST and rejects an invalid timezone preference",as
   }
 });
 test("practice cards localize not_verified and apply role-specific badges",async()=>{
-  const registry={
-    ...normal,
-    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
-    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
-    practices:[{
-      id:"BP-001",target:"opencode",category:"review",status:"active",
-      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
-      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
-    }],
-  };
+  const registry=empiricalRegistry();
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);
@@ -296,22 +308,7 @@ test("practice cards localize not_verified and apply role-specific badges",async
   }
 });
 test("missing public empirical evidence is unknown rather than explicit NOT_RUN in both languages",async()=>{
-  const registry={
-    ...normal,
-    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
-    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
-    practices:[{
-      id:"BP-001",target:"opencode",category:"review",status:"active",
-      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
-      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
-    }],
-    evaluation_cases:[{
-      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
-      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
-      limitations:["No behavior claim."],reproduction:["Run the fixture."],
-    }],
-    evaluation_evidence:[],
-  };
+  const registry=empiricalRegistry({evaluationCases:[empiricalCase()]});
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);
@@ -329,21 +326,9 @@ test("missing public empirical evidence is unknown rather than explicit NOT_RUN 
   }
 });
 test("explicit execution states and result labels stay distinct in Japanese and English",async()=>{
-  const registry={
-    ...normal,
-    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
-    sources:[{id:"SRC-1",publisher:"Fixture",url:"https://fixture.example/source"}],
-    practices:[{
-      id:"BP-001",target:"opencode",category:"review",status:"active",
-      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
-      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
-    }],
-    evaluation_cases:[{
-      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
-      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
-      limitations:["No behavior claim."],reproduction:["Run the fixture."],
-    }],
-    evaluation_evidence:[
+  const registry=empiricalRegistry({
+    evaluationCases:[empiricalCase()],
+    evaluationEvidence:[
       ["NOT_RUN","not_verified"],["failed","not_verified"],["UNKNOWN","not_verified"],
       ["executed","supported"],["executed","mixed"],["executed","contradicted"],
     ].map(([execution_status,result],index)=>({
@@ -352,7 +337,7 @@ test("explicit execution states and result labels stay distinct in Japanese and 
       environment:{python:"fixture"},target_commit:"a".repeat(40),
       evidence_ref:"synthetic://fixture/EV-"+index,
     })),
-  };
+  });
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);
@@ -378,27 +363,16 @@ test("explicit execution states and result labels stay distinct in Japanese and 
   }
 });
 test("practice cards separate official sources from explicitly synthetic empirical fixtures",async()=>{
-  const registry={
-    ...normal,
-    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
-    sources:[{id:"SRC-1",publisher:"Official Publisher",url:"https://fixture.example/source"}],
-    practices:[{
-      id:"BP-001",target:"opencode",category:"review",status:"active",
-      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
-      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
-    }],
-    evaluation_cases:[{
-      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
-      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
-      limitations:["Does not measure agent effectiveness."],reproduction:["Run the fixed fixture."],
-    }],
-    evaluation_evidence:[{
+  const registry=empiricalRegistry({
+    publisher:"Official Publisher",
+    evaluationCases:[empiricalCase(["Does not measure agent effectiveness."])],
+    evaluationEvidence:[{
       evaluation_id:"EV-FIXTURE",practice_id:"BP-001",case_id:"CASE-1",
       execution_status:"executed",result:"supported",provenance:"synthetic_fixture",
       environment:{python:"fixture"},target_commit:"a".repeat(40),
       evidence_ref:"synthetic://fixture/EV-FIXTURE",
     }],
-  };
+  });
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);

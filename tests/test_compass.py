@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import compass
 import evaluation
+from evaluation_test_helpers import reseal_with_unavailable_commit
 
 
 class RegistryTests(unittest.TestCase):
@@ -76,14 +77,7 @@ class RegistryTests(unittest.TestCase):
                 ).stdout.strip(),
                 environment=evaluation.current_environment(),
             )
-            evidence["target_commit"] = "f" * 40
-            evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
-            evidence["evaluation_id"] = evaluation._evaluation_id(
-                evidence["case_id"], evidence["target_commit"], evidence["input_sha256"],
-                evidence["observations_sha256"], evidence["environment"],
-            )
-            evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
-            evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+            reseal_with_unavailable_commit(evidence)
             (registry / "evaluation-evidence.json").write_text(
                 json.dumps({"schema_version": 1, "evaluations": [evidence]}),
                 encoding="utf-8",

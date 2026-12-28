@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 import evaluation
 import pilot
+from evaluation_test_helpers import reseal_with_unavailable_commit
 
 
 class PilotTests(unittest.TestCase):
@@ -176,14 +177,7 @@ class PilotTests(unittest.TestCase):
             ).stdout.strip(),
             environment=evaluation.current_environment(),
         )
-        evidence["target_commit"] = "f" * 40
-        evidence["observations_sha256"] = evaluation._digest(evidence["observations"])
-        evidence["evaluation_id"] = evaluation._evaluation_id(
-            evidence["case_id"], evidence["target_commit"], evidence["input_sha256"],
-            evidence["observations_sha256"], evidence["environment"],
-        )
-        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
-        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        reseal_with_unavailable_commit(evidence)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "evidence.json"
             path.write_text(json.dumps(evidence), encoding="utf-8")
