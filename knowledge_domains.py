@@ -817,21 +817,21 @@ def select_revalidation(
             changed_only.append((source_id, "changed"))
 
     urgent.sort()
-    # A UTC-day cursor rotates all non-emergency work without adding durable
-    # state. A failed fetch therefore cannot pin the same stale source at the
-    # head of the next run forever. Sorting the identities before rotation
-    # makes the result reproducible for the same input and date.
+    # UTC-day rotation ages flexible pools without durable state. Full STALE
+    # pools rotate too, because a later context fit can evict most selections.
+    # Sorting identities before rotation keeps the result reproducible for the
+    # same input and date.
     priority_groups = {}
     for item in routine:
         priority_groups.setdefault(item[0], []).append(item)
 
-    def rotated_subset(items, slots):
+    def rotated_subset(items, slots, *, rotate_full_pool=False):
         if not items or slots <= 0:
             return []
-        if slots >= len(items):
-            return items
         offset = today.toordinal() % len(items)
         rotated = items[offset:] + items[:offset]
+        if slots >= len(items):
+            return rotated if rotate_full_pool else items
         return [
             rotated[(index * len(rotated)) // slots]
             for index in range(slots)
@@ -841,7 +841,10 @@ def select_revalidation(
     flexible_slots = max(0, limit - min(len(urgent), limit))
     for priority in sorted(priority_groups):
         group = sorted(priority_groups[priority], key=lambda item: (item[1], item[2]))
-        chosen = rotated_subset(group, flexible_slots)
+        chosen = rotated_subset(
+            group, flexible_slots,
+            rotate_full_pool=all(item[3] == "stale" for item in group),
+        )
         routine.extend(chosen)
         flexible_slots -= len(chosen)
     changed_only.sort()
