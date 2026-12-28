@@ -2249,7 +2249,7 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
 
 def _source_selection_observability(
     initial_due, selected, candidate_groups, deferred, extraction_pending,
-    today, limit, *, sources, due_carry,
+    today, limit, *, sources, due_carry, eligible,
 ):
     selected_ids = {row["source_id"] for row in selected}
     initial_due_ids = {row["source_id"] for row in initial_due}
@@ -2258,7 +2258,7 @@ def _source_selection_observability(
     for candidate_id, required in candidate_groups.items():
         if candidate_id not in deferred_ids and required <= selected_ids:
             candidate_context_ids.update(required)
-    extraction_ids = extraction_pending & selected_ids
+    extraction_ids = extraction_pending & selected_ids & eligible
     protective_ids = {
         row["source_id"] for row in selected
         if row.get("priority") == "PROTECTIVE"
@@ -2958,7 +2958,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             initial_due, due, candidate_context_pending,
             deferred if state is not None else [],
             extraction_pending, today, knowledge_domains._REVALIDATION_SLOTS,
-            sources=sources, due_carry=result["due_carry"],
+            sources=sources, due_carry=result["due_carry"], eligible=eligible,
         )
     curated_results = {}
     maintenance_observations = {}

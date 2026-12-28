@@ -904,6 +904,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 {"id": "unselected", "last_attempt_at": "2026-12-26T00:00:00Z"},
             ],
             due_carry=["unselected"],
+            eligible={"context-b"},
         )
 
         self.assertEqual(summary["capacity"], 10)
@@ -933,6 +934,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             10,
             sources=[],
             due_carry=[],
+            eligible=set(),
         )
 
         self.assertTrue(summary.get("protective_capacity_fully_occupied"))
@@ -961,6 +963,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         summary = knowledge_pipeline._source_selection_observability(
             initial_due, selected, {}, [], set(), today, 10,
             sources=sources, due_carry=carry,
+            eligible=set(),
         )
 
         self.assertEqual(summary["eligible_due_not_selected_ids"], carry)
@@ -1000,6 +1003,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         summary = knowledge_pipeline._source_selection_observability(
             initial_due, selected, {"candidate": context_ids}, deferred,
             set(), today, 10, sources=sources, due_carry=carry,
+            eligible=set(),
         )
 
         self.assertEqual(summary["eligible_due_not_selected_ids"], carry)
@@ -1029,6 +1033,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             10,
             sources=[],
             due_carry=[],
+            eligible=set(),
         )
 
         self.assertTrue(summary.get("protective_capacity_fully_occupied"))
@@ -1063,8 +1068,10 @@ class KnowledgePipelineTests(unittest.TestCase):
     def _assert_context_fit_rotates_stale_revalidation(
         self, sources, stale_ids, context_ids, *,
         expected_due_ids=None, expected_due_positions=None,
+        additional_rotating_ids=None,
     ):
         selected_stale_once = set()
+        selected_additional_once = set()
 
         for offset in range(30):
             today = (
@@ -1101,8 +1108,14 @@ class KnowledgePipelineTests(unittest.TestCase):
             selected_stale_once.update(
                 ident for ident in selected_ids if ident in stale_ids
             )
+            selected_additional_once.update(
+                ident for ident in selected_ids
+                if ident in (additional_rotating_ids or set())
+            )
 
         self.assertEqual(selected_stale_once, stale_ids)
+        if additional_rotating_ids is not None:
+            self.assertEqual(selected_additional_once, additional_rotating_ids)
 
     def test_context_group_eight_slots_preserves_daily_stale_rotation(self):
         stale_ids = {f"stale-{index:02}" for index in range(20)}
@@ -1152,8 +1165,9 @@ class KnowledgePipelineTests(unittest.TestCase):
                     sources, stale_ids, context_ids,
                 )
 
-    def test_mixed_full_due_pool_rotates_only_stale_context_fit_remainders(self):
-        stale_ids = {f"stale-{index:02}" for index in range(9)}
+    def test_mixed_full_due_pool_rotates_stale_context_fit_remainders(self):
+        stale_ids = {f"stale-{index:02}" for index in range(8)}
+        unverified_ids = {"zz-unverified-00", "zz-unverified-01"}
         context_ids = {f"context-{index:02}" for index in range(8)}
         sources = [
             {
@@ -1162,12 +1176,15 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "last_attempt_at": "2026-11-01T00:00:00Z",
             }
             for ident in sorted(stale_ids)
-        ] + [{
-            "id": "zz-unverified",
-            "verification_state": "UNVERIFIED",
-            "content_sha256": None,
-            "last_attempt_at": None,
-        }] + [
+        ] + [
+            {
+                "id": ident,
+                "verification_state": "UNVERIFIED",
+                "content_sha256": None,
+                "last_attempt_at": None,
+            }
+            for ident in sorted(unverified_ids)
+        ] + [
             {
                 "id": ident, "verification_state": "ACTIVE",
                 "content_sha256": "a" * 64, "expires": "2027-12-31",
@@ -1177,9 +1194,21 @@ class KnowledgePipelineTests(unittest.TestCase):
         ]
         self._assert_context_fit_rotates_stale_revalidation(
             sources, stale_ids, context_ids,
-            expected_due_ids=stale_ids | {"zz-unverified"},
-            expected_due_positions={"zz-unverified": 9},
+            expected_due_ids=stale_ids | unverified_ids,
+            additional_rotating_ids=unverified_ids,
         )
+
+    def test_extraction_resume_observability_counts_only_eligible_sources(self):
+        selected = [
+            {"source_id": "stale", "priority": "DUE"},
+            {"source_id": "active", "priority": "DUE"},
+        ]
+        summary = knowledge_pipeline._source_selection_observability(
+            [], selected, {}, [], {"stale", "active"}, "2026-12-28", 10,
+            sources=[], due_carry=[], eligible={"active"},
+        )
+
+        self.assertEqual(summary["purpose_counts"]["extraction_resume"], 1)
 
     def test_explicit_protective_sources_are_not_evicted_for_context(self):
         due = [
@@ -1805,7 +1834,7 @@ class KnowledgePipelineTests(unittest.TestCase):
                 endpoint, Clock(), stage="maintenance",
             )
 
-        self.assertEqual(result["due_source_ids"], ["a-pending", "b-due"])
+        self.assertEqual(set(result["due_source_ids"]), {"a-pending", "b-due"})
         self.assertEqual(selected, ["a-pending"])
 
     def test_quota_unknown_does_not_inject_pending_extraction_due_source(self):
@@ -2220,6 +2249,9 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(fetched, [source_id])
         self.assertEqual(extracted, [])
         self.assertEqual(result["due_source_ids"], [source_id])
+        self.assertEqual(
+            result["source_selection"]["purpose_counts"]["extraction_resume"], 0,
+        )
         self.assertNotIn(candidate["candidate_id"], result["held_candidate_ids"])
         binding = endpoint.snapshot["context"]["candidate_contexts"][
             candidate["candidate_id"]

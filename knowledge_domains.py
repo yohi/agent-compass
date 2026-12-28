@@ -857,7 +857,7 @@ def select_revalidation(
         group = sorted(priority_groups[priority], key=lambda item: (item[1], item[2]))
         chosen = rotated_subset(
             group, flexible_slots,
-            rotate_full_pool=all(item[3] == "stale" for item in group),
+            rotate_full_pool=True,
         )
         routine.extend(chosen)
         flexible_slots -= len(chosen)
