@@ -15,6 +15,41 @@ import compass
 import generator
 
 class SiteTests(unittest.TestCase):
+    def test_static_api_keeps_evaluation_cases_and_evidence_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "site"
+            build_site.build(output, strict_history=False)
+            self.assertTrue((output / "api/v1/evaluation-cases.json").is_file())
+            self.assertTrue((output / "api/v1/evaluation-evidence.json").is_file())
+            cases = json.loads(
+                (output / "api/v1/evaluation-cases.json").read_text(encoding="utf-8")
+            )
+            evidence = json.loads(
+                (output / "api/v1/evaluation-evidence.json").read_text(encoding="utf-8")
+            )
+            data = json.loads((output / "data.json").read_text(encoding="utf-8"))
+            manifest = json.loads(
+                (output / "api/v1/manifest.json").read_text(encoding="utf-8")
+            )
+            api_bytes = {
+                path: (output / path).read_bytes()
+                for path in (
+                    "api/v1/evaluation-cases.json",
+                    "api/v1/evaluation-evidence.json",
+                )
+            }
+
+        self.assertEqual(cases["schema_version"], 1)
+        self.assertEqual(cases["evaluation_cases"][0]["practice_id"], "BP-001")
+        self.assertEqual(evidence, {"schema_version": 1, "evaluations": []})
+        self.assertEqual(data["evaluation_cases"], cases["evaluation_cases"])
+        self.assertEqual(data["evaluation_evidence"], [])
+        for path, raw in api_bytes.items():
+            self.assertEqual(
+                manifest["files"][path],
+                {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()},
+            )
+
     def test_public_portal_color_schemes_have_distinct_palettes(self):
         stylesheet = (build_site.ROOT / "web" / "style.css").read_text(
             encoding="utf-8",

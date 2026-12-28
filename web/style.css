@@ -14,3 +14,4 @@
 .tag-category{background:var(--badge-category-bg);color:var(--badge-category-ink)}
 .tag-status{background:var(--badge-status-bg);color:var(--badge-status-ink)}
 .tag-evaluation{background:var(--badge-evaluation-bg);color:var(--badge-evaluation-ink)}
+.empirical-evidence{border-top:1px solid var(--line);margin-top:.55rem;padding-top:.55rem}.empirical-evidence h4{font-size:.86rem;margin:.15rem 0}.evaluation-case{border-left:2px solid var(--line);padding-left:.65rem}.evaluation-claim{font-weight:650}.empirical-evidence .tag{display:inline-block}

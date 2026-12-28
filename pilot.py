@@ -4,12 +4,14 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 import auditor
 import compass
+import evaluation
 import generator
 
 ROOT = Path(__file__).resolve().parent
@@ -114,7 +116,65 @@ def prepare(directory, project, case, raw, evidence_raw):
     return manifest
 
 
+def evaluation_cli(argv):
+    parser = argparse.ArgumentParser(description="Offline local evaluation and evidence operations")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("list", help="list registered evaluation cases")
+    run = commands.add_parser("run", help="run one local deterministic evaluation case")
+    run.add_argument("--case", required=True)
+    run.add_argument("--output", type=Path, help="write evidence to a new local file")
+    validate = commands.add_parser("validate", help="validate one Evidence JSON file")
+    validate.add_argument("--evidence", type=Path, required=True)
+    candidate = commands.add_parser("candidate", help="print a non-mutating Practice Registry candidate")
+    candidate.add_argument("--evidence", type=Path, required=True)
+    args = parser.parse_args(argv)
+    cases = evaluation.load_cases(ROOT / "registry/evaluation-cases.json")
+    if args.command == "list":
+        print(json.dumps(cases, ensure_ascii=False, indent=2))
+        return 0
+    sources, targets, practices = compass.load_registry()
+    if args.command == "run":
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+            capture_output=True, check=True, timeout=10,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain"], cwd=ROOT, text=True,
+            capture_output=True, check=True, timeout=10,
+        ).stdout
+        compass.require(not status, "evaluation requires a clean worktree")
+        evidence = evaluation.run_case(
+            args.case, ROOT, commit=head, environment=evaluation.current_environment()
+        )
+        serialized = json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
+        if args.output:
+            with args.output.open("x", encoding="utf-8") as stream:
+                stream.write(serialized)
+        else:
+            print(serialized, end="")
+        return 0
+    evidence = compass.read_json(args.evidence)
+    evaluation.validate_evidence(evidence, cases, practices)
+    if args.command == "validate":
+        print(json.dumps({
+            "valid": True,
+            "evaluation_id": evidence["evaluation_id"],
+            "practice_id": evidence["practice_id"],
+            "result": evidence["result"],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    print(json.dumps(
+        evaluation.registry_candidate(evidence, cases, practices),
+        ensure_ascii=False,
+        indent=2,
+    ))
+    return 0
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "eval":
+        return evaluation_cli(argv[1:])
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare-dir", type=Path, help="new directory for the single experimental A/B case")
     args = parser.parse_args(argv)

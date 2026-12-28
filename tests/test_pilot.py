@@ -1,9 +1,13 @@
 import copy
+from contextlib import redirect_stdout
 import hashlib
+import io
+import json
 from pathlib import Path
 import tempfile
 import unittest
 
+import evaluation
 import pilot
 
 
@@ -21,6 +25,13 @@ class PilotTests(unittest.TestCase):
         project["blob"] = pilot.blob_sha(raw)
         case["evidence"]["blob"] = pilot.blob_sha(evidence)
         return project, case, raw, evidence
+
+    @staticmethod
+    def invoke_main(argv):
+        try:
+            return pilot.main(argv)
+        except SystemExit as exc:
+            return exc.code
 
     def test_blob_and_variant(self):
         project, case, raw, _ = self.fixture()
@@ -57,6 +68,48 @@ class PilotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 pilot.prepare(Path(tmp) / "invalid", project, case, raw, b"changed")
             self.assertFalse((Path(tmp) / "invalid").exists())
+
+    def test_eval_list_is_offline_and_shows_case_identity(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(self.invoke_main(["eval", "list"]), 0)
+        self.assertIn("bp-001-root-agent-command-contract", output.getvalue())
+        self.assertIn("BP-001", output.getvalue())
+
+    def test_eval_candidate_validates_evidence_without_mutating_practices(self):
+        evidence = evaluation.run_case(
+            "bp-001-root-agent-command-contract",
+            pilot.ROOT,
+            commit="2040d6ea06c2d931a7fd2ecb8df37819848fb59b",
+            environment={"python": "3.15.2", "os": "Linux"},
+        )
+        practices_file = pilot.ROOT / "registry/practices.json"
+        model_selection_file = pilot.ROOT / "registry/model-selection.json"
+        before_bytes = (practices_file.read_bytes(), model_selection_file.read_bytes())
+        _, _, practices_before = pilot.compass.load_registry()
+        before = copy.deepcopy(practices_before)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            validation_output = io.StringIO()
+            with redirect_stdout(validation_output):
+                self.assertEqual(
+                    self.invoke_main(["eval", "validate", "--evidence", str(path)]), 0
+                )
+            self.assertTrue(json.loads(validation_output.getvalue())["valid"])
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(
+                    self.invoke_main(["eval", "candidate", "--evidence", str(path)]), 0
+                )
+        candidate = json.loads(output.getvalue())
+        self.assertEqual(candidate["proposed_local_eval"], "supported")
+        self.assertFalse(candidate["automatic_write"])
+        _, _, practices_after = pilot.compass.load_registry()
+        self.assertEqual(practices_after, before)
+        self.assertEqual(
+            (practices_file.read_bytes(), model_selection_file.read_bytes()), before_bytes
+        )
 
 
 if __name__ == "__main__":

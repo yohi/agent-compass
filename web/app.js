@@ -103,7 +103,43 @@ function card(p){
   evaluation.append(el("span",evaluationLabel,"tag tag-evaluation"));n.append(evaluation);
   const evidence=el("div",undefined,"evidence");
   p.evidence.forEach(id=>evidence.append(link(s.get(id).publisher+" · "+id,s.get(id).url)));
-  n.append(evidence);return n;
+  n.append(evidence);appendEmpiricalEvaluation(n,p);return n;
+}
+function appendEmpiricalEvaluation(cardNode,p){
+  const section=el("section",undefined,"empirical-evidence");
+  section.append(el("h4",tr("ローカル実測証拠","Local empirical evaluation")));
+  const cases=(data.evaluation_cases||[]).filter(item=>item.practice_id===p.id);
+  const records=(data.evaluation_evidence||[]).filter(item=>item.practice_id===p.id);
+  if(!cases.length){
+    section.append(el("p",tr("評価ケースなし。状態は未検証のままです。","No evaluation case. Status remains not_verified."),"muted"));
+  }
+  for(const item of cases){
+    const group=el("div",undefined,"evaluation-case");
+    group.append(el("p",item.claim,"evaluation-claim"));
+    group.append(el("p",tr("評価ケース：","Case: ")+item.id,"muted"));
+    group.append(el("p",tr("方法：","Method: ")+item.method,"muted"));
+    group.append(el("p",tr("範囲：","Scope: ")+JSON.stringify(item.scope),"muted"));
+    const matching=records.filter(record=>record.case_id===item.id);
+    if(!matching.length){
+      group.append(el("p",tr("NOT_RUN · 未検証。公開済み実測証拠はありません。","NOT_RUN · not_verified. No published empirical evidence."),"tag"));
+    }
+    for(const record of matching){
+      const fixture=record.provenance!=="local_execution";
+      group.append(el("p",fixture
+        ?tr("合成Fixture · 実測結果ではありません","SYNTHETIC FIXTURE · not an actual measurement")
+        :tr("ローカル実行証拠","Local execution evidence"),"tag"));
+      group.append(el("p",tr("実行状態：","Execution: ")+record.execution_status
+        +" · "+tr("判定：","Result: ")+record.result,"muted"));
+      group.append(el("p",tr("環境：","Environment: ")+JSON.stringify(record.environment),"muted"));
+      group.append(el("p",tr("対象Commit：","Target commit: ")+record.target_commit,"muted"));
+      group.append(el("p",tr("証拠参照：","Evidence reference: ")+record.evidence_ref,"muted"));
+    }
+    for(const limitation of item.limitations||[]){
+      group.append(el("p",tr("制約：","Limitation: ")+limitation,"muted"));
+    }
+    section.append(group);
+  }
+  cardNode.append(section);
 }
 function filters(){
   options("kind",[all(),...["common","harness","model","family"].map(x=>[x,x])]);

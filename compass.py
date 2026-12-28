@@ -12,6 +12,7 @@ import sys
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+import evaluation
 from signals import topic_signals, signal_changes, proposal_lines
 
 ROOT = Path(__file__).resolve().parent
@@ -96,6 +97,26 @@ def load_registry(root=ROOT):
                 all(s in sources for s in practice["evidence"]), "invalid evidence reference")
         require(all(practice[k] for k in ("en", "ja", "scope", "category", "reviewed")),
                 "missing practice metadata")
+    cases_path = Path(root) / "registry" / "evaluation-cases.json"
+    evidence_path = Path(root) / "registry" / "evaluation-evidence.json"
+    require(cases_path.exists() == evidence_path.exists(),
+            "evaluation registry files must both be present or absent")
+    if cases_path.exists():
+        evaluation_cases = evaluation.load_cases(cases_path)
+        for case in evaluation_cases["cases"]:
+            require(case["practice_id"] in practices, "evaluation case references unknown Practice")
+        evaluation_data = read_json(evidence_path)
+        require(isinstance(evaluation_data, dict)
+                and set(evaluation_data) == {"schema_version", "evaluations"}
+                and evaluation_data["schema_version"] == 1
+                and isinstance(evaluation_data["evaluations"], list),
+                "invalid evaluation evidence registry")
+        evaluation_ids = set()
+        for record in evaluation_data["evaluations"]:
+            evaluation.validate_evidence(record, evaluation_cases, practices)
+            require(record["evaluation_id"] not in evaluation_ids,
+                    "duplicate evaluation evidence identity")
+            evaluation_ids.add(record["evaluation_id"])
     return sources, targets, practices
 
 

@@ -293,6 +293,46 @@ test("practice cards localize not_verified and apply role-specific badges",async
     h.cleanup();
   }
 });
+test("practice cards separate official sources from explicitly synthetic empirical fixtures",async()=>{
+  const registry={
+    ...normal,
+    targets:[{id:"opencode",name:"OpenCode",kind:"harness"}],
+    sources:[{id:"SRC-1",publisher:"Official Publisher",url:"https://fixture.example/source"}],
+    practices:[{
+      id:"BP-001",target:"opencode",category:"review",status:"active",
+      ja:"確認を行う。",en:"Review changes.",scope:"OpenCode projects",
+      reviewed:"2026-12-01",local_eval:"not_verified",evidence:["SRC-1"],
+    }],
+    evaluation_cases:[{
+      id:"CASE-1",practice_id:"BP-001",claim:"A narrow fixture claim.",
+      method:"static check",scope:{kind:"fixture",path:"AGENTS.md"},
+      limitations:["Does not measure agent effectiveness."],reproduction:["Run the fixed fixture."],
+    }],
+    evaluation_evidence:[{
+      evaluation_id:"EV-FIXTURE",practice_id:"BP-001",case_id:"CASE-1",
+      execution_status:"executed",result:"supported",provenance:"synthetic_fixture",
+      environment:{python:"fixture"},target_commit:"a".repeat(40),
+      evidence_ref:"synthetic://fixture/EV-FIXTURE",
+    }],
+  };
+  const h=harness(selection,null,registry);
+  try{
+    await ordinaryReady(h);
+    const card=h.get("practice-list").children[0],nodes=[];
+    const visit=node=>{nodes.push(node);for(const child of node.children)visit(child);};
+    visit(card);
+    const text=card.textContent;
+    assert.match(text,/Official Publisher/);
+    assert.match(text,/ローカル実測証拠/);
+    assert.match(text,/A narrow fixture claim\./);
+    assert.match(text,/合成Fixture/);
+    assert.match(text,/Does not measure agent effectiveness\./);
+    assert.match(text,/EV-FIXTURE/);
+    assert.equal(registry.practices[0].local_eval,"not_verified");
+  }finally{
+    h.cleanup();
+  }
+});
 function failClosed(h){
   assert.equal(h.get("ms-run").disabled,true);
   assert.match(h.get("ms-output").textContent,/INSUFFICIENT_EVIDENCE/);

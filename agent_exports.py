@@ -126,6 +126,14 @@ def export(output, metadata, *, changelog=None, model_variables=None):
         emit("llms-full.txt" if lang == "en" else "llms-full.ja.txt",
              intro + f"Registry SHA-256: {digest}\n\n" + "\n---\n\n".join(full[lang]))
     emit_json("api/v1/model-selection.json", metadata["model_selection"])
+    emit_json("api/v1/evaluation-cases.json", {
+        "schema_version": 1,
+        "evaluation_cases": metadata["evaluation_cases"],
+    })
+    emit_json("api/v1/evaluation-evidence.json", {
+        "schema_version": 1,
+        "evaluations": metadata["evaluation_evidence"],
+    })
     variables = {
         name: value.strip()
         for name, value in (model_variables or {}).items()
