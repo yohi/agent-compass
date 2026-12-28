@@ -2249,7 +2249,7 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
 
 def _source_selection_observability(
     initial_due, selected, candidate_groups, deferred, extraction_pending,
-    today, limit, *, sources=(),
+    today, limit, *, sources, due_carry,
 ):
     selected_ids = {row["source_id"] for row in selected}
     initial_due_ids = {row["source_id"] for row in initial_due}
@@ -2264,16 +2264,14 @@ def _source_selection_observability(
         if row.get("priority") == "PROTECTIVE"
     }
     reallocated_ids = (candidate_context_ids | extraction_ids) - initial_due_ids
-    safety_deferred = bool(deferred_ids) and (
-        len(selected_ids) >= limit and len(protective_ids) == len(selected_ids)
-    )
     source_index = {
         row["id"]: row for row in sources
         if isinstance(row, dict) and isinstance(row.get("id"), str)
     }
     unselected_ages = {}
     today_date = date.fromisoformat(today)
-    for source_id in sorted(initial_due_ids - selected_ids):
+    all_due_not_selected = sorted(set(due_carry))
+    for source_id in all_due_not_selected:
         last_attempt = source_index.get(source_id, {}).get("last_attempt_at")
         age = None
         if isinstance(last_attempt, str):
@@ -2298,11 +2296,15 @@ def _source_selection_observability(
         },
         "reallocated_source_count": len(reallocated_ids),
         "reallocated_source_ids": sorted(reallocated_ids),
-        "eligible_due_not_selected_ids": sorted(initial_due_ids - selected_ids),
+        "initial_due_reallocated_out_ids": sorted(initial_due_ids - selected_ids),
+        "eligible_due_not_selected_ids": all_due_not_selected,
         "eligible_due_not_selected_age_days": unselected_ages,
         "deferred_candidate_context_ids": sorted(deferred_ids),
         "safety_protected_source_ids": sorted(protective_ids),
-        "safety_protection_deferred_allocation": safety_deferred,
+        "protective_capacity_fully_occupied": (
+            len(selected_ids) == limit and bool(protective_ids)
+            and len(protective_ids) == len(selected_ids)
+        ),
         "selection_date_utc": today,
     }
 
@@ -2956,7 +2958,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             initial_due, due, candidate_context_pending,
             deferred if state is not None else [],
             extraction_pending, today, knowledge_domains._REVALIDATION_SLOTS,
-            sources=sources,
+            sources=sources, due_carry=result["due_carry"],
         )
     curated_results = {}
     maintenance_observations = {}

@@ -2,6 +2,7 @@ import copy
 import hashlib
 import json
 import unittest
+from datetime import date, timedelta
 
 import compass
 import knowledge_domains
@@ -475,6 +476,44 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
         )
 
         self.assertIn(omitted, {item["source_id"] for item in second})
+
+    def test_stale_pool_rotates_with_one_protective_slot_per_day(self):
+        stale = [
+            source_row(
+                f"stale-{index:02}", state="STALE", expires="2027-12-31",
+            )
+            for index in range(20)
+        ]
+        for protective_count in (0, 4, 9):
+            protective = [
+                source_row(f"protective-{index:02}", state="UNAVAILABLE")
+                for index in range(protective_count)
+            ]
+            observations = [
+                {"source_id": row["id"], "kind": "unavailable"}
+                for row in protective
+            ]
+            selected_once = set()
+
+            for offset in range(30):
+                today = (date.fromisoformat(TODAY) + timedelta(days=offset)).isoformat()
+                selected = knowledge_domains.select_revalidation(
+                    [*protective, *stale], [], observations, today, limit=10,
+                )
+                self.assertLessEqual(len(selected), 10)
+                self.assertEqual(
+                    len({row["source_id"] for row in selected}), len(selected),
+                )
+                self.assertEqual(
+                    sum(row["priority"] == "PROTECTIVE" for row in selected),
+                    protective_count,
+                )
+                selected_once.update(
+                    row["source_id"] for row in selected
+                    if row["source_id"].startswith("stale-")
+                )
+
+            self.assertEqual(selected_once, {row["id"] for row in stale})
 
     def test_same_hash_verification_emits_refresh_without_inference(self):
         source = source_row()

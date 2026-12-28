@@ -824,22 +824,31 @@ def select_revalidation(
     priority_groups = {}
     for item in routine:
         priority_groups.setdefault(item[0], []).append(item)
+
+    def rotated_subset(items, slots):
+        if not items or slots <= 0:
+            return []
+        if slots >= len(items):
+            return items
+        offset = today.toordinal() % len(items)
+        rotated = items[offset:] + items[:offset]
+        return [
+            rotated[(index * len(rotated)) // slots]
+            for index in range(slots)
+        ]
+
     routine = []
+    flexible_slots = max(0, limit - min(len(urgent), limit))
     for priority in sorted(priority_groups):
         group = sorted(priority_groups[priority], key=lambda item: (item[1], item[2]))
-        if group:
-            offset = (today.toordinal() * limit) % len(group)
-            group = group[offset:] + group[:offset]
-        routine.extend(group)
+        chosen = rotated_subset(group, flexible_slots)
+        routine.extend(chosen)
+        flexible_slots -= len(chosen)
     changed_only.sort()
-    if changed_only:
-        offset = (today.toordinal() * limit) % len(changed_only)
-        changed_only = changed_only[offset:] + changed_only[:offset]
     chosen_urgent = urgent[:limit]
-    remaining = max(0, limit - len(chosen_urgent))
-    chosen_routine = routine[:remaining]
+    chosen_routine = routine
     remaining = max(0, limit - len(chosen_urgent) - len(chosen_routine))
-    chosen_changed = changed_only[:remaining]
+    chosen_changed = rotated_subset(changed_only, remaining)
     selected = [
         {"source_id": source_id, "priority": "PROTECTIVE", "reason": reason}
         for _, _, source_id, reason in chosen_urgent
