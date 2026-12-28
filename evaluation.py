@@ -681,6 +681,10 @@ def run_case(case_id, root, *, commit, environment, git_root=None):
         return _run_command_case(
             case, root, commit=commit, environment=environment, git_root=git_root,
         )
+    _require(
+        case["method"] != "reported_runtime_observation",
+        "reported runtime observations must use record_runtime_observation",
+    )
     committed_raw = read_case_blob(git_root, commit, case["input"]["path"])
     root_path = Path(root).resolve()
     path = (root_path / case["input"]["path"]).resolve(strict=True)

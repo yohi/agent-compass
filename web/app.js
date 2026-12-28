@@ -125,11 +125,6 @@ function appendEmpiricalEvaluation(cardNode,p){
       fixed_command_execution:tr("Command Execution","Command Execution"),
       reported_runtime_observation:tr("Runtime Observation","Runtime Observation"),
     };
-    const evidenceKind=item.method==="fixed_command_execution"
-      ?"command_execution"
-      :item.method==="reported_runtime_observation"
-        ?"runtime_observation"
-        :"static_artifact";
     group.append(el("p",tr("証拠種別：","Evidence type: ")
       +(kindLabels[item.method]||item.method),"tag"));
     group.append(el("p",tr("範囲：","Scope: ")+JSON.stringify(item.scope),"muted"));

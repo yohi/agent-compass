@@ -138,6 +138,17 @@ class EvaluationTests(unittest.TestCase):
             )
         execute_command.assert_not_called()
 
+    def test_run_case_rejects_reported_runtime_observation_cases(self):
+        commit = self.current_commit()
+        with self.assertRaisesRegex(ValueError, "reported runtime observations"):
+            evaluation.run_case(
+                "bp-002-opencode-skill-load-observation",
+                ROOT,
+                commit=commit,
+                environment=evaluation.current_environment(),
+                git_root=ROOT,
+            )
+
     def test_load_cases_accepts_v2_registry_schema(self):
         raw = json.loads((ROOT / "registry/evaluation-cases.json").read_text(encoding="utf-8"))
         raw["schema_version"] = 2
