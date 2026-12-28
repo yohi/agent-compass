@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -42,12 +43,17 @@ class RegistryTests(unittest.TestCase):
     def test_registry_rejects_synthetic_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = self.copied_registry(tmp)
-            cases = evaluation.load_cases(registry / "evaluation-cases.json")
             evidence = evaluation.run_case(
                 "bp-001-root-agent-command-contract",
                 compass.ROOT,
-                commit="2040d6ea06c2d931a7fd2ecb8df37819848fb59b",
-                environment={"python": "3.15.2", "os": "Linux"},
+                commit=subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=compass.ROOT,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                ).stdout.strip(),
+                environment=evaluation.current_environment(),
             )
             evidence["provenance"] = "synthetic_fixture"
             path = registry / "evaluation-evidence.json"
@@ -63,10 +69,7 @@ class RegistryTests(unittest.TestCase):
             registry = self.copied_registry(tmp)
             (registry / "evaluation-cases.json").unlink()
             (registry / "evaluation-evidence.json").unlink()
-            try:
-                loaded = compass.load_registry(Path(tmp))
-            except Exception as exc:
-                self.fail(f"legacy registry was not loadable: {type(exc).__name__}")
+            loaded = compass.load_registry(Path(tmp))
         self.assertEqual(len(loaded[2]), 76)
 
     def test_registry_rejects_only_one_evaluation_file(self):

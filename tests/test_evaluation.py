@@ -1,15 +1,12 @@
 import copy
-import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
 import compass
-
-evaluation = None
-if importlib.util.find_spec("evaluation"):
-    import evaluation
+import evaluation
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,21 +14,24 @@ FIXED_AGENTS_SHA256 = "da9e09741ac4addf099de7c1b382eb986af74337701faae58f3291011
 
 
 class EvaluationTests(unittest.TestCase):
-    def setUp(self):
-        self.assertIsNotNone(evaluation, "evaluation module is not implemented")
-
     @classmethod
     def setUpClass(cls):
-        cls.cases = (evaluation.load_cases(ROOT / "registry/evaluation-cases.json")
-                     if evaluation is not None else None)
+        cls.cases = evaluation.load_cases(ROOT / "registry/evaluation-cases.json")
         _, _, cls.practices = compass.load_registry()
+
+    @staticmethod
+    def current_commit():
+        return subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
+            capture_output=True, check=True,
+        ).stdout.strip()
 
     def evidence(self):
         return evaluation.run_case(
             "bp-001-root-agent-command-contract",
             ROOT,
-            commit="2040d6ea06c2d931a7fd2ecb8df37819848fb59b",
-            environment={"python": "3.15.2", "os": "Linux"},
+            commit=self.current_commit(),
+            environment=evaluation.current_environment(),
         )
 
     def test_case_has_a_scoped_bp001_claim_and_fixed_input_identity(self):
@@ -47,8 +47,8 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(evidence["execution_status"], "executed")
         self.assertEqual(evidence["result"], "supported")
         self.assertEqual(evidence["practice_id"], "BP-001")
-        self.assertEqual(evidence["target_commit"], "2040d6ea06c2d931a7fd2ecb8df37819848fb59b")
-        self.assertEqual(evidence["environment"], {"python": "3.15.2", "os": "Linux"})
+        self.assertEqual(evidence["target_commit"], self.current_commit())
+        self.assertEqual(evidence["environment"], evaluation.current_environment())
         self.assertEqual(evidence["input_sha256"], FIXED_AGENTS_SHA256)
         self.assertNotIn("model", evidence)
         self.assertNotIn(str(ROOT), json.dumps(evidence))
@@ -68,12 +68,8 @@ class EvaluationTests(unittest.TestCase):
     def test_validation_rejects_non_string_evaluation_identity_cleanly(self):
         evidence = self.evidence()
         evidence["evaluation_id"] = []
-        try:
+        with self.assertRaisesRegex(ValueError, "evaluation identity"):
             evaluation.validate_evidence(evidence, self.cases, self.practices)
-        except Exception as exc:
-            self.assertIsInstance(exc, ValueError)
-        else:
-            self.fail("invalid evaluation identity was accepted")
 
     def test_validation_rejects_supported_result_without_execution(self):
         evidence = self.evidence()
@@ -130,10 +126,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(candidate["proposed_local_eval"], "supported")
         self.assertFalse(candidate["automatic_write"])
         self.assertIn("evidence", candidate)
-        self.assertEqual(
-            candidate["evidence"]["target_commit"],
-            "2040d6ea06c2d931a7fd2ecb8df37819848fb59b",
-        )
+        self.assertEqual(candidate["evidence"]["target_commit"], self.current_commit())
         self.assertEqual(
             candidate["evidence"]["claim"],
             "The repository root AGENTS.md contains the declared local validation commands.",

@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -80,8 +81,14 @@ class PilotTests(unittest.TestCase):
         evidence = evaluation.run_case(
             "bp-001-root-agent-command-contract",
             pilot.ROOT,
-            commit="2040d6ea06c2d931a7fd2ecb8df37819848fb59b",
-            environment={"python": "3.15.2", "os": "Linux"},
+            commit=subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=pilot.ROOT,
+                text=True,
+                capture_output=True,
+                check=True,
+            ).stdout.strip(),
+            environment=evaluation.current_environment(),
         )
         practices_file = pilot.ROOT / "registry/practices.json"
         model_selection_file = pilot.ROOT / "registry/model-selection.json"
