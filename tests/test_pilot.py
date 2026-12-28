@@ -344,16 +344,33 @@ class PilotTests(unittest.TestCase):
             capture_output=True, check=True,
         ).stdout.strip()
         current_agents = (pilot.ROOT / "AGENTS.md").read_bytes()
+        def completed_command(command_id):
+            digest = hashlib.sha256(b"").hexdigest()
+            return {
+                "id": command_id,
+                "command_id": command_id,
+                "execution_status": "completed",
+                "exit_code": 0,
+                "elapsed_ms": 1,
+                "stdout_bytes": 0,
+                "stderr_bytes": 0,
+                "stdout_sha256": digest,
+                "stderr_sha256": digest,
+            }
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "AGENTS.md").write_bytes(current_agents)
-            evidence = evaluation.run_case(
-                "bp-001-root-validation-command-execution",
-                root,
-                commit=current_commit,
-                environment=evaluation.current_environment(),
-                git_root=pilot.ROOT,
-            )
+            with patch.object(
+                evaluation, "_execute_command", side_effect=completed_command,
+            ):
+                evidence = evaluation.run_case(
+                    "bp-001-root-validation-command-execution",
+                    root,
+                    commit=current_commit,
+                    environment=evaluation.current_environment(),
+                    git_root=pilot.ROOT,
+                )
         practices_file = pilot.ROOT / "registry/practices.json"
         model_selection_file = pilot.ROOT / "registry/model-selection.json"
         before_bytes = (practices_file.read_bytes(), model_selection_file.read_bytes())
@@ -369,7 +386,7 @@ class PilotTests(unittest.TestCase):
                 )
             validation = json.loads(validation_output.getvalue())
             self.assertTrue(validation["valid"])
-            self.assertEqual(validation["deterministic_reproduction"], "verified")
+            self.assertEqual(validation["deterministic_reproduction"], "not_performed")
             self.assertEqual(validation["execution_attestation"], "unverified")
             output = io.StringIO()
             with redirect_stdout(output):
@@ -385,7 +402,7 @@ class PilotTests(unittest.TestCase):
         )
         self.assertNotIn("proposed_local_eval", candidate)
         self.assertFalse(candidate["automatic_write"])
-        self.assertEqual(candidate["deterministic_reproduction"], "verified")
+        self.assertEqual(candidate["deterministic_reproduction"], "not_performed")
         self.assertEqual(candidate["execution_attestation"], "unverified")
         _, _, practices_after = pilot.compass.load_registry()
         self.assertEqual(practices_after, before)

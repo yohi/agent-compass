@@ -12,6 +12,21 @@ from evaluation_test_helpers import reseal_with_unavailable_commit
 
 
 class RegistryTests(unittest.TestCase):
+    @staticmethod
+    def historical_evidence():
+        commit = "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a"
+        raw = evaluation.read_case_blob(compass.ROOT, commit, "AGENTS.md")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").write_bytes(raw)
+            return evaluation.run_case(
+                "bp-001-root-agent-command-contract",
+                root,
+                commit=commit,
+                environment=evaluation.current_environment(),
+                git_root=compass.ROOT,
+            )
+
     def test_registry_and_generated_doc(self):
         sources, targets, practices = compass.load_registry()
         self.assertGreaterEqual(len(sources), 20)
@@ -44,18 +59,7 @@ class RegistryTests(unittest.TestCase):
     def test_registry_rejects_synthetic_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = self.copied_registry(tmp)
-            evidence = evaluation.run_case(
-                "bp-001-root-agent-command-contract",
-                compass.ROOT,
-                commit=subprocess.run(
-                    ["git", "rev-parse", "HEAD"],
-                    cwd=compass.ROOT,
-                    text=True,
-                    capture_output=True,
-                    check=True,
-                ).stdout.strip(),
-                environment=evaluation.current_environment(),
-            )
+            evidence = self.historical_evidence()
             evidence["provenance"] = "synthetic_fixture"
             path = registry / "evaluation-evidence.json"
             path.write_text(
@@ -68,15 +72,7 @@ class RegistryTests(unittest.TestCase):
     def test_registry_rejects_self_consistent_evidence_for_missing_commit(self):
         with tempfile.TemporaryDirectory() as tmp:
             registry = self.copied_registry(tmp)
-            evidence = evaluation.run_case(
-                "bp-001-root-agent-command-contract",
-                compass.ROOT,
-                commit=subprocess.run(
-                    ["git", "rev-parse", "HEAD"], cwd=compass.ROOT, text=True,
-                    capture_output=True, check=True,
-                ).stdout.strip(),
-                environment=evaluation.current_environment(),
-            )
+            evidence = self.historical_evidence()
             reseal_with_unavailable_commit(evidence)
             (registry / "evaluation-evidence.json").write_text(
                 json.dumps({"schema_version": 1, "evaluations": [evidence]}),
