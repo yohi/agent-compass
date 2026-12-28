@@ -1,4 +1,243 @@
 {
   "schema_version": 1,
-  "evaluations": []
+  "evaluations": [
+    {
+      "schema_version": 1,
+      "evaluation_id": "EV-c5b87d9e4e2c2f9fcee27ef7",
+      "practice_id": "BP-001",
+      "case_id": "bp-001-root-agent-command-contract",
+      "claim": "The repository root AGENTS.md contains the declared local validation commands.",
+      "scope": {
+        "kind": "repository_root",
+        "path": "AGENTS.md"
+      },
+      "method": "static_instruction_artifact_check",
+      "execution_status": "executed",
+      "result": "supported",
+      "provenance": "local_execution",
+      "target_commit": "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a",
+      "environment": {
+        "python": "3.15.2",
+        "os": "Linux",
+        "os_release": "7.0.0-34-generic"
+      },
+      "input_sha256": "da9e09741ac4addf099de7c1b382eb986af74337701faae58f3291011c6a9f8d",
+      "case_sha256": "6c8f8ff050486c387ed3968dcbea4846d0a9666bc3128558bd068b818f9db30f",
+      "observations": [
+        {
+          "id": "registry-validation-command",
+          "passed": true
+        },
+        {
+          "id": "render-check-command",
+          "passed": true
+        },
+        {
+          "id": "test-command",
+          "passed": true
+        }
+      ],
+      "observations_sha256": "046f821188db5b05216f70b18fda3e76467c7745b03a5e0f20c3fe2717d999af",
+      "executed_at": "2026-12-28T08:05:06.575453Z",
+      "limitations": [
+        "Checks only the presence and declared commands in this repository's root AGENTS.md.",
+        "Does not verify that a harness loads the file, follows its instructions, or improves task outcomes.",
+        "A result applies only to this file digest and the recorded repository commit."
+      ],
+      "reproduction": [
+        "Run python3 pilot.py eval list.",
+        "On a clean checkout, run python3 pilot.py eval run --case bp-001-root-agent-command-contract.",
+        "Validate the emitted record with python3 pilot.py eval validate --evidence <new-evidence-file>."
+      ],
+      "evidence_ref": "local-evaluation:EV-c5b87d9e4e2c2f9fcee27ef7",
+      "evidence_sha256": "4dbdbea0615fc55afe1beebc90abcc6f2a676629e581038c049b027a40f7e250"
+    },
+    {
+      "schema_version": 1,
+      "evaluation_id": "EV-c2799028dd995bc6e08a8694",
+      "practice_id": "BP-001",
+      "case_id": "bp-001-root-agent-command-contract-v2",
+      "claim": "The repository root AGENTS.md contains the declared local validation commands using the available Python 3 launcher.",
+      "scope": {
+        "kind": "repository_root",
+        "path": "AGENTS.md"
+      },
+      "method": "static_instruction_artifact_check",
+      "execution_status": "executed",
+      "result": "supported",
+      "provenance": "local_execution",
+      "target_commit": "01993a7d6c60c5edc7402d87aa9cadd7e1d73d94",
+      "environment": {
+        "python": "3.15.2",
+        "os": "Linux",
+        "os_release": "7.0.0-34-generic"
+      },
+      "input_sha256": "c17e8ab4e9de021ee54ab66953204afc7a5cc97539feb4e9212d2a35f1b879bd",
+      "case_sha256": "1def275d7150bf0127e60bd196cf0fccc0fdf779aace0c5a35a62f117e390c12",
+      "observations": [
+        {
+          "id": "registry-validation-command",
+          "passed": true
+        },
+        {
+          "id": "render-check-command",
+          "passed": true
+        },
+        {
+          "id": "test-command",
+          "passed": true
+        }
+      ],
+      "observations_sha256": "046f821188db5b05216f70b18fda3e76467c7745b03a5e0f20c3fe2717d999af",
+      "executed_at": "2026-12-28T09:18:13.166969Z",
+      "limitations": [
+        "Checks only the presence and declared commands in this repository's root AGENTS.md.",
+        "Does not verify that a harness loads the file, follows its instructions, or improves task outcomes.",
+        "A result applies only to this file digest and the recorded repository commit."
+      ],
+      "reproduction": [
+        "Run python3 pilot.py eval list.",
+        "On a clean checkout, run python3 pilot.py eval run --case bp-001-root-agent-command-contract-v2.",
+        "Validate the emitted record with python3 pilot.py eval validate --evidence <new-evidence-file>."
+      ],
+      "evidence_ref": "local-evaluation:EV-c2799028dd995bc6e08a8694",
+      "evidence_sha256": "c8ac136d4fa6d271ecf007547e6d4cf85d96024c9ebc4e02ec37606862703378"
+    },
+    {
+      "schema_version": 2,
+      "evaluation_id": "EV-ed3be7166288661660d2172a",
+      "practice_id": "BP-001",
+      "case_id": "bp-001-root-validation-command-execution",
+      "claim": "The repository root AGENTS.md declares validation commands that complete successfully in this environment.",
+      "scope": {
+        "kind": "repository_root",
+        "path": "AGENTS.md"
+      },
+      "method": "fixed_command_execution",
+      "execution_status": "executed",
+      "result": "supported",
+      "provenance": "local_execution",
+      "target_commit": "01993a7d6c60c5edc7402d87aa9cadd7e1d73d94",
+      "environment": {
+        "python": "3.15.2",
+        "os": "Linux",
+        "os_release": "7.0.0-34-generic"
+      },
+      "input_sha256": "c17e8ab4e9de021ee54ab66953204afc7a5cc97539feb4e9212d2a35f1b879bd",
+      "case_sha256": "85e9948a590f30ac19a4c2efb7da785437d22d0963aa34f932f4140ada8d8f09",
+      "observations": [
+        {
+          "id": "registry-validation-command",
+          "command_id": "validate",
+          "execution_status": "completed",
+          "exit_code": 0,
+          "elapsed_ms": 142,
+          "stdout_bytes": 59,
+          "stderr_bytes": 0,
+          "stdout_sha256": "21381e8ef03ce4526fc1d3f256617df2ec3aac98b8879b3241ec02cecffd6191",
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "render-check-command",
+          "command_id": "render-check",
+          "execution_status": "completed",
+          "exit_code": 0,
+          "elapsed_ms": 122,
+          "stdout_bytes": 0,
+          "stderr_bytes": 0,
+          "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+          "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        {
+          "id": "test-command",
+          "command_id": "unittest",
+          "execution_status": "completed",
+          "exit_code": 0,
+          "elapsed_ms": 44716,
+          "stdout_bytes": 36814,
+          "stderr_bytes": 184032,
+          "stdout_sha256": "2bd35ee3b23454e3fb3b1b40cc2a5d652941f569b946809c42eb71d58c9a7dd0",
+          "stderr_sha256": "d6dfaa03616167698cf38abd8fa616b5821fada0fe815fe31de295116a38cb0a"
+        }
+      ],
+      "observations_sha256": "c47cb0add13769ed665493cd3d0b8c4bf43cb52da1797e050a3cefba9b1ec4f8",
+      "executed_at": "2026-12-28T09:19:07.066225Z",
+      "limitations": [
+        "Executes only the fixed Agent Compass validation commands in the repository root.",
+        "A successful command run does not verify that a harness loads or follows AGENTS.md.",
+        "A result applies only to this file digest, recorded environment and target commit.",
+        "The recorded execution is locally reproducible but not independently attested."
+      ],
+      "reproduction": [
+        "On a clean checkout, run python3 pilot.py eval run --case bp-001-root-validation-command-execution.",
+        "Validate the emitted record with python3 pilot.py eval validate --evidence <new-evidence-file>."
+      ],
+      "evidence_ref": "local-evaluation:EV-ed3be7166288661660d2172a",
+      "evidence_kind": "command_execution",
+      "execution_attestation": "unverified",
+      "evidence_sha256": "8dfeb471bc09025c487de665e0cabdff5c3fc045d034976eb8e4f8d449e7ca9e"
+    },
+    {
+      "schema_version": 2,
+      "evaluation_id": "EV-d515bbf25cab78d35b0fa9cd",
+      "practice_id": "BP-050",
+      "case_id": "bp-050-opencode-skill-trigger-permission-observation",
+      "claim": "A reported OpenCode session exposed the scoped Skill trigger information and records whether permission settings were checked.",
+      "scope": {
+        "kind": "harness_skill",
+        "harness_id": "opencode",
+        "skill_id": "verification-before-completion"
+      },
+      "method": "reported_runtime_observation",
+      "execution_status": "UNKNOWN",
+      "result": "not_verified",
+      "provenance": "reported_runtime_observation",
+      "target_commit": "01993a7d6c60c5edc7402d87aa9cadd7e1d73d94",
+      "environment": {
+        "python": "3.15.2",
+        "os": "Linux",
+        "os_release": "7.0.0-34-generic"
+      },
+      "input_sha256": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3",
+      "case_sha256": "ec443b72412bfc08d980266828ce45fa8895afb0aa7c1859e3181c35e599b917",
+      "observations": {
+        "harness_version_source": "unknown",
+        "explicit_load": "observed",
+        "skill_id": "verification-before-completion",
+        "skill_source_sha256": "2befe7fc55bcadaa3d97dd9e8efeb633d2561c0ebe74c5a8b17c4d9e7e4520b3",
+        "harness_version": "UNKNOWN",
+        "trigger_info": "observed",
+        "claim": "A reported OpenCode session exposed the scoped Skill trigger information and records whether permission settings were checked.",
+        "observed_at": "2026-12-28T09:19:25Z",
+        "limitations": [
+          "Observed in the current agent session; report is not independently attested.",
+          "Harness version and permission settings were not checked.",
+          "Skill source digest identifies the local source file only; it does not authenticate runtime loading."
+        ],
+        "permission_check": "not_checked",
+        "scope": {
+          "kind": "harness_skill",
+          "harness_id": "opencode",
+          "skill_id": "verification-before-completion"
+        },
+        "practice_id": "BP-050",
+        "harness_id": "opencode"
+      },
+      "observations_sha256": "ae616f1cd040d658de779c738c1c899127bf1751cb35757ac72debbf2c6abe82",
+      "executed_at": "2026-12-28T09:19:38.362749Z",
+      "limitations": [
+        "Records an unverified report about one OpenCode session and one Skill.",
+        "Permission checking and enforcement are distinct; unchecked permissions remain unknown.",
+        "Does not authenticate the harness version, Skill source, observer, or observation time."
+      ],
+      "reproduction": [
+        "Use python3 pilot.py eval observe --input <new-observation.json> --output <new-evidence.json>.",
+        "Validate the record with python3 pilot.py eval validate --evidence <evidence.json>."
+      ],
+      "evidence_ref": "local-evaluation:EV-d515bbf25cab78d35b0fa9cd",
+      "evidence_kind": "runtime_observation",
+      "execution_attestation": "unverified",
+      "evidence_sha256": "2bfa1aed237b88849ec2e90059a772a7c89fa2b820f5fb8647f9c9ea72d78975"
+    }
+  ]
 }
