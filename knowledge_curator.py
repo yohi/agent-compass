@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import time
+from urllib.error import HTTPError
 
 import advisory
 import knowledge_runtime_budget
@@ -57,6 +58,16 @@ class InferenceEffectUnresolved(ValueError):
 
 class PreSendBudgetExpired(Exception):
     """The request is still known to be unsent because budget expired."""
+
+
+class ProviderHTTPResponseReceived(Exception):
+    """A status response from the exact CuratorProvider exchange was received."""
+
+    def __init__(self, status):
+        if type(status) is not int or not 100 <= status <= 599:
+            raise ValueError("provider_http_status")
+        self.status = status
+        super().__init__("provider_http_response_received")
 
 
 def _answer_with_spacing(provider, route, prompt, *, before_send=None):
@@ -311,11 +322,19 @@ class CuratorProvider:
         key = self.credentials.get(provider)
         if not isinstance(key, str) or not key:
             raise advisory.InvalidAnswer("provider_credential_unavailable")
-        data = advisory._prepare_http_json(
+        exchange = advisory._prepare_http_json(
             advisory.ENDPOINTS[provider] + "/chat/completions",
             key,
             curator_payload_for(row, prompt),
-        )()
+        )
+        try:
+            data = exchange()
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if type(status) is int and 100 <= status <= 599:
+                raise ProviderHTTPResponseReceived(status) from None
+            raise
         try:
             if not isinstance(data, dict) or len(data["choices"]) != 1:
                 raise advisory.InvalidAnswer("response_shape")
@@ -745,6 +764,15 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
                   f"{candidate['candidate_id']} {reservation['reservation_id']} "
                   f"code={code}", flush=True)
             return _result(candidate, "RECOVERABLE", code)
+        provider_response_received = isinstance(exc, ProviderHTTPResponseReceived)
+        if provider_response_received:
+            # The exact provider exchange returned an HTTP status and the
+            # caller's fence completed. Keep the reserved quota charged, but
+            # resolve this attempt before any existing technical retry.
+            candidate = _persist(
+                store, candidate, expected_digest,
+                consume_reservation_id=reservation["reservation_id"],
+            )
         if failure_stage == "decision":
             # A completed fenced send returned a response, so validation
             # failure is a charged, resolved attempt rather than an ambiguous
@@ -753,13 +781,16 @@ def _infer_one(candidate, context, purpose, store, provider, clock, authority, *
                 store, candidate, expected_digest,
                 consume_reservation_id=reservation["reservation_id"],
             )
-        code = (_decision_diagnostic(exc) if failure_stage == "decision"
-                else advisory.diagnostic(exc))
+        code = (
+            _decision_diagnostic(exc) if failure_stage == "decision"
+            else f"http_{exc.status}" if provider_response_received
+            else advisory.diagnostic(exc)
+        )
         # No request/response content, exception messages, URLs or credentials.
         print("KNOWLEDGE_CURATOR_INFERENCE_FAILED "
               f"{candidate['candidate_id']} {reservation['reservation_id']} "
               f"stage={failure_stage} code={code}", flush=True)
-        if failure_stage == "transport" and code in {"http_404", "http_410"}:
+        if provider_response_received and code in {"http_404", "http_410"}:
             mark_unavailable = getattr(provider, "mark_route_unavailable", None)
             if callable(mark_unavailable):
                 mark_unavailable(route)
