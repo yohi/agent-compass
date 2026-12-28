@@ -784,6 +784,12 @@ def select_revalidation(
                 if expires <= today:
                     urgent.append((0, expires.isoformat(), source_id, "expired"))
                     continue
+                if expires <= due_limit:
+                    routine.append((
+                        0, expires.isoformat(), source_id,
+                        "expires_within_seven_days",
+                    ))
+                    continue
             routine.append((
                 1, today.isoformat(), source_id,
                 "changed" if signals else "stale",

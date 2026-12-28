@@ -430,6 +430,19 @@ class KnowledgeMaintenanceTests(unittest.TestCase):
             "reason": "expired",
         }])
 
+    def test_stale_source_expiring_within_seven_days_uses_expiry_priority(self):
+        stale_due = source_row(
+            "stale-due", state="STALE", expires="2026-12-06",
+        )
+        active_due = source_row("active-due", expires="2026-12-09")
+
+        selected = knowledge_domains.select_revalidation(
+            [active_due, stale_due], [], [], TODAY, limit=1,
+        )
+
+        self.assertEqual(selected[0]["source_id"], "stale-due")
+        self.assertEqual(selected[0]["reason"], "expires_within_seven_days")
+
     def test_full_protective_pool_does_not_reallocate_into_nonurgent_source(self):
         urgent = [
             source_row(f"urgent-{index:02}", state="UNAVAILABLE", expires="2026-12-01")
