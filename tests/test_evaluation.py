@@ -91,6 +91,17 @@ class EvaluationTests(unittest.TestCase):
             },
         )
 
+    def test_command_case_revision_preserves_prior_v2_case_identity(self):
+        cases = {case["id"]: case for case in self.cases["cases"]}
+        prior = cases["bp-001-root-validation-command-execution"]
+        self.assertEqual(
+            evaluation._case_digest(prior),
+            "85e9948a590f30ac19a4c2efb7da785437d22d0963aa34f932f4140ada8d8f09",
+        )
+        revised = cases["bp-001-root-validation-command-execution-current-python"]
+        self.assertEqual(revised["method"], "fixed_command_execution")
+        self.assertIn("sys.executable", " ".join(revised["limitations"]))
+
     def test_load_cases_accepts_v2_registry_schema(self):
         raw = json.loads((ROOT / "registry/evaluation-cases.json").read_text(encoding="utf-8"))
         raw["schema_version"] = 2
@@ -109,7 +120,7 @@ class EvaluationTests(unittest.TestCase):
 
     def test_command_case_declares_only_fixed_validation_command_ids(self):
         cases = {case["id"]: case for case in self.cases["cases"]}
-        case = cases["bp-001-root-validation-command-execution"]
+        case = cases["bp-001-root-validation-command-execution-current-python"]
         self.assertEqual(case["method"], "fixed_command_execution")
         self.assertEqual(
             [check["command_id"] for check in case["checks"]],
@@ -199,6 +210,29 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unsupported command"):
             evaluation._execute_command("arbitrary-shell-command")
 
+    def test_command_checkout_state_includes_untracked_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(root)], check=True, timeout=10)
+            subprocess.run(
+                [
+                    "git", "-C", str(root), "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid", "commit",
+                    "--allow-empty", "-qm", "fixture",
+                ],
+                check=True,
+                timeout=10,
+            )
+            top_level, head, status = evaluation._command_checkout_state(root)
+            self.assertEqual(top_level, root.resolve())
+            self.assertRegex(head, r"^[0-9a-f]{40}$")
+            self.assertEqual(status, "")
+
+            (root / "untracked-input").write_text("fixture", encoding="utf-8")
+            _, same_head, dirty_status = evaluation._command_checkout_state(root)
+            self.assertEqual(same_head, head)
+            self.assertEqual(dirty_status, "?? untracked-input\n")
+
     def test_fixed_command_does_not_inherit_unapproved_environment_values(self):
         command = (
             sys.executable,
@@ -215,39 +249,184 @@ class EvaluationTests(unittest.TestCase):
             hashlib.sha256(b"missing\n").hexdigest(),
         )
 
-    def test_command_evidence_validation_preserves_fixed_run_and_attestation_boundary(self):
+    def test_command_case_rejects_historical_root_before_running_fixed_command(self):
         case = copy.deepcopy(next(
             item for item in self.cases["cases"]
-            if item["id"] == "bp-001-root-validation-command-execution"
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
         ))
         case["checks"] = [{"id": "registry-validation-command", "command_id": "validate"}]
-        commit = "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a"
+        commit = HISTORICAL_COMMIT
         raw = evaluation.read_case_blob(ROOT, commit, "AGENTS.md")
         case["input"]["sha256"] = evaluation._sha256(raw)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "AGENTS.md").write_bytes(raw)
+            with (
+                patch.object(
+                    evaluation,
+                    "_execute_command",
+                    return_value={
+                        "id": "validate",
+                        "command_id": "validate",
+                        "execution_status": "completed",
+                        "exit_code": 0,
+                        "elapsed_ms": 1,
+                        "stdout_bytes": 0,
+                        "stderr_bytes": 0,
+                        "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+                        "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+                    },
+                ) as execute,
+                self.assertRaisesRegex(ValueError, "current clean checkout"),
+            ):
+                evaluation._run_command_case(
+                    case,
+                    root,
+                    commit=commit,
+                    environment=evaluation.current_environment(),
+                    git_root=ROOT,
+                )
+            execute.assert_not_called()
+
+    def test_command_case_rejects_different_commit_in_current_root_before_execution(self):
+        case = copy.deepcopy(next(
+            item for item in self.cases["cases"]
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
+        ))
+        case["checks"] = [{"id": "registry-validation-command", "command_id": "validate"}]
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(ROOT.resolve(), "b" * 40, ""),
+            ),
+            patch.object(evaluation, "_execute_command") as execute,
+            self.assertRaisesRegex(ValueError, "target commit differs"),
+        ):
+            evaluation._run_command_case(
+                case,
+                ROOT,
+                commit=HISTORICAL_COMMIT,
+                environment=evaluation.current_environment(),
+                git_root=ROOT,
+            )
+        execute.assert_not_called()
+
+    def test_command_case_discards_result_when_checkout_becomes_dirty(self):
+        case = copy.deepcopy(next(
+            item for item in self.cases["cases"]
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
+        ))
+        case["checks"] = [{"id": "registry-validation-command", "command_id": "validate"}]
+        commit = self.current_commit()
+        raw = evaluation.read_case_blob(ROOT, commit, "AGENTS.md")
+        case["input"]["sha256"] = evaluation._sha256(raw)
+        command_result = {
+            "id": "validate",
+            "command_id": "validate",
+            "execution_status": "completed",
+            "exit_code": 0,
+            "elapsed_ms": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+        changed_states = (
+            ((ROOT.resolve(), commit, " M pilot.py\n"), "current clean checkout"),
+            ((ROOT.resolve(), "b" * 40, ""), "target commit differs"),
+        )
+        for changed_state, message in changed_states:
+            with self.subTest(message=message):
+                with (
+                    patch.object(
+                        evaluation,
+                        "_command_checkout_state",
+                        side_effect=[(ROOT.resolve(), commit, ""), changed_state],
+                    ),
+                    patch.object(
+                        evaluation, "_execute_command", return_value=command_result,
+                    ) as execute,
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    evaluation._run_command_case(
+                        case,
+                        ROOT,
+                        commit=commit,
+                        environment=evaluation.current_environment(),
+                        git_root=ROOT,
+                    )
+                execute.assert_called_once_with("validate")
+
+    def test_launch_failure_is_not_verified_command_evidence(self):
+        case = copy.deepcopy(next(
+            item for item in self.cases["cases"]
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
+        ))
+        case["checks"] = [{"id": "registry-validation-command", "command_id": "validate"}]
+        commit = self.current_commit()
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(ROOT.resolve(), commit, ""),
+            ),
+            patch.dict(evaluation.COMMANDS, {"validate": ("/missing/python3-launcher",)}),
+        ):
             evidence = evaluation._run_command_case(
                 case,
-                root,
+                ROOT,
                 commit=commit,
                 environment=evaluation.current_environment(),
                 git_root=ROOT,
             )
-        cases = {"schema_version": 2, "cases": [case]}
         validated = evaluation.validate_evidence(
-            evidence, cases, self.practices, git_root=ROOT,
+            evidence,
+            {"schema_version": 2, "cases": [case]},
+            self.practices,
+            git_root=ROOT,
         )
-        self.assertEqual(validated["schema_version"], 2)
-        self.assertEqual(validated["evidence_kind"], "command_execution")
-        self.assertEqual(validated["execution_attestation"], "unverified")
-        self.assertEqual(validated["observations"][0]["execution_status"], "completed")
-        self.assertEqual(validated["result"], "supported")
-        forged = copy.deepcopy(evidence)
-        forged["execution_attestation"] = "verified"
-        forged["evidence_sha256"] = evaluation._evidence_digest(forged)
-        with self.assertRaisesRegex(ValueError, "execution attestation"):
-            evaluation.validate_evidence(forged, cases, self.practices, git_root=ROOT)
+        self.assertEqual(validated["observations"][0]["execution_status"], "launch_failed")
+        self.assertEqual(validated["result"], "not_verified")
+
+    def test_v1_fixed_command_nonexecution_record_is_rejected_with_valid_digests(self):
+        case = next(
+            item for item in self.cases["cases"]
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
+        )
+        commit = self.current_commit()
+        for status in ("NOT_RUN", "failed", "UNKNOWN"):
+            with self.subTest(status=status):
+                evidence = {
+                    "schema_version": 1,
+                    "evaluation_id": "",
+                    "practice_id": case["practice_id"],
+                    "case_id": case["id"],
+                    "claim": case["claim"],
+                    "scope": case["scope"],
+                    "method": case["method"],
+                    "execution_status": status,
+                    "result": "not_verified",
+                    "provenance": "local_execution",
+                    "target_commit": commit,
+                    "environment": evaluation.current_environment(),
+                    "input_sha256": case["input"]["sha256"],
+                    "case_sha256": evaluation._case_digest(case),
+                    "observations": [],
+                    "observations_sha256": evaluation._digest([]),
+                    "executed_at": "2026-12-28T09:00:00Z",
+                    "limitations": case["limitations"],
+                    "reproduction": case["reproduction"],
+                    "evidence_ref": "",
+                    "evidence_sha256": "",
+                }
+                self.reseal(evidence)
+                self.assertEqual(evidence["observations_sha256"], evaluation._digest([]))
+                self.assertEqual(evidence["evidence_sha256"], evaluation._evidence_digest(evidence))
+                with self.assertRaisesRegex(ValueError, "schema v1 requires a static"):
+                    evaluation.validate_evidence(
+                        evidence, self.cases, self.practices, git_root=ROOT,
+                    )
 
     @staticmethod
     def runtime_observation(case_id, **overrides):
@@ -356,6 +535,26 @@ class EvaluationTests(unittest.TestCase):
         self.assertNotIn("model", evidence)
         self.assertNotIn(str(ROOT), json.dumps(evidence))
 
+    def test_current_static_v1_case_remains_executable_and_reproducible(self):
+        commit = self.current_commit()
+        evidence = evaluation.run_case(
+            "bp-001-root-agent-command-contract-v2",
+            ROOT,
+            commit=commit,
+            environment=evaluation.current_environment(),
+            git_root=ROOT,
+        )
+        validated = evaluation.validate_evidence(
+            evidence, self.cases, self.practices, git_root=ROOT,
+        )
+        candidate = evaluation.registry_candidate(
+            validated, self.cases, self.practices, git_root=ROOT,
+        )
+        self.assertEqual(validated["schema_version"], 1)
+        self.assertEqual(validated["method"], "static_instruction_artifact_check")
+        self.assertEqual(candidate["evidence_kind"], "static_artifact")
+        self.assertEqual(candidate["deterministic_reproduction"], "verified")
+
     def test_run_rejects_input_symlink_that_escapes_evaluation_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -394,6 +593,32 @@ class EvaluationTests(unittest.TestCase):
         evidence["execution_status"] = "NOT_RUN"
         with self.assertRaisesRegex(ValueError, "NOT_RUN"):
             evaluation.validate_evidence(evidence, self.cases, self.practices)
+
+    def test_v1_static_reproduction_is_verified_only_after_observations_are_recomputed(self):
+        executed = evaluation.validate_evidence(
+            self.evidence(), self.cases, self.practices, git_root=ROOT,
+        )
+        self.assertEqual(
+            evaluation.registry_candidate(
+                executed, self.cases, self.practices, git_root=ROOT,
+            )["deterministic_reproduction"],
+            "verified",
+        )
+
+        not_run = self.evidence()
+        not_run["execution_status"] = "NOT_RUN"
+        not_run["result"] = "not_verified"
+        not_run["observations"] = []
+        self.reseal(not_run)
+        validated = evaluation.validate_evidence(
+            not_run, self.cases, self.practices, git_root=ROOT,
+        )
+        self.assertEqual(
+            evaluation.registry_candidate(
+                validated, self.cases, self.practices, git_root=ROOT,
+            )["deterministic_reproduction"],
+            "not_performed",
+        )
 
     def test_validation_rejects_failed_execution_as_practice_result(self):
         evidence = self.evidence()

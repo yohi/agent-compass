@@ -65,19 +65,28 @@ does not invoke an LLM or provider:
 
 ```sh
 python3 pilot.py eval list
-python3 pilot.py eval run --case bp-001-root-validation-command-execution --output /tmp/agent-compass-evidence.json
+python3 pilot.py eval run --case bp-001-root-validation-command-execution-current-python --output /tmp/agent-compass-evidence.json
 python3 pilot.py eval validate --evidence /tmp/agent-compass-evidence.json
 python3 pilot.py eval candidate --evidence /tmp/agent-compass-evidence.json
 ```
 
-`eval run` requires a clean checkout, records the current commit and runtime
-file without replacing an existing file. It accepts only the fixed command IDs
-`validate`, `render-check`, and `unittest`; arbitrary shell input is not accepted.
-Each command runs with a bounded timeout and output capture. Evidence stores
-exit status, elapsed time, byte counts and SHA-256 output digests, never output
-text. Launch failure, nonzero exit, timeout, and output-limit termination remain
-distinct. Command execution is local evidence, not an independent attestation
-or proof of Practice effectiveness.
+`eval run` accepts only the current checkout rooted at this module, with the
+requested commit equal to its `HEAD` and a clean tracked/untracked worktree.
+It rechecks that identity before and after fixed commands and before saving
+evidence. Use a disposable, isolated clean checkout; these checks detect
+checkout changes but do not lock out concurrent writers, so they are not a
+complete TOCTOU defense. Evidence is not emitted as successful if a check
+detects a changed `HEAD` or dirty worktree.
+
+Only fixed command IDs `validate`, `render-check`, and `unittest` are accepted;
+arbitrary shell input is not accepted. Each ID uses this process's
+`sys.executable` and a fixed argv, not a PATH lookup of the literal `python3`
+launcher shown in `AGENTS.md`; launcher resolution/availability is therefore
+outside this Case's claim. Each command runs with a bounded timeout and output
+capture. Evidence stores exit status, elapsed time, byte counts and SHA-256
+output digests, never output text. Launch failure, nonzero exit, timeout, and
+output-limit termination remain distinct. Command execution is local evidence,
+not an independent attestation or proof of Practice effectiveness.
 
 `eval observe` requires a clean worktree, wraps a closed JSON report, and never
 runs a probe. The input
@@ -126,13 +135,22 @@ Observations always remain `reported_runtime_observation`,
 permissions were enforced. No session logs are collected, and validation does
 not authenticate the reporter, harness version, Skill source, or timestamp.
 
-Evidence schema v1 remains valid; schema v2 distinguishes Command Execution and
-Runtime Observation without changing the identity rules for historical v1
-Evidence. `eval validate` checks a record but does not rerun commands or
-observations. `eval candidate` keeps `decision: no_change` and never changes
-Practice or Model Selection state. Static API metadata can describe versioned
-Evidence, while the production evaluation evidence registry remains empty
-unless a separately authorized, reviewed publication is made.
+Evidence schema v1 is limited to static instruction-artifact Cases; its
+historical Case identities and valid executed records remain unchanged. A v1
+record reports deterministic reproduction as verified only when its executed
+observations are recomputed against the pinned input. A non-executed static v1
+record may remain valid as `not_verified`, but reports reproduction as
+`not_performed`. Command Execution and Runtime Observation require their
+matching schema-v2 Evidence kinds. `eval validate` checks a record but does not
+rerun commands or observations. `eval candidate` keeps `decision: no_change`
+and never changes Practice or Model Selection state. Static API metadata can
+describe versioned Evidence, while the production evaluation evidence registry
+remains empty unless a separately authorized, reviewed publication is made.
+The prior v2 Case ID `bp-001-root-validation-command-execution` remains the
+original contract for already-created Evidence. The clarified `sys.executable`
+contract uses the distinct Case ID
+`bp-001-root-validation-command-execution-current-python`; existing Evidence is
+not rewritten or regenerated to adopt it.
 
 日本語: 実プロジェクトの固定コミットを対象に読み取り専用評価を行う。
 Justiceの調査タスクでのみ、現行指示と限定変更候補を比較する準備を行う。

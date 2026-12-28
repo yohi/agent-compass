@@ -146,28 +146,33 @@ class PilotTests(unittest.TestCase):
         cases = evaluation.load_cases(pilot.ROOT / "registry/evaluation-cases.json")
         case = next(
             item for item in cases["cases"]
-            if item["id"] == "bp-001-root-validation-command-execution"
+            if item["id"] == "bp-001-root-validation-command-execution-current-python"
         )
         commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
             capture_output=True, check=True,
         ).stdout.strip()
-        raw = (pilot.ROOT / "AGENTS.md").read_bytes()
         test_command = (sys.executable, "-c", "print('fixed test fixture')")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "AGENTS.md").write_bytes(raw)
-            with patch.dict(
-                evaluation.COMMANDS,
-                {
-                    "validate": test_command,
-                    "render-check": test_command,
-                    "unittest": test_command,
-                },
+            with (
+                patch.object(
+                    evaluation,
+                    "_command_checkout_state",
+                    return_value=(pilot.ROOT.resolve(), commit, ""),
+                ),
+                patch.dict(
+                    evaluation.COMMANDS,
+                    {
+                        "validate": test_command,
+                        "render-check": test_command,
+                        "unittest": test_command,
+                    },
+                ),
             ):
                 evidence = evaluation._run_command_case(
                     case,
-                    root,
+                    pilot.ROOT,
                     commit=commit,
                     environment=evaluation.current_environment(),
                     git_root=pilot.ROOT,
@@ -199,6 +204,58 @@ class PilotTests(unittest.TestCase):
         )
         self.assertEqual(candidate["decision"], "no_change")
         self.assertFalse(candidate["automatic_write"])
+
+    def test_eval_validate_does_not_claim_reproduction_for_nonexecuted_v1_static(self):
+        cases = evaluation.load_cases(pilot.ROOT / "registry/evaluation-cases.json")
+        case = next(
+            item for item in cases["cases"]
+            if item["id"] == "bp-001-root-agent-command-contract"
+        )
+        commit = "29ee7a9ef5b34c17d8c1c015c49a1ef2bf60a73a"
+        evidence = {
+            "schema_version": 1,
+            "evaluation_id": "",
+            "practice_id": case["practice_id"],
+            "case_id": case["id"],
+            "claim": case["claim"],
+            "scope": case["scope"],
+            "method": case["method"],
+            "execution_status": "NOT_RUN",
+            "result": "not_verified",
+            "provenance": "local_execution",
+            "target_commit": commit,
+            "environment": evaluation.current_environment(),
+            "input_sha256": case["input"]["sha256"],
+            "case_sha256": evaluation._case_digest(case),
+            "observations": [],
+            "observations_sha256": evaluation._digest([]),
+            "executed_at": "2026-12-28T09:00:00Z",
+            "limitations": case["limitations"],
+            "reproduction": case["reproduction"],
+            "evidence_ref": "",
+            "evidence_sha256": "",
+        }
+        evidence["evaluation_id"] = evaluation._evaluation_id(
+            evidence["case_id"],
+            evidence["target_commit"],
+            evidence["input_sha256"],
+            evidence["observations_sha256"],
+            evidence["environment"],
+        )
+        evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
+        evidence["evidence_sha256"] = evaluation._evidence_digest(evidence)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            path.write_text(json.dumps(evidence), encoding="utf-8")
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertIsNone(self.invoke_main([
+                    "eval", "validate", "--evidence", str(path),
+                ]))
+        validation = json.loads(output.getvalue())
+        self.assertTrue(validation["valid"])
+        self.assertEqual(validation["evidence_kind"], "static_artifact")
+        self.assertEqual(validation["deterministic_reproduction"], "not_performed")
 
     def test_eval_observe_wraps_closed_input_without_running_probe(self):
         observation = self.runtime_observation_input()
@@ -319,12 +376,39 @@ class PilotTests(unittest.TestCase):
                 ])
             self.assertEqual(path.read_bytes(), prior_contents)
 
+    def test_eval_run_discards_command_evidence_if_checkout_changes_before_save(self):
+        git_run, commit = self.mock_eval_run_git()
+        evidence = {
+            "schema_version": 2,
+            "evidence_kind": "command_execution",
+            "case_id": "bp-001-root-validation-command-execution-current-python",
+            "target_commit": commit,
+            "result": "supported",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "evidence.json"
+            with (
+                git_run,
+                patch.object(pilot.evaluation, "run_case", return_value=evidence),
+                patch.object(
+                    pilot.evaluation,
+                    "_require_command_checkout",
+                    side_effect=ValueError("command execution target commit differs from checkout HEAD"),
+                ) as require_checkout,
+                self.assertRaisesRegex(ValueError, "differs from checkout HEAD"),
+            ):
+                self.invoke_main([
+                    "eval", "run", "--case", evidence["case_id"],
+                    "--output", str(path),
+                ])
+            require_checkout.assert_called_once_with(pilot.ROOT, commit, pilot.ROOT)
+            self.assertFalse(path.exists())
+
     def test_eval_candidate_validates_evidence_without_mutating_practices(self):
         current_commit = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
             capture_output=True, check=True,
         ).stdout.strip()
-        current_agents = (pilot.ROOT / "AGENTS.md").read_bytes()
         def completed_command(command_id):
             digest = hashlib.sha256(b"").hexdigest()
             return {
@@ -339,19 +423,21 @@ class PilotTests(unittest.TestCase):
                 "stderr_sha256": digest,
             }
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "AGENTS.md").write_bytes(current_agents)
-            with patch.object(
-                evaluation, "_execute_command", side_effect=completed_command,
-            ):
-                evidence = evaluation.run_case(
-                    "bp-001-root-validation-command-execution",
-                    root,
-                    commit=current_commit,
-                    environment=evaluation.current_environment(),
-                    git_root=pilot.ROOT,
-                )
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(pilot.ROOT.resolve(), current_commit, ""),
+            ),
+            patch.object(evaluation, "_execute_command", side_effect=completed_command),
+        ):
+            evidence = evaluation.run_case(
+                "bp-001-root-validation-command-execution-current-python",
+                pilot.ROOT,
+                commit=current_commit,
+                environment=evaluation.current_environment(),
+                git_root=pilot.ROOT,
+            )
         practices_file = pilot.ROOT / "registry/practices.json"
         model_selection_file = pilot.ROOT / "registry/model-selection.json"
         before_bytes = (practices_file.read_bytes(), model_selection_file.read_bytes())
@@ -396,13 +482,29 @@ class PilotTests(unittest.TestCase):
             ["git", "rev-parse", "HEAD"], cwd=pilot.ROOT, text=True,
             capture_output=True, check=True,
         ).stdout.strip()
-        current_agents = (pilot.ROOT / "AGENTS.md").read_bytes()
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            (root / "AGENTS.md").write_bytes(current_agents)
+        digest = hashlib.sha256(b"").hexdigest()
+        command_result = {
+            "id": "validate",
+            "command_id": "validate",
+            "execution_status": "completed",
+            "exit_code": 0,
+            "elapsed_ms": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_sha256": digest,
+            "stderr_sha256": digest,
+        }
+        with (
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(pilot.ROOT.resolve(), current_commit, ""),
+            ),
+            patch.object(evaluation, "_execute_command", return_value=command_result),
+        ):
             evidence = evaluation.run_case(
-                "bp-001-root-validation-command-execution",
-                root,
+                "bp-001-root-validation-command-execution-current-python",
+                pilot.ROOT,
                 commit=current_commit,
                 environment=evaluation.current_environment(),
                 git_root=pilot.ROOT,

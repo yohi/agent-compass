@@ -402,6 +402,59 @@ def _version_two_id(evidence_kind, case_id, target_commit, input_sha256,
     })[:24]
 
 
+def _command_checkout_state(root):
+    try:
+        top_level = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        head = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{commit}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout.strip()
+        status = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain=v1", "--untracked-files=all"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        return Path(top_level).resolve(strict=True), head, status
+    except (OSError, RuntimeError, UnicodeError, subprocess.SubprocessError, ValueError) as exc:
+        raise ValueError("command execution requires the current clean checkout") from exc
+
+
+def _require_command_checkout(root, commit, git_root=None):
+    _require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid target commit")
+    git_root = root if git_root is None else git_root
+    try:
+        root_path = Path(root).resolve(strict=True)
+        git_path = Path(git_root).resolve(strict=True)
+        expected_root = ROOT.resolve(strict=True)
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise ValueError("command execution requires the current clean checkout") from exc
+    _require(
+        root_path == expected_root and git_path == expected_root,
+        "command execution requires the current clean checkout",
+    )
+    top_level, head, status = _command_checkout_state(root_path)
+    _require(
+        top_level == expected_root,
+        "command execution requires the current clean checkout",
+    )
+    _require(head == commit, "command execution target commit differs from checkout HEAD")
+    _require(
+        not status,
+        "command execution requires the current clean checkout",
+    )
+
+
 def _require_commit_available(git_root, commit):
     _require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid target commit")
     try:
@@ -569,6 +622,7 @@ def _local_evidence_record(case, *, schema_version, evaluation_id, commit, envir
 
 
 def _run_command_case(case, root, *, commit, environment, git_root):
+    _require_command_checkout(root, commit, git_root)
     committed_raw = read_case_blob(git_root, commit, case["input"]["path"])
     root_path = Path(root).resolve()
     artifact_path = (root_path / case["input"]["path"]).resolve(strict=True)
@@ -583,8 +637,10 @@ def _run_command_case(case, root, *, commit, environment, git_root):
     observations = []
     for check in case["checks"]:
         observation = _execute_command(check["command_id"])
+        _require_command_checkout(root, commit, git_root)
         observation["id"] = check["id"]
         observations.append(observation)
+    _require_command_checkout(root, commit, git_root)
     result = (
         "supported"
         if all(item["execution_status"] == "completed" and item["exit_code"] == 0
@@ -912,8 +968,10 @@ def validate_evidence(evidence, cases, practices, *, expected_commit=None, git_r
              "invalid evidence schema")
     _require(evidence["provenance"] == "local_execution", "synthetic evidence cannot be accepted")
     case = _case_by_id(evidence["case_id"], cases)
-    _require(case["method"] != "reported_runtime_observation",
-             "Runtime Observation requires Evidence schema v2")
+    _require(
+        case["method"] == "static_instruction_artifact_check",
+        "Evidence schema v1 requires a static instruction artifact Case",
+    )
     _validate_evidence_context(evidence, case, practices, expected_commit)
     committed_raw = read_case_blob(git_root, evidence["target_commit"], case["input"]["path"])
     input_sha256 = _sha256(committed_raw)
@@ -938,7 +996,11 @@ def registry_candidate(evidence, cases, practices, *, git_root=ROOT):
         "decision": "no_change",
         "practice_local_eval": practices[evidence["practice_id"]]["local_eval"],
         "reason": "case-level result does not change Practice-wide state",
-        "deterministic_reproduction": "verified" if is_local_execution else "not_performed",
+        "deterministic_reproduction": (
+            "verified"
+            if is_local_execution and evidence["execution_status"] == "executed"
+            else "not_performed"
+        ),
         "execution_attestation": evidence.get("execution_attestation", "unverified"),
         "evidence_ref": evidence["evidence_ref"],
         "evidence": {

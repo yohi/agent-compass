@@ -116,6 +116,45 @@
       ]
     },
     {
+      "id": "bp-001-root-validation-command-execution-current-python",
+      "practice_id": "BP-001",
+      "claim": "The root AGENTS.md validation tasks succeed when run with this process's Python interpreter in this checkout.",
+      "scope": {
+        "kind": "repository_root",
+        "path": "AGENTS.md"
+      },
+      "method": "fixed_command_execution",
+      "input": {
+        "path": "AGENTS.md",
+        "sha256": "c17e8ab4e9de021ee54ab66953204afc7a5cc97539feb4e9212d2a35f1b879bd"
+      },
+      "checks": [
+        {
+          "id": "registry-validation-command",
+          "command_id": "validate"
+        },
+        {
+          "id": "render-check-command",
+          "command_id": "render-check"
+        },
+        {
+          "id": "test-command",
+          "command_id": "unittest"
+        }
+      ],
+      "limitations": [
+        "Executes only the fixed Agent Compass validation commands in this checkout using this process's sys.executable.",
+        "Does not verify PATH resolution or availability of the literal python3 launcher declared in AGENTS.md.",
+        "A successful command run does not verify that a harness loads or follows AGENTS.md.",
+        "A result applies only to this file digest, recorded environment and target commit.",
+        "The recorded execution is locally reproducible but not independently attested."
+      ],
+      "reproduction": [
+        "On a clean checkout, run python3 pilot.py eval run --case bp-001-root-validation-command-execution-current-python.",
+        "Validate the emitted record with python3 pilot.py eval validate --evidence <new-evidence-file>."
+      ]
+    },
+    {
       "id": "bp-002-opencode-skill-load-observation",
       "practice_id": "BP-002",
       "claim": "A reported OpenCode session explicitly loaded the scoped Skill and returned its reusable instructions.",

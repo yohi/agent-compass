@@ -160,6 +160,7 @@ def evaluation_cli(argv):
         return
     _, _, practices = compass.load_registry()
     if args.command == "run":
+        case = evaluation._case_by_id(args.case, cases)
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
             capture_output=True, check=True, timeout=10,
@@ -172,6 +173,8 @@ def evaluation_cli(argv):
         evidence = evaluation.run_case(
             args.case, ROOT, commit=head, environment=evaluation.current_environment()
         )
+        if case["method"] == "fixed_command_execution":
+            evaluation._require_command_checkout(ROOT, head, ROOT)
         serialized = json.dumps(evidence, ensure_ascii=False, indent=2) + "\n"
         if args.output:
             with args.output.open("x", encoding="utf-8") as stream:
@@ -209,7 +212,10 @@ def evaluation_cli(argv):
             "valid": True,
             "evidence_kind": evidence_kind,
             "deterministic_reproduction": (
-                "verified" if evidence.get("schema_version") == 1 else "not_performed"
+                "verified"
+                if evidence.get("schema_version") == 1
+                and evidence.get("execution_status") == "executed"
+                else "not_performed"
             ),
             "command_reexecution": (
                 "not_performed" if evidence_kind == "command_execution" else "not_applicable"
