@@ -511,6 +511,13 @@ def raising_exchange(error):
     return exchange
 
 
+def curate_with_fixture_provider(candidate, store, provider, endpoint):
+    return knowledge_curator.curate(
+        candidate, make_context(candidate), store, provider, None,
+        AdvancingFixtureClock(), pipeline_authority(endpoint),
+    )
+
+
 def provider_pipeline_fixture(
     test_case, *, store_type=CountingStore, status=429,
     reason="rate limited", response_body=None,
@@ -3309,10 +3316,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             with self.assertRaisesRegex(OSError, "synthetic settlement write failure"):
-                knowledge_curator.curate(
-                    candidate, make_context(candidate), store, fenced, None,
-                    AdvancingFixtureClock(), pipeline_authority(endpoint),
-                )
+                curate_with_fixture_provider(candidate, store, fenced, endpoint)
 
         durable = store.load()[1]
         self.assertEqual(transport.call_count, 1)
@@ -3375,10 +3379,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         with fenced_provider_http_error(provider, endpoint, http_error) as (fenced, transport):
             with self.assertRaisesRegex(ValueError, "state_head_changed"):
-                knowledge_curator.curate(
-                    candidate, make_context(candidate), store, fenced, None,
-                    AdvancingFixtureClock(), pipeline_authority(endpoint),
-                )
+                curate_with_fixture_provider(candidate, store, fenced, endpoint)
 
         durable = store.load()[1]
         self.assertEqual(transport.call_count, 1)
