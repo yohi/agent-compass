@@ -722,6 +722,254 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def _baseline_revalidation_selection(self, sources, today, limit=10):
+        urgent = sorted(
+            (
+                source.get("last_attempt_at") or "",
+                source["id"],
+            )
+            for source in sources
+            if source.get("verification_state") == "STALE"
+        )
+        routine = sorted(
+            source["id"] for source in sources
+            if source.get("verification_state") == "UNVERIFIED"
+        )
+        if urgent and routine:
+            reserved = min(knowledge_domains._REVALIDATION_RESERVED_NONURGENT, len(routine), limit)
+            chosen_routine = routine[:reserved]
+            chosen_urgent = [source_id for _, source_id in urgent[:limit - reserved]]
+            remaining = limit - len(chosen_routine) - len(chosen_urgent)
+            chosen_routine.extend(routine[reserved:reserved + remaining])
+        elif urgent:
+            chosen_urgent, chosen_routine = [source_id for _, source_id in urgent[:limit]], []
+        else:
+            chosen_urgent, chosen_routine = [], routine[:limit]
+        return [
+            {"source_id": source_id, "priority": "PROTECTIVE", "reason": "stale"}
+            for source_id in chosen_urgent
+        ] + [
+            {"source_id": source_id, "priority": "DUE", "reason": "unverified_source"}
+            for source_id in chosen_routine
+        ]
+
+    def test_thirty_run_fixture_compares_baseline_with_liveness_policy(self):
+        def simulate(improved):
+            sources = [
+                {
+                    "id": f"stale-{index:02}",
+                    "verification_state": "STALE",
+                    "last_attempt_at": "2026-11-01T00:00:00Z",
+                }
+                for index in range(30)
+            ] + [
+                {
+                    "id": f"routine-{index:02}",
+                    "verification_state": "UNVERIFIED",
+                    "last_attempt_at": None,
+                }
+                for index in range(30)
+            ]
+            context_sources = {
+                f"context-{run:02}-{side}"
+                for run in range(30) for side in ("a", "b")
+            }
+            source_by_id = {row["id"]: row for row in sources}
+            source_by_id.update({
+                ident: {
+                    "id": ident, "verification_state": "ACTIVE",
+                    "last_attempt_at": None, "content_sha256": "a" * 64,
+                    "expires": "2027-12-31",
+                }
+                for ident in context_sources
+            })
+            sources = list(source_by_id.values())
+            selected_once = set()
+            context_opportunities = 0
+            api_requests = 0
+            stale_opportunities = 0
+            duplicate_fetches = 0
+            unused_slots = 0
+            wait_runs = []
+            for run in range(30):
+                today = (datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(days=run)).date().isoformat()
+                if improved:
+                    due = knowledge_domains.select_revalidation(sources, [], [], today)
+                else:
+                    due = self._baseline_revalidation_selection(sources, today)
+                group = {f"context-{run:02}-a", f"context-{run:02}-b"}
+                eligible = {
+                    row["id"] for row in sources
+                    if row.get("verification_state") in {"ACTIVE", "UNVERIFIED"}
+                }
+                selected, held = knowledge_pipeline._select_resume_sources(
+                    due, set(), {f"candidate-{run:02}": group},
+                    eligible, set(), today,
+                )
+                if improved:
+                    self.assertEqual(held, [])
+                    context_opportunities += 1
+                    self.assertTrue(group <= {row["source_id"] for row in selected})
+                else:
+                    self.assertEqual(held, [f"candidate-{run:02}"])
+                selected_ids = [row["source_id"] for row in selected]
+                self.assertEqual(len(selected_ids), len(set(selected_ids)))
+                self.assertLessEqual(len(selected_ids), 10)
+                api_requests += len(selected_ids)
+                stale_opportunities += sum(
+                    source_id.startswith("stale-") for source_id in selected_ids
+                )
+                duplicate_fetches += len(selected_ids) - len(set(selected_ids))
+                unused_slots += 10 - len(selected_ids)
+                selected_once.update(selected_ids)
+                wait_runs.append(
+                    0 if improved else 30
+                )
+                for source_id in selected_ids:
+                    row = source_by_id[source_id]
+                    row["last_attempt_at"] = today + "T00:00:00Z"
+                    if row["verification_state"] == "UNVERIFIED":
+                        row.update(
+                            verification_state="ACTIVE",
+                            content_sha256="b" * 64,
+                            expires="2027-12-31",
+                        )
+            return {
+                "unique_sources": len(selected_once),
+                "max_context_wait_runs": max(wait_runs),
+                "never_selected_context_sources": len(context_sources - selected_once),
+                "context_opportunities": context_opportunities,
+                "routine_opportunities": sum(
+                    source_id.startswith("routine-")
+                    for source_id in selected_once
+                ),
+                "stale_unique_sources": sum(
+                    source_id.startswith("stale-") for source_id in selected_once
+                ),
+                "stale_opportunities": stale_opportunities,
+                "unused_slots": unused_slots,
+                "duplicate_fetches": duplicate_fetches,
+                "api_requests": api_requests,
+            }
+
+        baseline = simulate(False)
+        improved = simulate(True)
+        self.simulation_metrics = {"baseline": baseline, "improved": improved}
+
+        self.assertEqual(baseline["context_opportunities"], 0)
+        self.assertEqual(improved["context_opportunities"], 30)
+        self.assertEqual(baseline["never_selected_context_sources"], 60)
+        self.assertEqual(improved["never_selected_context_sources"], 0)
+        self.assertLessEqual(improved["api_requests"], 300)
+        self.assertEqual(improved["unused_slots"], 0)
+        self.assertEqual(improved["duplicate_fetches"], 0)
+        self.assertEqual(improved["stale_unique_sources"], baseline["stale_unique_sources"])
+        self.assertGreater(improved["unique_sources"], baseline["unique_sources"])
+
+    def test_source_selection_observability_reports_overlap_and_reallocation(self):
+        summary = knowledge_pipeline._source_selection_observability(
+            [
+                {"source_id": "stale", "priority": "DUE", "reason": "stale"},
+                {"source_id": "unselected", "priority": "DUE", "reason": "stale"},
+            ],
+            [
+                {"source_id": "stale", "priority": "DUE", "reason": "stale"},
+                {"source_id": "context-a", "priority": "DUE", "reason": "candidate_context_resume"},
+                {"source_id": "context-b", "priority": "DUE", "reason": "candidate_context_resume"},
+            ],
+            {
+                "candidate-a": {"context-a", "context-b"},
+                "candidate-b": {"context-b"},
+            },
+            [],
+            {"context-b"},
+            "2026-12-28",
+            10,
+            sources=[
+                {"id": "stale", "last_attempt_at": "2026-12-24T00:00:00Z"},
+                {"id": "unselected", "last_attempt_at": "2026-12-26T00:00:00Z"},
+            ],
+        )
+
+        self.assertEqual(summary["capacity"], 10)
+        self.assertEqual(summary["selected_unique_sources"], 3)
+        self.assertEqual(summary["purpose_counts"], {
+            "protective_revalidation": 0,
+            "candidate_context_recovery": 2,
+            "extraction_resume": 1,
+            "routine_or_aged_revalidation": 1,
+        })
+        self.assertEqual(summary["reallocated_source_ids"], ["context-a", "context-b"])
+        self.assertEqual(summary["eligible_due_not_selected_ids"], ["unselected"])
+        self.assertEqual(summary["eligible_due_not_selected_age_days"], {
+            "unselected": 2,
+        })
+        self.assertEqual(summary["unused_capacity"], 7)
+
+    def test_source_selection_observability_identifies_safety_deferral(self):
+        summary = knowledge_pipeline._source_selection_observability(
+            [{"source_id": f"conflict-{index:02}", "priority": "PROTECTIVE"} for index in range(10)],
+            [{"source_id": f"conflict-{index:02}", "priority": "PROTECTIVE"} for index in range(10)],
+            {"candidate": {"context-source"}},
+            ["candidate"],
+            set(),
+            "2026-12-28",
+            10,
+        )
+
+        self.assertTrue(summary["safety_protection_deferred_allocation"])
+        self.assertEqual(summary["deferred_candidate_context_ids"], ["candidate"])
+        self.assertEqual(
+            summary["safety_protected_source_ids"],
+            [f"conflict-{index:02}" for index in range(10)],
+        )
+
+    def test_improved_stale_revalidation_allocates_a_complete_context_group(self):
+        sources = [
+            {
+                "id": f"stale-{index:02}",
+                "verification_state": "STALE",
+                "last_attempt_at": "2026-12-27T00:00:00Z",
+            }
+            for index in range(10)
+        ]
+        required = {"context-a", "context-b"}
+        due = knowledge_domains.select_revalidation(
+            sources, [], [], "2026-12-28",
+        )
+
+        selected, held = knowledge_pipeline._select_resume_sources(
+            due, set(), {"candidate": required}, required, set(),
+            "2026-12-28",
+        )
+
+        selected_ids = {row["source_id"] for row in selected}
+        self.assertTrue(required <= selected_ids)
+        self.assertEqual(len(selected_ids), len(selected))
+        self.assertLessEqual(len(selected), 10)
+        self.assertEqual(held, [])
+
+    def test_explicit_protective_sources_are_not_evicted_for_context(self):
+        due = [
+            {
+                "source_id": f"conflict-{index:02}",
+                "priority": "PROTECTIVE",
+                "reason": "conflict",
+            }
+            for index in range(10)
+        ]
+        required = {"context-a", "context-b"}
+
+        selected, held = knowledge_pipeline._select_resume_sources(
+            due, set(), {"candidate": required}, required, set(),
+            "2026-12-28",
+        )
+
+        self.assertEqual([row["source_id"] for row in selected], [
+            row["source_id"] for row in due
+        ])
+        self.assertEqual(held, ["candidate"])
+
     def test_discovery_persists_only_dependency_closed_candidates_and_resumes_with_parent(self):
         _saved, _observation, store, endpoint = saved_pending_maintenance_fixture()
         child = make_candidate(candidate_id="1" * 64, dependencies=["2" * 64])
@@ -1632,6 +1880,10 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(fetched, [candidate["source_id"]])
         self.assertEqual(extracted, [])
         self.assertEqual(result["due_source_ids"], [candidate["source_id"]])
+        self.assertEqual(
+            result["source_selection"]["purpose_counts"]["candidate_context_recovery"],
+            1,
+        )
 
     def test_candidate_context_resume_reobserves_stale_evidence_source(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
@@ -5619,7 +5871,11 @@ class KnowledgePipelineTests(unittest.TestCase):
             "offline", CountingStore(), {}, endpoint, Clock(),
         )
         self.assertEqual(len(result["due_source_ids"]), 10)
-        self.assertEqual(result["due_carry"], ["source-10", "source-11"])
+        selected = set(result["due_source_ids"])
+        self.assertEqual(
+            result["due_carry"],
+            sorted({f"source-{n:02d}" for n in range(12)} - selected),
+        )
         self.assertEqual(result["fetches"], 0)
 
     def test_attestation_step_identity_requires_exact_run_attempt_and_job(self):

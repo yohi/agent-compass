@@ -288,7 +288,39 @@ does not authenticate a Receipt or authorize inference, adoption or publication.
 This exception is limited to semantic candidate-group fitting. It does not
 expand ACTIVE/UNVERIFIED extractor eligibility, change an extraction-resume
 purpose, or grant the same stale-source recovery to maintenance candidates.
-Normal protective due observations retain their existing selection policy.
+
+### Bounded source-selection fairness
+
+Maintenance selects at most ten unique source observations per run. Explicit
+protective signals remain non-evictable: expired sources, `UNAVAILABLE` or
+`WITHDRAWN` sources, and observations indicating conflict, withdrawal or
+unavailability. A bare `STALE` state (including a changed-only observation)
+is flexible revalidation work, not an inferred emergency. This distinction
+changes ordering only; it does not make a stale source eligible for extraction
+or relax the exact semantic-group checks above.
+
+Flexible due sources rotate deterministically by UTC day and source identity.
+Protective sources are selected before flexible work. Any remaining capacity
+retains the existing minimum non-protective reservation against context-group
+eviction. If protection fills all ten slots, routine and context work defer.
+Complete saved semantic context groups may replace flexible selections when
+they fit; protective selections, pending extraction work and the existing
+ten-source ceiling are preserved. Sources serving multiple purposes are fetched
+once. Incomplete groups remain held, and unused purpose capacity returns to the
+remaining eligible work.
+Fetch failure or exhausted time/API budget may defer progress without
+manufacturing a new observation or Candidate.
+
+The run summary reports the capacity and unique selected count, counts by
+protective revalidation, candidate-context recovery, extraction resume and
+routine/aged revalidation, reallocated source identities, due identities not
+selected and their known days since last attempt, deferred context candidates,
+selected protective source identities, and whether protective work alone
+deferred context allocation. These are run-local diagnostics, not a durable
+fairness cursor or a promise that a source was successfully fetched. A
+successful fetch still must satisfy the existing complete-snapshot, final-URL,
+content-hash, Evidence and current Context checks before it can support any
+candidate or Receipt.
 
 Maintenance observation is independent of whether an earlier maintenance
 receipt can be authenticated. A missing, unavailable or otherwise uncertain

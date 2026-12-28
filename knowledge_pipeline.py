@@ -2247,6 +2247,66 @@ def _select_resume_sources(due, extraction_pending, candidate_groups, eligible,
     return selected, deferred
 
 
+def _source_selection_observability(
+    initial_due, selected, candidate_groups, deferred, extraction_pending,
+    today, limit, *, sources=(),
+):
+    selected_ids = {row["source_id"] for row in selected}
+    initial_due_ids = {row["source_id"] for row in initial_due}
+    deferred_ids = set(deferred)
+    candidate_context_ids = set()
+    for candidate_id, required in candidate_groups.items():
+        if candidate_id not in deferred_ids and required <= selected_ids:
+            candidate_context_ids.update(required)
+    extraction_ids = extraction_pending & selected_ids
+    protective_ids = {
+        row["source_id"] for row in selected
+        if row.get("priority") == "PROTECTIVE"
+    }
+    reallocated_ids = (candidate_context_ids | extraction_ids) - initial_due_ids
+    safety_deferred = bool(deferred_ids) and (
+        len(selected_ids) >= limit and len(protective_ids) == len(selected_ids)
+    )
+    source_index = {
+        row["id"]: row for row in sources
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    }
+    unselected_ages = {}
+    today_date = date.fromisoformat(today)
+    for source_id in sorted(initial_due_ids - selected_ids):
+        last_attempt = source_index.get(source_id, {}).get("last_attempt_at")
+        age = None
+        if isinstance(last_attempt, str):
+            try:
+                age = max(0, (today_date - date.fromisoformat(last_attempt[:10])).days)
+            except ValueError:
+                age = None
+        unselected_ages[source_id] = age
+    return {
+        "capacity": limit,
+        "selected_unique_sources": len(selected_ids),
+        "unused_capacity": max(0, limit - len(selected_ids)),
+        "purpose_counts": {
+            "protective_revalidation": len(protective_ids),
+            "candidate_context_recovery": len(candidate_context_ids),
+            "extraction_resume": len(extraction_ids),
+            "routine_or_aged_revalidation": sum(
+                1 for row in selected
+                if row.get("priority") == "DUE"
+                and row["source_id"] in initial_due_ids
+            ),
+        },
+        "reallocated_source_count": len(reallocated_ids),
+        "reallocated_source_ids": sorted(reallocated_ids),
+        "eligible_due_not_selected_ids": sorted(initial_due_ids - selected_ids),
+        "eligible_due_not_selected_age_days": unselected_ages,
+        "deferred_candidate_context_ids": sorted(deferred_ids),
+        "safety_protected_source_ids": sorted(protective_ids),
+        "safety_protection_deferred_allocation": safety_deferred,
+        "selection_date_utc": today,
+    }
+
+
 def _reconcile_assisted_batch(batch, endpoint, store, control, runtime):
     """Settle an exact Owner merge without merging, inference or Pages dispatch."""
     batch_id = batch["batch_id"]
@@ -2632,6 +2692,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         # The preceding successful maintenance step owns this run's source
         # observations. Re-fetching here would violate the one-fetch budget.
         due = []
+    initial_due = deepcopy(due)
     carry = _due_carry(sources, evidence, observations, today, due)
     result = _summary(
         "OFFLINE" if mode == "offline" else "RUNNING",
@@ -2890,6 +2951,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         result["due_count"] = len(due)
         result["due_source_ids"] = [row["source_id"] for row in due]
         result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
+    if stage != "curate":
+        result["source_selection"] = _source_selection_observability(
+            initial_due, due, candidate_context_pending,
+            deferred if state is not None else [],
+            extraction_pending, today, knowledge_domains._REVALIDATION_SLOTS,
+            sources=sources,
+        )
     curated_results = {}
     maintenance_observations = {}
     candidate_contexts = deepcopy(context.get("candidate_contexts", {}))

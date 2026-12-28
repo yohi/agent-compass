@@ -768,10 +768,26 @@ def select_revalidation(
             continue
         state = source.get("verification_state", "UNVERIFIED")
         signals = observation_kinds.get(source_id, set())
-        if signals - {"changed"} or state in {"UNAVAILABLE", "STALE", "WITHDRAWN"}:
+        if signals - {"changed"} or state in {"UNAVAILABLE", "WITHDRAWN"}:
             reason = sorted(signals)[0] if signals else state.lower()
             attempt_order = last_attempt if isinstance(last_attempt, str) else ""
             urgent.append((1, attempt_order, source_id, reason))
+            continue
+        if state == "STALE":
+            expiry = source.get("expires")
+            if expiry is None:
+                inspected = source.get("inspected")
+                if isinstance(inspected, str):
+                    expiry = (_utc_day(inspected) + timedelta(days=90)).isoformat()
+            if expiry is not None:
+                expires = _utc_day(expiry)
+                if expires <= today:
+                    urgent.append((0, expires.isoformat(), source_id, "expired"))
+                    continue
+            routine.append((
+                1, today.isoformat(), source_id,
+                "changed" if signals else "stale",
+            ))
             continue
         if state not in {"ACTIVE", "UNVERIFIED"}:
             continue
@@ -786,7 +802,8 @@ def select_revalidation(
                 urgent.append((0, expires.isoformat(), source_id, "expired"))
             elif expires <= due_limit:
                 routine.append((
-                    0, expires.isoformat(), source_id, "expires_within_seven_days",
+                    0, expires.isoformat(), source_id,
+                    "expires_within_seven_days",
                 ))
             if expires <= today or expires <= due_limit:
                 continue
@@ -797,26 +814,32 @@ def select_revalidation(
         ):
             routine.append((1, today.isoformat(), source_id, "evidence_not_active"))
         elif signals:
-            changed_only.append((today.isoformat(), source_id, "changed"))
+            changed_only.append((source_id, "changed"))
 
     urgent.sort()
-    routine.sort()
+    # A UTC-day cursor rotates all non-emergency work without adding durable
+    # state. A failed fetch therefore cannot pin the same stale source at the
+    # head of the next run forever. Sorting the identities before rotation
+    # makes the result reproducible for the same input and date.
+    priority_groups = {}
+    for item in routine:
+        priority_groups.setdefault(item[0], []).append(item)
+    routine = []
+    for priority in sorted(priority_groups):
+        group = sorted(priority_groups[priority], key=lambda item: (item[1], item[2]))
+        if group:
+            offset = (today.toordinal() * limit) % len(group)
+            group = group[offset:] + group[:offset]
+        routine.extend(group)
     changed_only.sort()
-    if urgent and routine:
-        reserved = min(_REVALIDATION_RESERVED_NONURGENT, len(routine), limit)
-        chosen_routine = routine[:reserved]
-        urgent_slots = min(len(urgent), limit - len(chosen_routine))
-        chosen_urgent = urgent[:urgent_slots]
-        remaining = limit - len(chosen_routine) - len(chosen_urgent)
-        chosen_routine.extend(
-            routine[reserved:reserved + remaining],
-        )
-    elif urgent:
-        chosen_urgent, chosen_routine = urgent[:limit], []
-    else:
-        chosen_urgent, chosen_routine = [], routine[:limit]
-    remaining = limit - len(chosen_urgent) - len(chosen_routine)
-    chosen_changed = changed_only[:max(0, remaining)]
+    if changed_only:
+        offset = (today.toordinal() * limit) % len(changed_only)
+        changed_only = changed_only[offset:] + changed_only[:offset]
+    chosen_urgent = urgent[:limit]
+    remaining = max(0, limit - len(chosen_urgent))
+    chosen_routine = routine[:remaining]
+    remaining = max(0, limit - len(chosen_urgent) - len(chosen_routine))
+    chosen_changed = changed_only[:remaining]
     selected = [
         {"source_id": source_id, "priority": "PROTECTIVE", "reason": reason}
         for _, _, source_id, reason in chosen_urgent
@@ -827,7 +850,7 @@ def select_revalidation(
     )
     selected.extend(
         {"source_id": source_id, "priority": "DUE", "reason": reason}
-        for _, source_id, reason in chosen_changed
+        for source_id, reason in chosen_changed
     )
     return selected
 

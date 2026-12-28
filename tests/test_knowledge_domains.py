@@ -16,6 +16,73 @@ from knowledge_pipeline_fixtures import (
 
 
 class KnowledgeDomainTests(unittest.TestCase):
+    def test_stale_source_revalidation_is_flexible_and_deterministic(self):
+        sources = [
+            {
+                "id": f"stale-{index:02}",
+                "verification_state": "STALE",
+                "last_attempt_at": f"2026-12-{index + 1:02}T00:00:00Z",
+            }
+            for index in range(12)
+        ]
+
+        selected = knowledge_domains.select_revalidation(
+            sources, [], [], "2026-12-28",
+        )
+        repeated = knowledge_domains.select_revalidation(
+            sources, [], [], "2026-12-28",
+        )
+
+        self.assertEqual(len(selected), 10)
+        self.assertTrue(all(row["priority"] == "DUE" for row in selected))
+        self.assertEqual(selected, repeated)
+        self.assertEqual(len({row["source_id"] for row in selected}), 10)
+
+    def test_explicit_conflict_signal_remains_protective(self):
+        source = {
+            "id": "conflicted",
+            "verification_state": "STALE",
+            "last_attempt_at": "2026-12-27T00:00:00Z",
+        }
+        observation = {"source_id": "conflicted", "kind": "conflict"}
+
+        selected = knowledge_domains.select_revalidation(
+            [source], [], [observation], "2026-12-28",
+        )
+
+        self.assertEqual(selected, [{
+            "source_id": "conflicted",
+            "priority": "PROTECTIVE",
+            "reason": "conflict",
+        }])
+
+    def test_stale_source_rotation_gives_every_source_a_bounded_opportunity(self):
+        sources = [
+            {
+                "id": f"stale-{index:02}",
+                "verification_state": "STALE",
+                "last_attempt_at": "2026-11-01T00:00:00Z",
+            }
+            for index in range(30)
+        ]
+        seen = set()
+        max_consecutive_misses = 0
+        misses = {source["id"]: 0 for source in sources}
+        for offset in range(30):
+            day = f"2026-12-{offset + 1:02}"
+            selected = knowledge_domains.select_revalidation(
+                sources, [], [], day,
+            )
+            self.assertLessEqual(len(selected), 10)
+            selected_ids = {row["source_id"] for row in selected}
+            seen.update(selected_ids)
+            for source_id in misses:
+                misses[source_id] = 0 if source_id in selected_ids else misses[source_id] + 1
+                max_consecutive_misses = max(max_consecutive_misses, misses[source_id])
+
+        self.assertEqual(seen, {source["id"] for source in sources})
+        self.assertLessEqual(max_consecutive_misses, 3)
+
     def test_legacy_materialization_validator_accepts_scoped_cross_target_add(self):
         text = "Agents use event-driven scheduling to handle external events."
         candidate = make_candidate(
