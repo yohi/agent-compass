@@ -74,7 +74,7 @@ def load_cases(path):
         _require(isinstance(case["id"], str) and case["id"] and case["id"] not in ids,
                  "invalid or duplicate evaluation case id")
         ids.add(case["id"])
-        _require(isinstance(case["practice_id"], str) and re.fullmatch(r"BP-[0-9]+", case["practice_id"]),
+        _require(isinstance(case["practice_id"], str) and re.fullmatch(r"BP-\d+", case["practice_id"]),
                  "invalid evaluation case Practice identity")
         _require(isinstance(case["claim"], str) and case["claim"].strip(), "invalid evaluation claim")
         _require(case["scope"] == {"kind": "repository_root", "path": "AGENTS.md"},
@@ -122,7 +122,12 @@ def run_case(case_id, root, *, commit, environment):
     _require(isinstance(environment, dict) and environment
              and all(isinstance(key, str) and isinstance(value, str) and value
                      for key, value in environment.items()), "invalid execution environment")
-    path = Path(root) / case["input"]["path"]
+    root_path = Path(root).resolve()
+    path = (root_path / case["input"]["path"]).resolve(strict=True)
+    try:
+        path.relative_to(root_path)
+    except ValueError as exc:
+        raise ValueError("evaluation input must stay within root") from exc
     raw = path.read_bytes()
     input_sha256 = _sha256(raw)
     _require(input_sha256 == case["input"]["sha256"], "evaluation input identity mismatch")
@@ -177,13 +182,7 @@ def _derive_result(observations):
     return "contradicted"
 
 
-def validate_evidence(evidence, cases, practices, *, expected_commit=None):
-    _require(isinstance(evidence, dict) and set(evidence) == EVIDENCE_FIELDS,
-             "invalid evidence fields")
-    _require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1,
-             "invalid evidence schema")
-    _require(evidence["provenance"] == "local_execution", "synthetic evidence cannot be accepted")
-    case = _case_by_id(evidence["case_id"], cases)
+def _validate_evidence_context(evidence, case, practices, expected_commit):
     _require(evidence["practice_id"] == case["practice_id"]
              and evidence["practice_id"] in practices, "Practice identity mismatch")
     _require(
@@ -219,23 +218,29 @@ def validate_evidence(evidence, cases, practices, *, expected_commit=None):
     _require(isinstance(evidence["evaluation_id"], str), "invalid evaluation identity")
     _require(evidence["evidence_ref"] == "local-evaluation:" + evidence["evaluation_id"],
              "missing evidence reference")
+
+
+def _validate_observations(evidence, case):
     if evidence["execution_status"] != "executed":
         _require(evidence["result"] == "not_verified",
                  "NOT_RUN or failed execution cannot support a result")
         _require(isinstance(evidence["observations"], list)
                  and evidence["observations"] == [], "invalid observations for non-execution")
-    else:
-        observations = evidence["observations"]
-        expected_ids = [check["id"] for check in case["checks"]]
-        _require(
-            isinstance(observations, list)
-            and [item.get("id") for item in observations if isinstance(item, dict)] == expected_ids
-            and all(isinstance(item, dict) and set(item) == {"id", "passed"}
-                    and type(item["passed"]) is bool for item in observations),
-            "invalid evaluation observations",
-        )
-        _require(evidence["result"] == _derive_result(observations),
-                 "evaluation result conflicts with observations")
+        return
+    observations = evidence["observations"]
+    expected_ids = [check["id"] for check in case["checks"]]
+    _require(
+        isinstance(observations, list)
+        and [item.get("id") for item in observations if isinstance(item, dict)] == expected_ids
+        and all(isinstance(item, dict) and set(item) == {"id", "passed"}
+                and type(item["passed"]) is bool for item in observations),
+        "invalid evaluation observations",
+    )
+    _require(evidence["result"] == _derive_result(observations),
+             "evaluation result conflicts with observations")
+
+
+def _validate_evidence_digests(evidence):
     _require(isinstance(evidence["observations_sha256"], str)
              and SHA256.fullmatch(evidence["observations_sha256"])
              and evidence["observations_sha256"] == _digest(evidence["observations"]),
@@ -254,6 +259,18 @@ def validate_evidence(evidence, cases, practices, *, expected_commit=None):
              and SHA256.fullmatch(evidence["evidence_sha256"])
              and evidence["evidence_sha256"] == _evidence_digest(evidence),
              "evidence digest mismatch")
+
+
+def validate_evidence(evidence, cases, practices, *, expected_commit=None):
+    _require(isinstance(evidence, dict) and set(evidence) == EVIDENCE_FIELDS,
+             "invalid evidence fields")
+    _require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1,
+             "invalid evidence schema")
+    _require(evidence["provenance"] == "local_execution", "synthetic evidence cannot be accepted")
+    case = _case_by_id(evidence["case_id"], cases)
+    _validate_evidence_context(evidence, case, practices, expected_commit)
+    _validate_observations(evidence, case)
+    _validate_evidence_digests(evidence)
     return evidence
 
 

@@ -53,6 +53,18 @@ class EvaluationTests(unittest.TestCase):
         self.assertNotIn("model", evidence)
         self.assertNotIn(str(ROOT), json.dumps(evidence))
 
+    def test_run_rejects_input_symlink_that_escapes_evaluation_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "AGENTS.md").symlink_to(ROOT / "AGENTS.md")
+            with self.assertRaisesRegex(ValueError, "evaluation input must stay within root"):
+                evaluation.run_case(
+                    "bp-001-root-agent-command-contract",
+                    root,
+                    commit=self.current_commit(),
+                    environment=evaluation.current_environment(),
+                )
+
     def test_validation_rejects_input_digest_mismatch(self):
         evidence = self.evidence()
         evidence["input_sha256"] = "0" * 64

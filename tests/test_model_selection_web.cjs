@@ -318,9 +318,7 @@ test("practice cards separate official sources from explicitly synthetic empiric
   const h=harness(selection,null,registry);
   try{
     await ordinaryReady(h);
-    const card=h.get("practice-list").children[0],nodes=[];
-    const visit=node=>{nodes.push(node);for(const child of node.children)visit(child);};
-    visit(card);
+    const card=h.get("practice-list").children[0];
     const text=card.textContent;
     assert.match(text,/Official Publisher/);
     assert.match(text,/ローカル実測証拠/);

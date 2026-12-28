@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -39,10 +41,19 @@ def fetch_pinned(project, path, expected_blob):
             and HEX.fullmatch(expected_blob), "invalid pinned source")
     require(path in {"AGENTS.md", "tests/core/evidence-provenance.test.ts"}, "unapproved pilot path")
     url = f"https://raw.githubusercontent.com/{project['repo']}/{project['commit']}/{path}"
-    with build_opener(NoRedirect()).open(Request(url, headers={"User-Agent": "AgentCompass-pilot"}),
-                                         timeout=20) as response:
-        require(urlsplit(response.geturl()).hostname == "raw.githubusercontent.com", "unexpected host")
-        raw = response.read(MAX_BYTES + 1)
+    request = Request(url, headers={"User-Agent": "AgentCompass-pilot"})
+    for attempt in range(3):
+        try:
+            with build_opener(NoRedirect()).open(request, timeout=20) as response:
+                require(urlsplit(response.geturl()).hostname == "raw.githubusercontent.com",
+                        "unexpected host")
+                raw = response.read(MAX_BYTES + 1)
+            break
+        except HTTPError as exc:
+            if exc.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                raise
+            exc.close()
+            time.sleep(2 ** attempt)
     require(len(raw) <= MAX_BYTES and blob_sha(raw) == expected_blob, "pinned blob mismatch")
     raw.decode("utf-8")
     return raw
@@ -131,8 +142,8 @@ def evaluation_cli(argv):
     cases = evaluation.load_cases(ROOT / "registry/evaluation-cases.json")
     if args.command == "list":
         print(json.dumps(cases, ensure_ascii=False, indent=2))
-        return 0
-    sources, targets, practices = compass.load_registry()
+        return
+    _, _, practices = compass.load_registry()
     if args.command == "run":
         head = subprocess.run(
             ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True,
@@ -152,7 +163,7 @@ def evaluation_cli(argv):
                 stream.write(serialized)
         else:
             print(serialized, end="")
-        return 0
+        return
     evidence = compass.read_json(args.evidence)
     evaluation.validate_evidence(evidence, cases, practices)
     if args.command == "validate":
@@ -162,13 +173,12 @@ def evaluation_cli(argv):
             "practice_id": evidence["practice_id"],
             "result": evidence["result"],
         }, ensure_ascii=False, indent=2))
-        return 0
+        return
     print(json.dumps(
         evaluation.registry_candidate(evidence, cases, practices),
         ensure_ascii=False,
         indent=2,
     ))
-    return 0
 
 
 def main(argv=None):

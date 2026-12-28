@@ -1,12 +1,15 @@
 import copy
 from contextlib import redirect_stdout
 import hashlib
+from http.client import HTTPMessage
 import io
 import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from unittest.mock import Mock, patch
 
 import evaluation
 import pilot
@@ -46,6 +49,34 @@ class PilotTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             pilot.variant(raw + raw, case)
 
+    def test_fetch_pinned_retries_transient_service_unavailable(self):
+        project, _, raw, _ = self.fixture()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.geturl.return_value = (
+            f"https://raw.githubusercontent.com/{project['repo']}/{project['commit']}/AGENTS.md"
+        )
+        response.read.return_value = raw
+        opener = Mock()
+        opener.open.side_effect = [
+            HTTPError(
+                "https://raw.githubusercontent.com/",
+                503,
+                "Service Unavailable",
+                HTTPMessage(),
+                io.BytesIO(b"temporary"),
+            ),
+            response,
+        ]
+        with (
+            patch.object(pilot, "build_opener", return_value=opener),
+            patch.object(pilot.time, "sleep"),
+        ):
+            result = pilot.fetch_pinned(project, "AGENTS.md", project["blob"])
+        self.assertEqual(result, raw)
+        self.assertEqual(opener.open.call_count, 2)
+
     def test_real_auditor_profile_and_no_replace_claim(self):
         project, _, raw, _ = self.fixture()
         result = pilot.evaluate(project, raw, self.registry)
@@ -73,7 +104,7 @@ class PilotTests(unittest.TestCase):
     def test_eval_list_is_offline_and_shows_case_identity(self):
         output = io.StringIO()
         with redirect_stdout(output):
-            self.assertEqual(self.invoke_main(["eval", "list"]), 0)
+            self.assertIsNone(self.invoke_main(["eval", "list"]))
         self.assertIn("bp-001-root-agent-command-contract", output.getvalue())
         self.assertIn("BP-001", output.getvalue())
 
@@ -100,14 +131,14 @@ class PilotTests(unittest.TestCase):
             path.write_text(json.dumps(evidence), encoding="utf-8")
             validation_output = io.StringIO()
             with redirect_stdout(validation_output):
-                self.assertEqual(
-                    self.invoke_main(["eval", "validate", "--evidence", str(path)]), 0
+                self.assertIsNone(
+                    self.invoke_main(["eval", "validate", "--evidence", str(path)])
                 )
             self.assertTrue(json.loads(validation_output.getvalue())["valid"])
             output = io.StringIO()
             with redirect_stdout(output):
-                self.assertEqual(
-                    self.invoke_main(["eval", "candidate", "--evidence", str(path)]), 0
+                self.assertIsNone(
+                    self.invoke_main(["eval", "candidate", "--evidence", str(path)])
                 )
         candidate = json.loads(output.getvalue())
         self.assertEqual(candidate["proposed_local_eval"], "supported")
@@ -115,7 +146,7 @@ class PilotTests(unittest.TestCase):
         _, _, practices_after = pilot.compass.load_registry()
         self.assertEqual(practices_after, before)
         self.assertEqual(
-            (practices_file.read_bytes(), model_selection_file.read_bytes()), before_bytes
+            before_bytes, (practices_file.read_bytes(), model_selection_file.read_bytes())
         )
 
 

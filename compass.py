@@ -97,6 +97,11 @@ def load_registry(root=ROOT):
                 all(s in sources for s in practice["evidence"]), "invalid evidence reference")
         require(all(practice[k] for k in ("en", "ja", "scope", "category", "reviewed")),
                 "missing practice metadata")
+    _validate_evaluation_registry(root, practices)
+    return sources, targets, practices
+
+
+def _validate_evaluation_registry(root, practices):
     cases_path = Path(root) / "registry" / "evaluation-cases.json"
     evidence_path = Path(root) / "registry" / "evaluation-evidence.json"
     require(cases_path.exists() == evidence_path.exists(),
@@ -117,7 +122,6 @@ def load_registry(root=ROOT):
             require(record["evaluation_id"] not in evaluation_ids,
                     "duplicate evaluation evidence identity")
             evaluation_ids.add(record["evaluation_id"])
-    return sources, targets, practices
 
 
 class TextExtractor(HTMLParser):
