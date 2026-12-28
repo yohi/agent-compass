@@ -833,19 +833,7 @@ def select_revalidation(
         if slots >= len(items):
             if rotate_full_pool:
                 return rotated
-            stale_indexes = [
-                index for index, item in enumerate(items)
-                if len(item) > 3 and item[3] == "stale"
-            ]
-            if not stale_indexes:
-                return items
-            stale_items = [items[index] for index in stale_indexes]
-            stale_offset = today.toordinal() % len(stale_items)
-            rotated_stale = stale_items[stale_offset:] + stale_items[:stale_offset]
-            result = list(items)
-            for index, item in zip(stale_indexes, rotated_stale):
-                result[index] = item
-            return result
+            return items
         return [
             rotated[(index * len(rotated)) // slots]
             for index in range(slots)
