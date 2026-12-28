@@ -39,6 +39,33 @@ class PilotTests(unittest.TestCase):
         except SystemExit as exc:
             return exc.code
 
+    @staticmethod
+    def runtime_observation_input():
+        return {
+            "schema_version": 1,
+            "practice_id": "BP-002",
+            "claim": (
+                "A reported OpenCode session explicitly loaded the scoped Skill "
+                "and returned its reusable instructions."
+            ),
+            "case_id": "bp-002-opencode-skill-load-observation",
+            "harness_id": "opencode",
+            "harness_version": "UNKNOWN",
+            "harness_version_source": "unknown",
+            "skill_id": "code-search",
+            "skill_source_sha256": "a" * 64,
+            "explicit_load": "observed",
+            "trigger_info": "unknown",
+            "permission_check": "not_checked",
+            "scope": {
+                "kind": "harness_skill",
+                "harness_id": "opencode",
+                "skill_id": "code-search",
+            },
+            "observed_at": "2026-12-28T09:00:00Z",
+            "limitations": ["Reported only; not independently attested."],
+        }
+
     def test_blob_and_variant(self):
         project, case, raw, _ = self.fixture()
         changed = pilot.variant(raw, case)
@@ -174,30 +201,7 @@ class PilotTests(unittest.TestCase):
         self.assertFalse(candidate["automatic_write"])
 
     def test_eval_observe_wraps_closed_input_without_running_probe(self):
-        observation = {
-            "schema_version": 1,
-            "practice_id": "BP-002",
-            "claim": (
-                "A reported OpenCode session explicitly loaded the scoped Skill "
-                "and returned its reusable instructions."
-            ),
-            "case_id": "bp-002-opencode-skill-load-observation",
-            "harness_id": "opencode",
-            "harness_version": "UNKNOWN",
-            "harness_version_source": "unknown",
-            "skill_id": "code-search",
-            "skill_source_sha256": "a" * 64,
-            "explicit_load": "observed",
-            "trigger_info": "unknown",
-            "permission_check": "not_checked",
-            "scope": {
-                "kind": "harness_skill",
-                "harness_id": "opencode",
-                "skill_id": "code-search",
-            },
-            "observed_at": "2026-12-28T09:00:00Z",
-            "limitations": ["Reported only; not independently attested."],
-        }
+        observation = self.runtime_observation_input()
         with tempfile.TemporaryDirectory() as tmp:
             input_path = Path(tmp) / "input.json"
             output_path = Path(tmp) / "evidence.json"
@@ -224,30 +228,7 @@ class PilotTests(unittest.TestCase):
             self.assertEqual(evidence["execution_status"], "UNKNOWN")
 
     def test_eval_observe_rejects_dirty_worktree_before_recording(self):
-        observation = {
-            "schema_version": 1,
-            "practice_id": "BP-002",
-            "claim": (
-                "A reported OpenCode session explicitly loaded the scoped Skill "
-                "and returned its reusable instructions."
-            ),
-            "case_id": "bp-002-opencode-skill-load-observation",
-            "harness_id": "opencode",
-            "harness_version": "UNKNOWN",
-            "harness_version_source": "unknown",
-            "skill_id": "code-search",
-            "skill_source_sha256": "a" * 64,
-            "explicit_load": "observed",
-            "trigger_info": "unknown",
-            "permission_check": "not_checked",
-            "scope": {
-                "kind": "harness_skill",
-                "harness_id": "opencode",
-                "skill_id": "code-search",
-            },
-            "observed_at": "2026-12-28T09:00:00Z",
-            "limitations": ["Reported only; not independently attested."],
-        }
+        observation = self.runtime_observation_input()
         with tempfile.TemporaryDirectory() as tmp:
             input_path = Path(tmp) / "input.json"
             output_path = Path(tmp) / "evidence.json"

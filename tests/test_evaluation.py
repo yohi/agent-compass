@@ -151,13 +151,14 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(output_limited["execution_status"], "output_limited")
 
     @unittest.skipUnless(os.name == "posix", "process-group termination is POSIX-specific")
-    def test_fixed_command_timeout_terminates_spawned_process_group(self):
+    def assert_timeout_terminates_child(self, *, parent_sleeps):
         with tempfile.TemporaryDirectory() as tmp:
             child_pid_file = Path(tmp) / "child.pid"
             script = (
                 "import subprocess,sys,time; "
                 "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(3)']); "
-                "open(sys.argv[1],'w').write(str(child.pid)); time.sleep(3)"
+                "open(sys.argv[1],'w').write(str(child.pid)); "
+                + ("time.sleep(3)" if parent_sleeps else "pass")
             )
             command = (sys.executable, "-c", script, str(child_pid_file))
             with (
@@ -177,32 +178,22 @@ class EvaluationTests(unittest.TestCase):
                 except FileNotFoundError:
                     break
                 time.sleep(0.02)
-            self.assertTrue(
-                not stat_path.exists() or stat_path.read_text(encoding="utf-8").split()[2] == "Z"
-            )
+            self.assertTrue(not stat_path.exists() or self._process_is_zombie(stat_path))
+
+    @unittest.skipUnless(os.name == "posix", "process-group termination is POSIX-specific")
+    def test_fixed_command_timeout_terminates_spawned_process_group(self):
+        self.assert_timeout_terminates_child(parent_sleeps=True)
+
+    @staticmethod
+    def _process_is_zombie(stat_path):
+        try:
+            return stat_path.read_text(encoding="utf-8").split()[2] == "Z"
+        except FileNotFoundError:
+            return True
 
     @unittest.skipUnless(os.name == "posix", "process-group termination is POSIX-specific")
     def test_fixed_command_timeout_covers_descendant_after_parent_exit(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            child_pid_file = Path(tmp) / "child.pid"
-            script = (
-                "import subprocess,sys; "
-                "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(3)']); "
-                "open(sys.argv[1],'w').write(str(child.pid))"
-            )
-            command = (sys.executable, "-c", script, str(child_pid_file))
-            with (
-                patch.dict(evaluation.COMMANDS, {"validate": command}),
-                patch.object(evaluation, "COMMAND_TIMEOUT_SECONDS", 0.5),
-            ):
-                result = evaluation._execute_command("validate")
-            self.assertEqual(result["execution_status"], "timed_out")
-            self.assertLess(result["elapsed_ms"], 1500)
-            child_pid = int(child_pid_file.read_text(encoding="utf-8"))
-            stat_path = Path("/proc") / str(child_pid) / "stat"
-            self.assertTrue(
-                not stat_path.exists() or stat_path.read_text(encoding="utf-8").split()[2] == "Z"
-            )
+        self.assert_timeout_terminates_child(parent_sleeps=False)
 
     def test_fixed_command_rejects_unknown_command_id(self):
         with self.assertRaisesRegex(ValueError, "unsupported command"):

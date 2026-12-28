@@ -536,6 +536,38 @@ def record_runtime_observation(observation, cases, *, commit, environment, git_r
     return evidence
 
 
+def _local_evidence_record(case, *, schema_version, evaluation_id, commit, environment,
+                           input_sha256, observations, observations_sha256, result,
+                           evidence_kind=None):
+    evidence = {
+        "schema_version": schema_version,
+        "evaluation_id": evaluation_id,
+        "practice_id": case["practice_id"],
+        "case_id": case["id"],
+        "claim": case["claim"],
+        "scope": case["scope"],
+        "method": case["method"],
+        "execution_status": "executed",
+        "result": result,
+        "provenance": "local_execution",
+        "target_commit": commit,
+        "environment": environment,
+        "input_sha256": input_sha256,
+        "case_sha256": _case_digest(case),
+        "observations": observations,
+        "observations_sha256": observations_sha256,
+        "executed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "limitations": case["limitations"],
+        "reproduction": case["reproduction"],
+        "evidence_ref": "local-evaluation:" + evaluation_id,
+    }
+    if schema_version == 2:
+        evidence["evidence_kind"] = evidence_kind
+        evidence["execution_attestation"] = "unverified"
+    evidence["evidence_sha256"] = _evidence_digest(evidence)
+    return evidence
+
+
 def _run_command_case(case, root, *, commit, environment, git_root):
     committed_raw = read_case_blob(git_root, commit, case["input"]["path"])
     root_path = Path(root).resolve()
@@ -560,37 +592,21 @@ def _run_command_case(case, root, *, commit, environment, git_root):
         else "not_verified"
     )
     observations_sha256 = _digest(observations)
-    case_id = case["id"]
-    evidence = {
-        "schema_version": 2,
-        "evaluation_id": _version_two_id(
-            "command_execution", case_id, commit, input_sha256,
+    return _local_evidence_record(
+        case,
+        schema_version=2,
+        evaluation_id=_version_two_id(
+            "command_execution", case["id"], commit, input_sha256,
             observations_sha256, environment,
         ),
-        "practice_id": case["practice_id"],
-        "case_id": case_id,
-        "claim": case["claim"],
-        "scope": case["scope"],
-        "method": case["method"],
-        "execution_status": "executed",
-        "result": result,
-        "provenance": "local_execution",
-        "target_commit": commit,
-        "environment": environment,
-        "input_sha256": input_sha256,
-        "case_sha256": _case_digest(case),
-        "observations": observations,
-        "observations_sha256": observations_sha256,
-        "executed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "limitations": case["limitations"],
-        "reproduction": case["reproduction"],
-        "evidence_ref": "local-evaluation:" + case_id,
-        "evidence_kind": "command_execution",
-        "execution_attestation": "unverified",
-    }
-    evidence["evidence_ref"] = "local-evaluation:" + evidence["evaluation_id"]
-    evidence["evidence_sha256"] = _evidence_digest(evidence)
-    return evidence
+        commit=commit,
+        environment=environment,
+        input_sha256=input_sha256,
+        observations=observations,
+        observations_sha256=observations_sha256,
+        result=result,
+        evidence_kind="command_execution",
+    )
 
 
 def run_case(case_id, root, *, commit, environment, git_root=None):
@@ -626,30 +642,17 @@ def run_case(case_id, root, *, commit, environment, git_root=None):
     evaluation_id = _evaluation_id(
         case_id, commit, input_sha256, observations_sha256, environment
     )
-    evidence = {
-        "schema_version": 1,
-        "evaluation_id": evaluation_id,
-        "practice_id": case["practice_id"],
-        "case_id": case_id,
-        "claim": case["claim"],
-        "scope": case["scope"],
-        "method": case["method"],
-        "execution_status": "executed",
-        "result": result,
-        "provenance": "local_execution",
-        "target_commit": commit,
-        "environment": environment,
-        "input_sha256": input_sha256,
-        "case_sha256": _case_digest(case),
-        "observations": observations,
-        "observations_sha256": observations_sha256,
-        "executed_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "limitations": case["limitations"],
-        "reproduction": case["reproduction"],
-        "evidence_ref": "local-evaluation:" + evaluation_id,
-    }
-    evidence["evidence_sha256"] = _evidence_digest(evidence)
-    return evidence
+    return _local_evidence_record(
+        case,
+        schema_version=1,
+        evaluation_id=evaluation_id,
+        commit=commit,
+        environment=environment,
+        input_sha256=input_sha256,
+        observations=observations,
+        observations_sha256=observations_sha256,
+        result=result,
+    )
 
 
 def _derive_result(observations):
