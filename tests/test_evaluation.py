@@ -102,6 +102,42 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(revised["method"], "fixed_command_execution")
         self.assertIn("sys.executable", " ".join(revised["limitations"]))
 
+    def test_historical_command_case_cannot_start_new_execution(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        command_result = {
+            "id": "validate",
+            "command_id": "validate",
+            "execution_status": "completed",
+            "exit_code": 0,
+            "elapsed_ms": 1,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "stdout_sha256": hashlib.sha256(b"").hexdigest(),
+            "stderr_sha256": hashlib.sha256(b"").hexdigest(),
+        }
+        with (
+            patch.object(
+                evaluation, "_execute_command", return_value=command_result
+            ) as execute_command,
+            patch.object(
+                evaluation,
+                "_command_checkout_state",
+                return_value=(evaluation.ROOT.resolve(), head, ""),
+            ),
+            self.assertRaisesRegex(
+                ValueError,
+                "historical only.*bp-001-root-validation-command-execution-current-python",
+            ),
+        ):
+            evaluation.run_case(
+                "bp-001-root-validation-command-execution",
+                evaluation.ROOT,
+                commit=head,
+                environment=evaluation.current_environment(),
+                git_root=evaluation.ROOT,
+            )
+        execute_command.assert_not_called()
+
     def test_load_cases_accepts_v2_registry_schema(self):
         raw = json.loads((ROOT / "registry/evaluation-cases.json").read_text(encoding="utf-8"))
         raw["schema_version"] = 2

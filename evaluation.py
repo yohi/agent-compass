@@ -668,6 +668,12 @@ def _run_command_case(case, root, *, commit, environment, git_root):
 def run_case(case_id, root, *, commit, environment, git_root=None):
     cases = load_cases(ROOT / "registry/evaluation-cases.json")
     case = _case_by_id(case_id, cases)
+    if case_id == "bp-001-root-validation-command-execution":
+        raise ValueError(
+            "historical only; use "
+            "bp-001-root-validation-command-execution-current-python "
+            "for new command execution"
+        )
     _require(isinstance(commit, str) and COMMIT.fullmatch(commit), "invalid target commit")
     _require(_validated_environment(environment), "invalid execution environment")
     git_root = root if git_root is None else git_root

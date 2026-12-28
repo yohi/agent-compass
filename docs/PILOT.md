@@ -147,8 +147,10 @@ and never changes Practice or Model Selection state. Static API metadata can
 describe versioned Evidence, while the production evaluation evidence registry
 remains empty unless a separately authorized, reviewed publication is made.
 The prior v2 Case ID `bp-001-root-validation-command-execution` remains the
-original contract for already-created Evidence. The clarified `sys.executable`
-contract uses the distinct Case ID
+original contract for already-created Evidence and cannot be used to generate
+new Evidence. Validate or create a non-mutating candidate from existing
+historical Evidence with `eval validate` or `eval candidate`; do not rerun the
+historical Case. The clarified `sys.executable` contract uses the distinct Case ID
 `bp-001-root-validation-command-execution-current-python`; existing Evidence is
 not rewritten or regenerated to adopt it.
 
