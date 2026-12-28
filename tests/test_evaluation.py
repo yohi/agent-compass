@@ -863,9 +863,26 @@ class EvaluationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "observations do not match target blob"):
                     evaluation.registry_candidate(evidence, self.cases, self.practices)
 
-    def test_empty_production_evidence_registry_stays_empty(self):
+    def test_registered_evidence_preserves_case_level_identity_and_practice_state(self):
         data = json.loads((ROOT / "registry/evaluation-evidence.json").read_text(encoding="utf-8"))
-        self.assertEqual(data, {"schema_version": 1, "evaluations": []})
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(
+            {item["evaluation_id"] for item in data["evaluations"]},
+            {
+                "EV-c5b87d9e4e2c2f9fcee27ef7",
+                "EV-c2799028dd995bc6e08a8694",
+                "EV-ed3be7166288661660d2172a",
+                "EV-d515bbf25cab78d35b0fa9cd",
+            },
+        )
+        self.assertEqual(
+            {item["practice_id"] for item in data["evaluations"]},
+            {"BP-001", "BP-050"},
+        )
+        self.assertEqual(
+            {item["local_eval"] for item in self.practices.values()},
+            {"not_verified"},
+        )
 
     def test_validation_rejects_duplicate_or_unknown_case_fields(self):
         raw = {

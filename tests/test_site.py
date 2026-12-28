@@ -42,9 +42,27 @@ class SiteTests(unittest.TestCase):
 
         self.assertEqual(cases["schema_version"], 1)
         self.assertEqual(cases["evaluation_cases"][0]["practice_id"], "BP-001")
-        self.assertEqual(evidence, {"schema_version": 1, "evaluations": []})
+        self.assertEqual(evidence["schema_version"], 1)
+        self.assertEqual(
+            {record["evaluation_id"] for record in evidence["evaluations"]},
+            {
+                "EV-c5b87d9e4e2c2f9fcee27ef7",
+                "EV-c2799028dd995bc6e08a8694",
+                "EV-ed3be7166288661660d2172a",
+                "EV-d515bbf25cab78d35b0fa9cd",
+            },
+        )
         self.assertEqual(data["evaluation_cases"], cases["evaluation_cases"])
-        self.assertEqual(data["evaluation_evidence"], [])
+        self.assertEqual(data["evaluation_evidence"], evidence["evaluations"])
+        runtime = next(
+            record for record in evidence["evaluations"]
+            if record["evaluation_id"] == "EV-d515bbf25cab78d35b0fa9cd"
+        )
+        self.assertEqual(runtime["provenance"], "reported_runtime_observation")
+        self.assertEqual(runtime["execution_attestation"], "unverified")
+        self.assertEqual(runtime["execution_status"], "UNKNOWN")
+        self.assertEqual(runtime["result"], "not_verified")
+        self.assertEqual(runtime["observations"]["permission_check"], "not_checked")
         methods = {item["method"] for item in cases["evaluation_cases"]}
         self.assertTrue({
             "static_instruction_artifact_check",

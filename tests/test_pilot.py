@@ -1,5 +1,5 @@
 import copy
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 from http.client import HTTPMessage
 import io
@@ -306,6 +306,7 @@ class PilotTests(unittest.TestCase):
     @staticmethod
     def mock_eval_run_git(*, status=""):
         commit = "a" * 40
+        registry = pilot.compass.load_registry()
 
         def run(args, **kwargs):
             if args == ["git", "rev-parse", "HEAD"]:
@@ -316,7 +317,15 @@ class PilotTests(unittest.TestCase):
                 raise AssertionError(f"unexpected subprocess command: {args}")
             return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
 
-        return patch.object(pilot.subprocess, "run", side_effect=run), commit
+        @contextmanager
+        def patched_git_and_registry():
+            with (
+                patch.object(pilot.compass, "load_registry", return_value=registry),
+                patch.object(pilot.subprocess, "run", side_effect=run),
+            ):
+                yield
+
+        return patched_git_and_registry(), commit
 
     def test_eval_run_prints_evidence_to_stdout(self):
         evidence = {
