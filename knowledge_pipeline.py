@@ -2096,12 +2096,12 @@ def _due_carry(sources, evidence, observations, today, selected):
     return sorted(remaining)
 
 
-def _exclude_suspended_registry_sources(due, registry_sources):
+def _active_revalidation_sources(sources, registry_sources):
     if not isinstance(registry_sources, dict):
-        return list(due)
+        return list(sources)
     return [
-        row for row in due
-        if not compass.source_suspended(registry_sources.get(row.get("source_id"), {}))
+        row for row in sources
+        if not compass.source_suspended(registry_sources.get(row.get("id"), {}))
     ]
 
 
@@ -2593,15 +2593,15 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if not _context_matches_control(context, control, runtime):
             return _summary("CONTEXT_STALE")
         today = _now_utc(clock).date().isoformat()
-        due = knowledge_domains.select_revalidation(
-            sources, evidence, observations, today,
-        )
         registry_sources = context.get("sources", {})
         suspended_source_ids = {
             source_id for source_id, source_row in registry_sources.items()
             if compass.source_suspended(source_row)
         } if isinstance(registry_sources, dict) else set()
-        due = _exclude_suspended_registry_sources(due, registry_sources)
+        revalidation_sources = _active_revalidation_sources(sources, registry_sources)
+        due = knowledge_domains.select_revalidation(
+            revalidation_sources, evidence, observations, today,
+        )
         if stage != "curate" and state is not None:
             extraction_pending = {
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
@@ -2729,7 +2729,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         # observations. Re-fetching here would violate the one-fetch budget.
         due = []
     initial_due = deepcopy(due)
-    carry = _due_carry(sources, evidence, observations, today, due)
+    carry = _due_carry(revalidation_sources, evidence, observations, today, due)
     result = _summary(
         "OFFLINE" if mode == "offline" else "RUNNING",
         due_count=len(due),
@@ -2978,7 +2978,6 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             observation_blocked_source_ids, today,
             candidate_group_eligible=candidate_group_eligible,
         )
-        due = _exclude_suspended_registry_sources(due, context.get("sources", {}))
         deferred = sorted(set(deferred) | set(suspended_context_candidates))
         if deferred:
             result["candidate_context_holds"] = [
@@ -2990,7 +2989,9 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             result["held_candidate_ids"].extend(deferred)
         result["due_count"] = len(due)
         result["due_source_ids"] = [row["source_id"] for row in due]
-        result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
+        result["due_carry"] = _due_carry(
+            revalidation_sources, evidence, observations, today, due,
+        )
     if stage != "curate":
         result["source_selection"] = _source_selection_observability(
             initial_due, due, candidate_context_pending,

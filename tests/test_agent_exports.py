@@ -141,6 +141,14 @@ class AgentExportsTests(unittest.TestCase):
         )
         bp012 = next(row for row in self.metadata["practices"] if row["id"] == "BP-012")
         self.assertIn("cursor-rules", bp012["evidence"])
+        cursor_target = next(
+            row for row in self.read("api/v1/targets.json")["targets"]
+            if row["id"] == "cursor"
+        )
+        english = (self.site / cursor_target["markdown"]["en"]).read_text(encoding="utf-8")
+        japanese = (self.site / cursor_target["markdown"]["ja"]).read_text(encoding="utf-8")
+        self.assertIn("monitoring suspended; historical evidence", english)
+        self.assertIn("監視停止中・履歴上の根拠", japanese)
         app = (self.site / "app.js").read_text(encoding="utf-8")
         self.assertIn("Monitoring suspended: ", app)
         self.assertIn("suspended; historical evidence", app)

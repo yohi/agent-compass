@@ -776,20 +776,31 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
-    def test_revalidation_selection_excludes_suspended_registry_sources(self):
-        due = [
-            {"source_id": "cursor-rules", "priority": "DUE"},
-            {"source_id": "active-source", "priority": "DUE"},
-        ]
+    def test_suspended_source_does_not_consume_revalidation_slot_or_due_carry(self):
+        sources = [
+            {"id": f"active-{index}", "verification_state": "UNVERIFIED"}
+            for index in range(knowledge_domains._REVALIDATION_SLOTS)
+        ] + [{"id": "cursor-rules", "verification_state": "UNVERIFIED"}]
         registry_sources = {
             "cursor-rules": {
                 "monitoring": {"status": "suspended"},
             },
         }
+        eligible_sources = knowledge_pipeline._active_revalidation_sources(
+            sources, registry_sources,
+        )
+        due = knowledge_domains.select_revalidation(
+            eligible_sources, [], [], "2026-12-29",
+        )
 
+        self.assertEqual(len(due), knowledge_domains._REVALIDATION_SLOTS)
         self.assertEqual(
-            knowledge_pipeline._exclude_suspended_registry_sources(due, registry_sources),
-            [{"source_id": "active-source", "priority": "DUE"}],
+            {row["source_id"] for row in due},
+            {row["id"] for row in sources if row["id"] != "cursor-rules"},
+        )
+        self.assertEqual(
+            knowledge_pipeline._due_carry(eligible_sources, [], [], "2026-12-29", due),
+            [],
         )
 
     def test_observed_candidate_context_rejects_suspended_evidence_source(self):
