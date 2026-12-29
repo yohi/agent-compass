@@ -702,10 +702,12 @@ def resume_saved_candidates(store, endpoint, provider, *, discover=None):
     )
 
 
-def saved_pending_maintenance_fixture():
+def saved_pending_maintenance_fixture(*, suspended_source=False):
     semantic = make_candidate()
     shared = shared_pipeline_context(make_context(semantic))
     source_row = shared["sources"][semantic["source_id"]]
+    if suspended_source:
+        source_row["monitoring"] = {"status": "suspended"}
     entries = knowledge_domains.observe_source(
         source_row,
         {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
@@ -4466,6 +4468,59 @@ class KnowledgePipelineTests(unittest.TestCase):
                              ["AUTHENTICATED"])
             self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"], "READY")
             self.assertTrue(prepare.called)
+
+    def test_suspended_source_holds_authenticated_maintenance_recovery(self):
+        for saved_state in ("RECOVERABLE", "READY", "BATCHED"):
+            with self.subTest(saved_state=saved_state):
+                candidate, _observation, store, endpoint = (
+                    saved_pending_maintenance_fixture(suspended_source=True)
+                )
+                candidate_id = candidate["candidate_id"]
+                source_id = candidate["source_id"]
+                head, state = store.load()
+                state["candidates"][candidate_id]["state"] = saved_state
+                if saved_state == "BATCHED":
+                    batch_id = "f" * 64
+                    state["batches"][batch_id] = {
+                        "batch_id": batch_id,
+                        "status": "BATCHED",
+                        "items": [{"candidate_id": candidate_id}],
+                    }
+                store.commit(head, state)
+                run_id = next(iter(endpoint.runs))
+                endpoint.runs[run_id]["status"] = "completed"
+                endpoint.runtime.update({"run_id": run_id + 1, "job_id": 999})
+                recover_receipt = Mock(
+                    wraps=knowledge_state.recover_maintenance_receipt_for_candidate,
+                )
+
+                with patch.object(
+                    knowledge_state, "recover_maintenance_receipt_for_candidate",
+                    recover_receipt,
+                ):
+                    result = knowledge_pipeline.run(
+                        "assisted", store,
+                        {
+                            "fetch_source": lambda *_: self.fail(
+                                "suspended source must not be fetched",
+                            ),
+                            "maintain": lambda *_: self.fail(
+                                "authenticated maintenance must not be reissued",
+                            ),
+                            "curate": lambda *_: self.fail(
+                                "maintenance candidate must not reach curator",
+                            ),
+                        },
+                        endpoint, Clock(), stage="curate",
+                    )
+
+                self.assertIn(candidate_id, result["held_candidate_ids"])
+                self.assertNotIn(candidate_id, result["ready_candidate_ids"])
+                recover_receipt.assert_not_called()
+                self.assertEqual(
+                    store.load()[1]["candidates"][candidate_id]["state"],
+                    saved_state,
+                )
 
     def test_ordinary_maintenance_receipt_prepares_and_recovers_same_batch(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

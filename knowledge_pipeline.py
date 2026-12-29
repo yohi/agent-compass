@@ -2864,6 +2864,23 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 )
             )
         )
+    suspended_maintenance_ids = {
+        candidate["candidate_id"] for candidate in work
+        if isinstance(candidate.get("candidate_id"), str)
+        and candidate.get("source_id") in suspended_source_ids
+        and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
+        and (
+            candidate.get("state") in {"RECOVERABLE", "READY"}
+            or candidate.get("state") == "BATCHED"
+            and candidate["candidate_id"] in batched_candidate_ids
+        )
+    }
+    if suspended_maintenance_ids:
+        result["held_candidate_ids"].extend(sorted(suspended_maintenance_ids))
+        work = [
+            candidate for candidate in work
+            if candidate.get("candidate_id") not in suspended_maintenance_ids
+        ]
     persisted_work_ids = {
         candidate["candidate_id"] for candidate in work
         if isinstance(candidate, dict)
