@@ -3,6 +3,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import compass
+
 ROOT = Path(__file__).resolve().parent
 ACTIVE = {"recommended", "conditional"}
 PLACEMENTS = {"instruction", "configuration", "author-guidance"}
@@ -148,7 +150,16 @@ def generate(sources, targets, practices, data, harness, model=None, framework=N
             evidence.extend([tr("Draft instruction: ", "生成指示：") + row["instruction"][language], ""])
         for sid in p["evidence"]:
             source = sources[sid]
-            evidence.append(f"- [{sid}]({source['url']}) — inspected {source['checked']}")
+            suspension_note = ""
+            if compass.source_suspended(source):
+                suspension_note = tr(
+                    " — monitoring suspended; historical evidence",
+                    " — 監視停止中・履歴上の根拠",
+                )
+            evidence.append(
+                f"- [{sid}]({source['url']}) — inspected {source['checked']}"
+                f"{suspension_note}"
+            )
         evidence.append("")
     if not any(d == "configuration" for _, _, _, d in selected):
         config.extend([tr("No applicable configuration records were selected.",

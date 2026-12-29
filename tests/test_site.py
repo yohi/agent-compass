@@ -407,6 +407,28 @@ class SiteTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 build_site.build(dest, strict_history=False)
 
+    def test_public_cursor_generator_bundles_mark_suspended_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "site"
+            metadata = build_site.build(dest, strict_history=False)
+            for language, suspension_note in (
+                ("en", "monitoring suspended; historical evidence"),
+                ("ja", "監視停止中・履歴上の根拠"),
+            ):
+                with self.subTest(language=language):
+                    profile = metadata["profiles"][f"cursor|||{language}"]
+                    bundle = json.loads((dest / profile["path"]).read_text(encoding="utf-8"))
+                    evidence = bundle["EVIDENCE.md"]
+                    bp012 = evidence.split("## BP-012 — author-guidance", 1)[1].split(
+                        "\n## ", 1,
+                    )[0]
+                    self.assertIn(suspension_note, bp012)
+                    self.assertIn(
+                        "- [cursor-rules](https://prod.cursor.com/docs/rules) "
+                        "— inspected 2026-11-27",
+                        bp012,
+                    )
+
     def test_history_dependent_workflows_fetch_complete_git_history(self):
         workflows = (
             "validate.yml",

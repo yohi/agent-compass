@@ -81,6 +81,43 @@ class GeneratorTests(unittest.TestCase):
         self.assertIn("BP-009 — author-guidance", bundle["EVIDENCE.md"])
         self.assertNotIn("## Model-specific", bundle["AGENTS.draft.md"])
 
+    def test_cursor_evidence_marks_suspended_source_but_preserves_active_source(self):
+        expected = {
+            "en": "monitoring suspended; historical evidence",
+            "ja": "監視停止中・履歴上の根拠",
+        }
+        for language, suspension_note in expected.items():
+            with self.subTest(language=language):
+                with tempfile.TemporaryDirectory() as tmp:
+                    output_dir = Path(tmp) / "bundle"
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        result = compass.main([
+                            "generate", "--harness", "cursor", "--language", language,
+                            "--output-dir", str(output_dir),
+                        ])
+                    self.assertEqual(result, 0)
+                    evidence = (output_dir / "EVIDENCE.md").read_text(encoding="utf-8")
+                bp012 = evidence.split("## BP-012 — author-guidance", 1)[1].split(
+                    "\n## ", 1,
+                )[0]
+                self.assertIn(suspension_note, bp012)
+                self.assertIn("Status: recommended", bp012)
+                self.assertIn("Local evaluation: not_verified", bp012)
+                self.assertIn(
+                    "- [cursor-rules](https://prod.cursor.com/docs/rules) "
+                    "— inspected 2026-11-27",
+                    bp012,
+                )
+                active = evidence.split("## BP-055 — author-guidance", 1)[1].split(
+                    "\n## ", 1,
+                )[0]
+                self.assertIn(
+                    "- [cursor-agent-guide](https://cursor.com/blog/agent-best-practices) "
+                    "— inspected 2026-12-04",
+                    active,
+                )
+                self.assertNotIn(suspension_note, active)
+
     def test_language_and_reproducibility(self):
         bundle = self.build(language="ja")
         self.assertIn("生成候補・未適用", bundle["AGENTS.draft.md"])
