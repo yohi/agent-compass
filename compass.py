@@ -72,6 +72,16 @@ def load_registry(root=ROOT, *, git_root=None):
         require(host and "." in host and not host.replace(".", "").isdigit(), "invalid source host")
         safe_url(source["url"], {host})
         require(all(source[k] for k in ("publisher", "kind", "checked")), "missing source metadata")
+        if "monitoring" in source:
+            monitoring = source["monitoring"]
+            require(key == "cursor-rules" and isinstance(monitoring, dict)
+                    and set(monitoring) == {"status", "reason", "approval"}
+                    and monitoring["status"] == "suspended"
+                    and monitoring["reason"] ==
+                    "cross-host redirect outside the approved source boundary"
+                    and monitoring["approval"] ==
+                    "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+                    "invalid source monitoring")
     # Lifecycle is optional; legacy targets make no availability assertion.
     for key, target in targets.items():
         if "lifecycle" not in target:
@@ -128,6 +138,13 @@ def _validate_evaluation_registry(root, practices, *, git_root):
             require(record["evaluation_id"] not in evaluation_ids,
                     "duplicate evaluation evidence identity")
             evaluation_ids.add(record["evaluation_id"])
+
+
+def source_suspended(source):
+    if not isinstance(source, dict):
+        return False
+    monitoring = source.get("monitoring")
+    return isinstance(monitoring, dict) and monitoring.get("status") == "suspended"
 
 
 class TextExtractor(HTMLParser):
@@ -256,6 +273,22 @@ def monitor(sources, previous, fetcher=fetch):
     for key, source in sources.items():
         old = previous.get(key, {})
         baseline = old.get("fingerprint") if old.get("url") == source["url"] else None
+        monitoring = source.get("monitoring")
+        if source_suspended(source):
+            record = {
+                "url": source["url"],
+                "status": "suspended",
+                "reason": monitoring["reason"],
+                "fingerprint": baseline,
+            }
+            if old.get("status") != "suspended":
+                events.append({
+                    "id": key,
+                    "event": "suspended",
+                    "reason": monitoring["reason"],
+                })
+            state[key] = record
+            continue
         try:
             new = fetcher(source, hosts)
             record = {"url": source["url"], "status": "ok", "fingerprint": new}
@@ -269,6 +302,8 @@ def monitor(sources, previous, fetcher=fetch):
                                "topic_changes": signal_changes(baseline.get("topics"), new.get("topics"))})
             if old.get("status") == "error":
                 events.append({"id": key, "event": "recovered"})
+            elif old.get("status") == "suspended":
+                events.append({"id": key, "event": "resumed"})
         except (OSError, ValueError, UnicodeError, TimeoutError) as exc:
             # Record only exception class, never remote body, URL params or credentials.
             record = {"url": source["url"], "status": "error", "error": type(exc).__name__,
@@ -302,8 +337,18 @@ def render(sources, targets, practices):
             out += [f"### {p['id']} — {p['status']}", "", p["en"], "", p["ja"], "",
                     "Scope: " + p["scope"], "", "Evidence: " + links, "",
                     "Local evaluation: " + p["local_eval"], ""]
-        links = ", ".join(f"[{sid}]({s['url']})" for sid, s in sources.items() if s["target"] == key)
-        out += ["Monitored sources: " + links, ""]
+        monitored_links = ", ".join(
+            f"[{sid}]({s['url']})" for sid, s in sources.items()
+            if s["target"] == key and not source_suspended(s)
+        )
+        suspended_links = ", ".join(
+            f"[{sid}]({s['url']}) — {s['monitoring']['reason']}"
+            for sid, s in sources.items()
+            if s["target"] == key and source_suspended(s)
+        )
+        out += ["Monitored sources: " + monitored_links, ""]
+        if suspended_links:
+            out += ["Suspended sources: " + suspended_links, ""]
     return "\n".join(out) + "\n"
 
 
@@ -392,7 +437,8 @@ def issue_state(body):
     state = json.loads(payload[0])
     require(isinstance(state, dict), "invalid state")
     for key, record in state.items():
-        require(ID.fullmatch(key) and record["status"] in {"ok", "error"}, "invalid state record")
+        require(ID.fullmatch(key) and record["status"] in {"ok", "error", "suspended"},
+                "invalid state record")
         fp = record.get("fingerprint")
         if fp is not None:
             if "topics" in fp:
@@ -402,13 +448,28 @@ def issue_state(body):
                     and fp["lines"] > 0 and len(fp["chunks"]) <= 24
                     and all(HASH.fullmatch(h) for h in fp["chunks"]), "invalid fingerprint")
         else:
-            require(record["status"] == "error", "missing baseline")
+            require(record["status"] in {"error", "suspended"}, "missing baseline")
+        if record["status"] == "suspended":
+            require(isinstance(record.get("reason"), str) and record["reason"],
+                    "missing suspension reason")
     return state
 
 
 def summary(sources, state, events, practices=None):
+    suspended = [(key, source) for key, source in sources.items()
+                 if source_suspended(source)]
+    monitored_count = len(sources) - len(suspended)
     lines = ["## Source monitor", "", "Changes require human interpretation; no practices were adopted.",
-             "", f"Successful: {sum(r['status']=='ok' for r in state.values())}/{len(state)}.", ""]
+             "", f"Registered sources: {len(sources)}",
+             f"Monitored sources: {monitored_count}",
+             f"Successful sources: {sum(r['status'] == 'ok' for r in state.values())}",
+             f"Suspended sources: {len(suspended)}",
+             f"Fetch failures: {sum(r['status'] == 'error' for r in state.values())}", ""]
+    if suspended:
+        lines += ["Suspended:"]
+        for key, source in suspended:
+            lines.append(f"- {key}\n  Reason: {source['monitoring']['reason']}")
+        lines.append("")
     if not events:
         lines.append("No new transitions (see outstanding failures below).")
     for event in events:

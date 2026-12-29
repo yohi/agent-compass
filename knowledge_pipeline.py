@@ -14,6 +14,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 
+import compass
 import knowledge_batch
 import knowledge_domains
 import knowledge_runtime_budget
@@ -1632,6 +1633,8 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
             if not isinstance(source_row, dict) \
                     or snapshot.get("final_url") != source_row.get("url"):
                 return None
+            if compass.source_suspended(source_row):
+                return None
             source_context.append({
                 "source_id": evidence_source_id,
                 "url": source_row["url"],
@@ -2091,6 +2094,15 @@ def _due_carry(sources, evidence, observations, today, selected):
         ):
             remaining.append(row["id"])
     return sorted(remaining)
+
+
+def _exclude_suspended_registry_sources(due, registry_sources):
+    if not isinstance(registry_sources, dict):
+        return list(due)
+    return [
+        row for row in due
+        if not compass.source_suspended(registry_sources.get(row.get("source_id"), {}))
+    ]
 
 
 def _dependency_closed_discoveries(discovered, state):
@@ -2566,6 +2578,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     eligible = set()
     candidate_group_eligible = {}
     registration_resume_candidates = []
+    suspended_context_candidates = []
     try:
         snapshot = endpoint.pipeline_snapshot()
         if not isinstance(snapshot, dict):
@@ -2583,11 +2596,18 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         due = knowledge_domains.select_revalidation(
             sources, evidence, observations, today,
         )
+        registry_sources = context.get("sources", {})
+        suspended_source_ids = {
+            source_id for source_id, source_row in registry_sources.items()
+            if compass.source_suspended(source_row)
+        } if isinstance(registry_sources, dict) else set()
+        due = _exclude_suspended_registry_sources(due, registry_sources)
         if stage != "curate" and state is not None:
             extraction_pending = {
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
             } if callable(providers.get("extract")) and not quota_unknown else set()
+            extraction_pending.difference_update(suspended_source_ids)
             linked_batch_ids = {
                 item["candidate_id"]
                 for batch in state["batches"].values()
@@ -2665,11 +2685,25 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 }
                 and candidate["state"] == "VALIDATED"
             })
+            suspended_source_ids = {
+                source_id for source_id, source_row
+                in context.get("sources", {}).items()
+                if compass.source_suspended(source_row)
+            }
+            suspended_context_candidates = sorted(
+                ident for ident, required in candidate_context_pending.items()
+                if required.intersection(suspended_source_ids)
+            )
+            candidate_context_pending = {
+                ident: required for ident, required in candidate_context_pending.items()
+                if ident not in suspended_context_candidates
+            }
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
             }
+            eligible.difference_update(suspended_source_ids)
             # Keep the historical ACTIVE/UNVERIFIED set for extraction and
             # single-source cursor recovery. Only an exact saved SEMANTIC
             # evidence group may additionally fit a registered STALE source.
@@ -2944,9 +2978,13 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             observation_blocked_source_ids, today,
             candidate_group_eligible=candidate_group_eligible,
         )
+        due = _exclude_suspended_registry_sources(due, context.get("sources", {}))
+        deferred = sorted(set(deferred) | set(suspended_context_candidates))
         if deferred:
             result["candidate_context_holds"] = [
-                {"candidate_id": ident, "reason": "candidate_context_unavailable"}
+                {"candidate_id": ident,
+                 "reason": ("source_suspended" if ident in suspended_context_candidates
+                            else "candidate_context_unavailable")}
                 for ident in deferred
             ]
             result["held_candidate_ids"].extend(deferred)

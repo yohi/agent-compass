@@ -776,6 +776,42 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def test_revalidation_selection_excludes_suspended_registry_sources(self):
+        due = [
+            {"source_id": "cursor-rules", "priority": "DUE"},
+            {"source_id": "active-source", "priority": "DUE"},
+        ]
+        registry_sources = {
+            "cursor-rules": {
+                "monitoring": {"status": "suspended"},
+            },
+        }
+
+        self.assertEqual(
+            knowledge_pipeline._exclude_suspended_registry_sources(due, registry_sources),
+            [{"source_id": "active-source", "priority": "DUE"}],
+        )
+
+    def test_observed_candidate_context_rejects_suspended_evidence_source(self):
+        text, candidate, endpoint, _ = self._saved_extracted_candidate_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        source_row["monitoring"] = {
+            "status": "suspended",
+            "reason": "cross-host redirect outside the approved source boundary",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        fetched = {
+            "complete": True,
+            "normalized_content": text,
+            "final_url": source_row["url"],
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        }
+
+        self.assertIsNone(knowledge_pipeline._observed_candidate_context(
+            candidate, endpoint.snapshot["context"], source_row, fetched,
+            "2026-12-29",
+        ))
+
     def _baseline_revalidation_selection(self, sources, today, limit=10):
         urgent = sorted(
             (
@@ -2198,6 +2234,38 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(
             result["source_selection"]["purpose_counts"]["candidate_context_recovery"],
             1,
+        )
+
+    def test_candidate_context_resume_does_not_fetch_suspended_evidence_source(self):
+        _, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        source_id = candidate["source_id"]
+        endpoint.snapshot["context"]["sources"][source_id]["monitoring"] = {
+            "status": "suspended",
+            "reason": "cross-host redirect outside the approved source boundary",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store.commit(head, state)
+        fetched = []
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda row, _: fetched.append(row["id"]) or {}},
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(fetched, [])
+        self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertIn(
+            {"candidate_id": candidate["candidate_id"],
+             "reason": "source_suspended"},
+            result.get("candidate_context_holds", []),
         )
 
     def test_candidate_context_resume_reobserves_stale_evidence_source(self):

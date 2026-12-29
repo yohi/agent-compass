@@ -131,6 +131,20 @@ class AgentExportsTests(unittest.TestCase):
         self.assertEqual(all_ids, set(expected))
         self.assertEqual(self.read("api/v1/targets/kimi-k2.8-preview.json")["practices"], [])
 
+    def test_suspended_source_is_exported_separately_from_historical_practice_evidence(self):
+        sources = {row["id"]: row for row in self.read("api/v1/sources.json")["sources"]}
+        cursor = sources["cursor-rules"]
+        self.assertEqual(cursor["monitoring"]["status"], "suspended")
+        self.assertEqual(
+            cursor["monitoring"]["reason"],
+            "cross-host redirect outside the approved source boundary",
+        )
+        bp012 = next(row for row in self.metadata["practices"] if row["id"] == "BP-012")
+        self.assertIn("cursor-rules", bp012["evidence"])
+        app = (self.site / "app.js").read_text(encoding="utf-8")
+        self.assertIn("Monitoring suspended: ", app)
+        self.assertIn("suspended; historical evidence", app)
+
     def test_full_and_generator_index(self):
         ids = {p["id"] for p in self.metadata["practices"]}
         for path in ("llms-full.txt", "llms-full.ja.txt"):

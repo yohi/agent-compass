@@ -607,12 +607,16 @@ def run(repo, commit, key, enabled, env=None):
     for sid, row in state["sources"].items():
         if row["stage"] == "ready":
             require(sid in sources, "pending proposal source removed")
+            if compass.source_suspended(sources[sid]):
+                continue
             report = ledger.load_archive(row, sources[sid])
             row["pr"] = publish(repo, report, report["base_commit"])
             finish_chunk(row, "pr_created", row["next_cursor"], row["document_end"])
             ledger.save()
     observed = {}
     for sid, source in sources.items():
+        if compass.source_suspended(source):
+            continue
         try:
             raw, fmt, _ = compass.fetch_document(source, {urlsplit(source["url"]).hostname})
             text = compass.normalize(raw, fmt)

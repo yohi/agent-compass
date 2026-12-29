@@ -325,7 +325,9 @@ Evidence: [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
 
 Local evaluation: not_verified
 
-Monitored sources: [cursor-rules](https://prod.cursor.com/docs/rules), [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
+Monitored sources: [cursor-agent-guide](https://cursor.com/blog/agent-best-practices)
+
+Suspended sources: [cursor-rules](https://prod.cursor.com/docs/rules) — cross-host redirect outside the approved source boundary
 
 ## GitHub Copilot (harness)
 
