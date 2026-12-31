@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 import base64
 from copy import deepcopy
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timezone
 import hashlib
 import io
 import json
@@ -2146,11 +2146,7 @@ class GitHubPipelineEndpoint:
         scheduler_source = self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER") or "github"
         if scheduler_stage is None:
             scheduler_stage = getattr(self, "stage", None)
-        scheduler_slot_in_window = (
-            event == "workflow_dispatch"
-            and scheduler_source == "circleci"
-            and knowledge_pipeline.scheduler_slot_is_current(scheduler_slot, datetime.now(timezone.utc))
-        )
+        scheduler_slot_in_window = False
         expected_admission = (
             f"{scheduler_slot}|{run_id}|{run_attempt}"
             if isinstance(scheduler_slot, str) else None
@@ -2164,14 +2160,6 @@ class GitHubPipelineEndpoint:
             and re.fullmatch(r"circleci-[0-9]{8}-1847z", scheduler_slot) is not None
             and self.env.get("KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION")
             == expected_admission
-        )
-        scheduler_slot_valid = (
-            (
-                scheduler_stage == "maintenance"
-                and run_attempt == 1
-                and scheduler_slot_in_window
-            )
-            or scheduler_slot_handoff_valid
         )
         try:
             self._runtime_denial_reason = "RUNTIME_CHECKOUT"
@@ -2200,6 +2188,17 @@ class GitHubPipelineEndpoint:
                     or not isinstance(run.get("head_repository"), dict) \
                     or run["head_repository"].get("full_name") != REPOSITORY:
                 return {}
+            scheduler_slot_in_window = (
+                event == "workflow_dispatch"
+                and scheduler_source == "circleci"
+                and scheduler_stage == "maintenance"
+                and knowledge_pipeline.scheduler_slot_is_current(
+                    scheduler_slot, run.get("created_at"),
+                    datetime.now(UTC),
+                )
+            )
+            scheduler_slot_valid = scheduler_slot_in_window \
+                or scheduler_slot_handoff_valid
             self._runtime_denial_reason = "RUNTIME_JOB_IDENTITY"
             jobs_page = self.get_attempt_jobs(run_id, run_attempt)
             jobs = [
@@ -2229,6 +2228,12 @@ class GitHubPipelineEndpoint:
                         scheduler_slot, run_id,
                     ) is not False
                 ):
+                    return {}
+                if not scheduler_slot_handoff_valid \
+                        and not knowledge_pipeline.scheduler_slot_is_current(
+                            scheduler_slot, run.get("created_at"),
+                            datetime.now(UTC),
+                        ):
                     return {}
             result = {
                 "repository": repository,

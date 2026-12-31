@@ -6,7 +6,7 @@ Owner-authorized operation.
 """
 import base64
 from copy import deepcopy
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -460,21 +460,33 @@ def scheduler_source_allowed(env, event):
     return False
 
 
-def scheduler_slot_is_current(slot, now):
+def scheduler_slot_is_current(slot, created_at, now):
+    """Validate dispatch time and bound first admission before the next slot."""
     if not isinstance(slot, str) or re.fullmatch(r"circleci-[0-9]{8}-1847z", slot) is None:
         return False
-    if not isinstance(now, datetime) or now.tzinfo is None \
-            or now.utcoffset() != timezone.utc.utcoffset(now):
+    if not isinstance(created_at, str) \
+            or not isinstance(now, datetime) \
+            or now.tzinfo is None \
+            or now.utcoffset() != timedelta(0):
         return False
     try:
         day = datetime.strptime(slot[9:17], "%Y%m%d").date()
-    except ValueError:
+        scheduled = datetime.combine(
+            day, datetime.min.time(), tzinfo=UTC,
+        ).replace(hour=18, minute=47)
+        created = datetime.fromisoformat(
+            created_at[:-1] + "+00:00" if created_at.endswith("Z") else created_at,
+        )
+    except (OverflowError, TypeError, ValueError):
         return False
-    scheduled = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc).replace(
-        hour=18, minute=47,
+    if created.tzinfo is None or created.utcoffset() != timedelta(0):
+        return False
+    created = created.astimezone(UTC)
+    current = now.astimezone(UTC)
+    return (
+        scheduled <= created < scheduled + timedelta(minutes=30)
+        and created <= current < scheduled + timedelta(days=1)
     )
-    current = now.astimezone(timezone.utc)
-    return scheduled <= current < scheduled + timedelta(minutes=30)
 
 
 def scheduler_slot_has_prior_run(runs, slot, current_run_id):
