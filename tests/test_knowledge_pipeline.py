@@ -3890,10 +3890,23 @@ class KnowledgePipelineTests(unittest.TestCase):
         }])
 
     def test_suspended_candidate_source_holds_without_invoking_curator_in_each_stage(self):
-        for stage in ("all", "curate"):
-            with self.subTest(stage=stage):
+        cases = (
+            ("all", "VALIDATED", "PRACTICE_ADD"),
+            ("curate", "VALIDATED", "PRACTICE_ADD"),
+            ("all", "CURATED", "PRACTICE_ADD"),
+            ("all", "READY", "PRACTICE_ADD"),
+            ("all", "VALIDATED", "SOURCE_REGISTER"),
+            ("curate", "CURATED", "PRACTICE_ADD"),
+            ("curate", "READY", "PRACTICE_ADD"),
+            ("curate", "VALIDATED", "SOURCE_REGISTER"),
+        )
+        for stage, state_name, candidate_type in cases:
+            with self.subTest(
+                stage=stage, state=state_name, candidate_type=candidate_type,
+            ):
                 candidate = make_candidate()
-                candidate["state"] = "VALIDATED"
+                candidate["state"] = state_name
+                candidate["type"] = candidate_type
                 candidate_context = make_context(candidate)
                 endpoint = PipelineEndpoint()
                 endpoint.snapshot["context"].update(copy.deepcopy(candidate_context))
@@ -3932,8 +3945,44 @@ class KnowledgePipelineTests(unittest.TestCase):
                 _, final_state = store.load()
                 self.assertEqual(
                     final_state["candidates"][candidate["candidate_id"]]["state"],
-                    "VALIDATED",
+                    state_name,
                 )
+
+    def test_suspended_source_discovery_is_held_before_curator(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        candidate_context = make_context(candidate)
+        endpoint = PipelineEndpoint()
+        endpoint.snapshot["context"].update(copy.deepcopy(candidate_context))
+        endpoint.snapshot["context"]["sources"][candidate["source_id"]][
+            "monitoring"
+        ] = {
+            "status": "suspended",
+            "reason": "fixture suspension",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        endpoint.snapshot["context"]["candidate_contexts"] = {
+            candidate["candidate_id"]: copy.deepcopy(candidate_context),
+        }
+        curator_calls = []
+
+        result = knowledge_pipeline.run(
+            "assisted",
+            CountingStore(),
+            {
+                "discover_candidates": lambda *_args, **_kwargs: [candidate],
+                "curate": lambda *args: curator_calls.append(
+                    args[0]["candidate_id"],
+                ),
+            },
+            endpoint,
+            Clock(),
+            stage="all",
+        )
+
+        self.assertEqual(curator_calls, [])
+        self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertNotIn(candidate["candidate_id"], result["ready_candidate_ids"])
 
     def test_saved_extractor_candidate_rebuilds_context_when_extractor_disabled(self):
         candidate = make_candidate()

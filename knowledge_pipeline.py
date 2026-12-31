@@ -3105,23 +3105,26 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             )
         )
     suspended_work_ids = set(suspended_context_candidates)
-    if stage == "curate":
-        for candidate in work:
-            if candidate.get("operation_kind") != "SEMANTIC":
-                continue
-            required_source_ids = {candidate.get("source_id")} | {
-                item.get("source_id")
-                for item in candidate.get("evidence", [])
-                if isinstance(item, dict)
-            }
-            if required_source_ids.intersection(suspended_source_ids):
-                suspended_work_ids.add(candidate.get("candidate_id"))
-        suspended_work_ids.discard(None)
-        if suspended_work_ids:
-            result["candidate_context_holds"] = [
-                {"candidate_id": ident, "reason": "source_suspended"}
-                for ident in sorted(suspended_work_ids)
-            ]
+    for candidate in work:
+        if candidate.get("operation_kind") != "SEMANTIC":
+            continue
+        required_source_ids = {candidate.get("source_id")} | {
+            item.get("source_id")
+            for item in candidate.get("evidence", [])
+            if isinstance(item, dict)
+        }
+        if required_source_ids.intersection(suspended_source_ids):
+            suspended_work_ids.add(candidate.get("candidate_id"))
+    suspended_work_ids.discard(None)
+    if suspended_work_ids:
+        prior_holds = result.get("candidate_context_holds", [])
+        result["candidate_context_holds"] = [
+            hold for hold in prior_holds
+            if hold.get("reason") != "source_suspended"
+        ] + [
+            {"candidate_id": ident, "reason": "source_suspended"}
+            for ident in sorted(suspended_work_ids)
+        ]
     if suspended_work_ids:
         result["held_candidate_ids"] = sorted(
             set(result["held_candidate_ids"]) | suspended_work_ids,
@@ -3849,6 +3852,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if not isinstance(ident, str) or ident in seen:
             continue
         seen.add(ident)
+        if candidate.get("operation_kind") == "SEMANTIC":
+            required_source_ids = {candidate.get("source_id")} | {
+                item.get("source_id")
+                for item in candidate.get("evidence", [])
+                if isinstance(item, dict)
+            }
+            if required_source_ids.intersection(suspended_source_ids):
+                result["held_candidate_ids"] = sorted(
+                    set(result["held_candidate_ids"]) | {ident},
+                )
+                holds = result.setdefault("candidate_context_holds", [])
+                if not any(
+                    hold.get("candidate_id") == ident
+                    and hold.get("reason") == "source_suspended"
+                    for hold in holds
+                ):
+                    holds.append({
+                        "candidate_id": ident,
+                        "reason": "source_suspended",
+                    })
+                continue
         if candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}:
             # Maintenance is authorized by its own receipt kind and must never
             # fall through to semantic inference while that receipt is pending.
