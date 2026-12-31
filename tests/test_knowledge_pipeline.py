@@ -776,6 +776,24 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    @staticmethod
+    def _scheduled_publication_evidence(payload):
+        return {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": payload["manifest_sha256"],
+            "expected_manifest_sha256": payload["expected_manifest_sha256"],
+            "build_date": payload["build_date"],
+            "run_id": payload["pages_run_id"],
+            "run_attempt": payload["pages_run_attempt"],
+            "health_run_id": payload["health_run_id"],
+            "health_run_attempt": payload["health_run_attempt"],
+            "artifact_id": payload["artifact_id"],
+            "artifact_sha256": payload["artifact_archive_sha256"],
+            "pages_workflow_id": payload["pages_workflow_id"],
+            "health_workflow_id": payload["health_workflow_id"],
+            "model_variables": payload["model_variables"],
+        }
+
     def test_owner_publication_settlement_moves_intent_and_preserves_other_state(self):
         batch_id = "a" * 64
         row = {
@@ -840,21 +858,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "model_variables": variables,
         }
         approval_digest = knowledge_state.publication_approval_digest(payload)
-        evidence = {
-            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
-            "manifest_sha256": "d" * 64,
-            "expected_manifest_sha256": "c" * 64,
-            "build_date": "2026-12-30",
-            "run_id": 701,
-            "run_attempt": 1,
-            "health_run_id": 702,
-            "health_run_attempt": 3,
-            "artifact_id": 703,
-            "artifact_sha256": "4" * 64,
-            "pages_workflow_id": 431989275,
-            "health_workflow_id": 432380094,
-            "model_variables": variables,
-        }
+        evidence = self._scheduled_publication_evidence(payload)
         runtime = {
             "repository": REPOSITORY,
             "ref": MASTER,
@@ -1174,21 +1178,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint.verify_owner_scheduled_publication.assert_called_once()
         self.assertEqual(store.load()[1]["batches"][batch_id], row)
 
-        evidence = {
-            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
-            "manifest_sha256": payload["manifest_sha256"],
-            "expected_manifest_sha256": payload["expected_manifest_sha256"],
-            "build_date": payload["build_date"],
-            "run_id": payload["pages_run_id"],
-            "run_attempt": payload["pages_run_attempt"],
-            "health_run_id": payload["health_run_id"],
-            "health_run_attempt": payload["health_run_attempt"],
-            "artifact_id": payload["artifact_id"],
-            "artifact_sha256": payload["artifact_archive_sha256"],
-            "pages_workflow_id": payload["pages_workflow_id"],
-            "health_workflow_id": payload["health_workflow_id"],
-            "model_variables": payload["model_variables"],
-        }
+        evidence = self._scheduled_publication_evidence(payload)
         endpoint.verify_owner_scheduled_publication.return_value = {
             "approval_payload": payload,
             "approval_digest": valid_digest,
@@ -7934,21 +7924,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "build_date": intent["build_date"],
             "model_variables": model_variables,
         }
-        evidence = {
-            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
-            "manifest_sha256": payload["manifest_sha256"],
-            "expected_manifest_sha256": payload["expected_manifest_sha256"],
-            "build_date": payload["build_date"],
-            "run_id": payload["pages_run_id"],
-            "run_attempt": payload["pages_run_attempt"],
-            "health_run_id": payload["health_run_id"],
-            "health_run_attempt": payload["health_run_attempt"],
-            "artifact_id": payload["artifact_id"],
-            "artifact_sha256": payload["artifact_archive_sha256"],
-            "pages_workflow_id": payload["pages_workflow_id"],
-            "health_workflow_id": payload["health_workflow_id"],
-            "model_variables": model_variables,
-        }
+        evidence = self._scheduled_publication_evidence(payload)
         approval_digest = knowledge_state.publication_approval_digest(payload)
         row.update({
             "publication_manifest_sha256": intent["manifest_sha256"],
