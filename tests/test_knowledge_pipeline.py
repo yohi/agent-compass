@@ -702,10 +702,12 @@ def resume_saved_candidates(store, endpoint, provider, *, discover=None):
     )
 
 
-def saved_pending_maintenance_fixture():
+def saved_pending_maintenance_fixture(*, suspended_source=False):
     semantic = make_candidate()
     shared = shared_pipeline_context(make_context(semantic))
     source_row = shared["sources"][semantic["source_id"]]
+    if suspended_source:
+        source_row["monitoring"] = {"status": "suspended"}
     entries = knowledge_domains.observe_source(
         source_row,
         {"status": "UNAVAILABLE", "error": "fixture_unavailable"},
@@ -776,6 +778,53 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def test_suspended_source_does_not_consume_revalidation_slot_or_due_carry(self):
+        sources = [
+            {"id": f"active-{index}", "verification_state": "UNVERIFIED"}
+            for index in range(knowledge_domains._REVALIDATION_SLOTS)
+        ] + [{"id": "cursor-rules", "verification_state": "UNVERIFIED"}]
+        registry_sources = {
+            "cursor-rules": {
+                "monitoring": {"status": "suspended"},
+            },
+        }
+        eligible_sources = knowledge_pipeline._active_revalidation_sources(
+            sources, registry_sources,
+        )
+        due = knowledge_domains.select_revalidation(
+            eligible_sources, [], [], "2026-12-29",
+        )
+
+        self.assertEqual(len(due), knowledge_domains._REVALIDATION_SLOTS)
+        self.assertEqual(
+            {row["source_id"] for row in due},
+            {row["id"] for row in sources if row["id"] != "cursor-rules"},
+        )
+        self.assertEqual(
+            knowledge_pipeline._due_carry(eligible_sources, [], [], "2026-12-29", due),
+            [],
+        )
+
+    def test_observed_candidate_context_rejects_suspended_evidence_source(self):
+        text, candidate, endpoint, _ = self._saved_extracted_candidate_fixture()
+        source_row = endpoint.snapshot["context"]["sources"][candidate["source_id"]]
+        source_row["monitoring"] = {
+            "status": "suspended",
+            "reason": "cross-host redirect outside the approved source boundary",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        fetched = {
+            "complete": True,
+            "normalized_content": text,
+            "final_url": source_row["url"],
+            "sha256": hashlib.sha256(text.encode()).hexdigest(),
+        }
+
+        self.assertIsNone(knowledge_pipeline._observed_candidate_context(
+            candidate, endpoint.snapshot["context"], source_row, fetched,
+            "2026-12-29",
+        ))
+
     @staticmethod
     def _publication_batch_identity(row):
         return hashlib.sha256(canonical({
@@ -2605,6 +2654,72 @@ class KnowledgePipelineTests(unittest.TestCase):
             1,
         )
 
+    def test_candidate_context_resume_does_not_fetch_suspended_evidence_source(self):
+        _, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        source_id = candidate["source_id"]
+        endpoint.snapshot["context"]["sources"][source_id]["monitoring"] = {
+            "status": "suspended",
+            "reason": "cross-host redirect outside the approved source boundary",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store.commit(head, state)
+        fetched = []
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_domains, "observe_source", return_value=[],
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store,
+                {"fetch_source": lambda row, _: fetched.append(row["id"]) or {}},
+                endpoint, Clock(), stage="maintenance",
+            )
+
+        self.assertEqual(fetched, [])
+        self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertIn(
+            {"candidate_id": candidate["candidate_id"],
+             "reason": "source_suspended"},
+            result.get("candidate_context_holds", []),
+        )
+        self.assertEqual(
+            result["held_candidate_ids"].count(candidate["candidate_id"]), 1,
+        )
+
+    def test_suspended_semantic_hold_survives_deferred_resume_selection(self):
+        _, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        candidate["state"] = "CURATED"
+        candidate["operation_kind"] = "SEMANTIC"
+        source_id = candidate["source_id"]
+        endpoint.snapshot["context"]["sources"][source_id]["monitoring"] = {
+            "status": "suspended",
+            "reason": "source boundary changed",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store.commit(head, state)
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_pipeline, "_select_resume_sources",
+            return_value=([], ["deferred-candidate"]),
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store, {}, endpoint, Clock(), stage="all",
+            )
+
+        self.assertIn(
+            {"candidate_id": candidate["candidate_id"],
+             "reason": "source_suspended"},
+            result.get("candidate_context_holds", []),
+            result,
+        )
+
     def test_candidate_context_resume_reobserves_stale_evidence_source(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
         source_id = candidate["source_id"]
@@ -3808,6 +3923,101 @@ class KnowledgePipelineTests(unittest.TestCase):
             "reason": "candidate_context_unavailable",
         }])
 
+    def test_suspended_candidate_source_holds_without_invoking_curator_in_each_stage(self):
+        cases = (
+            ("all", "VALIDATED", "PRACTICE_ADD"),
+            ("curate", "VALIDATED", "PRACTICE_ADD"),
+            ("all", "CURATED", "PRACTICE_ADD"),
+            ("all", "READY", "PRACTICE_ADD"),
+            ("all", "VALIDATED", "SOURCE_REGISTER"),
+            ("curate", "CURATED", "PRACTICE_ADD"),
+            ("curate", "READY", "PRACTICE_ADD"),
+            ("curate", "VALIDATED", "SOURCE_REGISTER"),
+        )
+        for stage, state_name, candidate_type in cases:
+            with self.subTest(
+                stage=stage, state=state_name, candidate_type=candidate_type,
+            ):
+                candidate = make_candidate()
+                candidate["state"] = state_name
+                candidate["type"] = candidate_type
+                candidate_context = make_context(candidate)
+                endpoint = PipelineEndpoint()
+                endpoint.snapshot["context"].update(copy.deepcopy(candidate_context))
+                endpoint.snapshot["context"]["sources"][candidate["source_id"]][
+                    "monitoring"
+                ] = {
+                    "status": "suspended",
+                    "reason": "fixture suspension",
+                    "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+                }
+                endpoint.snapshot["context"]["candidate_contexts"] = {
+                    candidate["candidate_id"]: copy.deepcopy(candidate_context),
+                }
+                store = CountingStore()
+                head, state = store.load()
+                state["candidates"][candidate["candidate_id"]] = candidate
+                store.commit(head, state)
+                curator_calls = []
+
+                result = knowledge_pipeline.run(
+                    "assisted",
+                    store,
+                    {
+                        "curate": lambda *args: curator_calls.append(
+                            args[0]["candidate_id"],
+                        ),
+                    },
+                    endpoint,
+                    Clock(),
+                    stage=stage,
+                )
+
+                self.assertEqual(curator_calls, [])
+                self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+                self.assertNotIn(candidate["candidate_id"], result["ready_candidate_ids"])
+                _, final_state = store.load()
+                self.assertEqual(
+                    final_state["candidates"][candidate["candidate_id"]]["state"],
+                    state_name,
+                )
+
+    def test_suspended_source_discovery_is_held_before_curator(self):
+        candidate = make_candidate()
+        candidate["state"] = "VALIDATED"
+        candidate_context = make_context(candidate)
+        endpoint = PipelineEndpoint()
+        endpoint.snapshot["context"].update(copy.deepcopy(candidate_context))
+        endpoint.snapshot["context"]["sources"][candidate["source_id"]][
+            "monitoring"
+        ] = {
+            "status": "suspended",
+            "reason": "fixture suspension",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        endpoint.snapshot["context"]["candidate_contexts"] = {
+            candidate["candidate_id"]: copy.deepcopy(candidate_context),
+        }
+        curator_calls = []
+
+        result = knowledge_pipeline.run(
+            "assisted",
+            CountingStore(),
+            {
+                "discover_candidates": lambda *_args, **_kwargs: [candidate],
+                "curate": lambda *args: curator_calls.append(
+                    args[0]["candidate_id"],
+                ),
+            },
+            endpoint,
+            Clock(),
+            stage="all",
+        )
+
+        self.assertEqual(curator_calls, [])
+        self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+        self.assertNotIn(candidate["candidate_id"], result["ready_candidate_ids"])
+
     def test_saved_extractor_candidate_rebuilds_context_when_extractor_disabled(self):
         candidate = make_candidate()
         candidate["state"] = "EXTRACTED"
@@ -4792,6 +5002,59 @@ class KnowledgePipelineTests(unittest.TestCase):
                              ["AUTHENTICATED"])
             self.assertEqual(store.load()[1]["candidates"][candidate_id]["state"], "READY")
             self.assertTrue(prepare.called)
+
+    def test_suspended_source_holds_authenticated_maintenance_recovery(self):
+        for saved_state in ("RECOVERABLE", "READY", "BATCHED"):
+            with self.subTest(saved_state=saved_state):
+                candidate, _observation, store, endpoint = (
+                    saved_pending_maintenance_fixture(suspended_source=True)
+                )
+                candidate_id = candidate["candidate_id"]
+                source_id = candidate["source_id"]
+                head, state = store.load()
+                state["candidates"][candidate_id]["state"] = saved_state
+                if saved_state == "BATCHED":
+                    batch_id = "f" * 64
+                    state["batches"][batch_id] = {
+                        "batch_id": batch_id,
+                        "status": "BATCHED",
+                        "items": [{"candidate_id": candidate_id}],
+                    }
+                store.commit(head, state)
+                run_id = next(iter(endpoint.runs))
+                endpoint.runs[run_id]["status"] = "completed"
+                endpoint.runtime.update({"run_id": run_id + 1, "job_id": 999})
+                recover_receipt = Mock(
+                    wraps=knowledge_state.recover_maintenance_receipt_for_candidate,
+                )
+
+                with patch.object(
+                    knowledge_state, "recover_maintenance_receipt_for_candidate",
+                    recover_receipt,
+                ):
+                    result = knowledge_pipeline.run(
+                        "assisted", store,
+                        {
+                            "fetch_source": lambda *_: self.fail(
+                                "suspended source must not be fetched",
+                            ),
+                            "maintain": lambda *_: self.fail(
+                                "authenticated maintenance must not be reissued",
+                            ),
+                            "curate": lambda *_: self.fail(
+                                "maintenance candidate must not reach curator",
+                            ),
+                        },
+                        endpoint, Clock(), stage="curate",
+                    )
+
+                self.assertIn(candidate_id, result["held_candidate_ids"])
+                self.assertNotIn(candidate_id, result["ready_candidate_ids"])
+                recover_receipt.assert_not_called()
+                self.assertEqual(
+                    store.load()[1]["candidates"][candidate_id]["state"],
+                    saved_state,
+                )
 
     def test_ordinary_maintenance_receipt_prepares_and_recovers_same_batch(self):
         candidate, _observation, store, endpoint = saved_pending_maintenance_fixture()

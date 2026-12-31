@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import re
 
+import compass
+
 ROOT = Path(__file__).resolve().parent
 BASE_URL = "https://yohi.github.io/agent-compass/"
 SKILL_ENTRY = "SKILL.md"
@@ -65,7 +67,16 @@ def render_target(target, practices, sources, placements, digest, language):
                       f"- Scope: {p['scope']}", "- Evidence:"])
         for sid in p["evidence"]:
             source = sources[sid]
-            lines.append(f"  - [{sid}]({source['url']}) — {source['publisher']}; inspected {source['checked']}")
+            suspension_note = ""
+            if compass.source_suspended(source):
+                suspension_note = (
+                    " — 監視停止中・履歴上の根拠" if ja
+                    else " — monitoring suspended; historical evidence"
+                )
+            lines.append(
+                f"  - [{sid}]({source['url']}) — {source['publisher']}; "
+                f"inspected {source['checked']}{suspension_note}"
+            )
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 

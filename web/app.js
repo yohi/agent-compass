@@ -102,7 +102,12 @@ function card(p){
   const evaluationLabel=p.local_eval==="not_verified"&&lang==="ja"?"未検証":p.local_eval;
   evaluation.append(el("span",evaluationLabel,"tag tag-evaluation"));n.append(evaluation);
   const evidence=el("div",undefined,"evidence");
-  p.evidence.forEach(id=>evidence.append(link(s.get(id).publisher+" · "+id,s.get(id).url)));
+  p.evidence.forEach(id=>{
+    const source=s.get(id);
+    evidence.append(link(source.publisher+" · "+id,source.url));
+    if(source.monitoring?.status==="suspended")
+      evidence.append(document.createTextNode(tr("（監視停止中・履歴上の根拠）"," (suspended; historical evidence)")));
+  });
   n.append(evidence);appendEmpiricalEvaluation(n,p);return n;
 }
 function appendEmpiricalEvaluation(cardNode,p){
@@ -353,7 +358,13 @@ function render(){
   filters();list();
   const rows=data.targets.map(t=>[t.id,t.name]);options("compare-a",rows,"gpt-6.2-astra");options("compare-b",rows,"claude-sonnet-5.5");comparison();
   profileOptions("gen");profileOptions("audit");
-  $("source-list").replaceChildren(...data.sources.map(s=>{const n=el("article");n.append(el("h3",s.publisher+" · "+s.id),el("p",s.kind+" · "+s.target+" · "+s.checked,"muted"),link(s.url,s.url));return n;}));
+  $("source-list").replaceChildren(...data.sources.map(s=>{
+    const n=el("article");
+    n.append(el("h3",s.publisher+" · "+s.id),el("p",s.kind+" · "+s.target+" · "+s.checked,"muted"),link(s.url,s.url));
+    if(s.monitoring?.status==="suspended")
+      n.append(el("p",tr("監視停止中：","Monitoring suspended: ")+s.monitoring.reason,"muted"));
+    return n;
+  }));
   clearGenerator();$("audit-output").replaceChildren();
 }
 $("language").addEventListener("click",()=>{lang=lang==="ja"?"en":"ja";render();});

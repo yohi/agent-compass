@@ -32,6 +32,21 @@ class RegistryTests(unittest.TestCase):
         self.assertGreaterEqual(len(sources), 20)
         self.assertEqual(compass.render(sources, targets, practices),
                          (compass.ROOT / "docs/BEST_PRACTICES.md").read_text(encoding="utf-8"))
+        cursor = sources["cursor-rules"]
+        self.assertEqual(
+            {key: cursor[key] for key in
+             ("id", "publisher", "url", "target", "kind", "checked", "format")},
+            {
+                "id": "cursor-rules",
+                "publisher": "Cursor",
+                "url": "https://prod.cursor.com/docs/rules",
+                "target": "cursor",
+                "kind": "official-docs",
+                "checked": "2026-11-27",
+                "format": "html",
+            },
+        )
+        self.assertEqual(practices["BP-012"]["evidence"], ["cursor-rules"])
 
     def test_duplicate_id(self):
         with self.assertRaises(ValueError):
@@ -96,6 +111,21 @@ class RegistryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "evaluation registry files"):
                 compass.load_registry(Path(tmp))
 
+    def test_registry_rejects_unknown_source_monitoring_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            registry = self.copied_registry(tmp)
+            path = registry / "sources.json"
+            data = json.loads(path.read_text(encoding="utf-8"))
+            source = next(row for row in data if row["id"] == "cursor-rules")
+            source["monitoring"] = {
+                "status": "paused",
+                "reason": "unknown state",
+                "approval": "owner",
+            }
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "invalid source monitoring"):
+                compass.load_registry(Path(tmp), git_root=compass.ROOT)
+
 
 class MonitorTests(unittest.TestCase):
     def setUp(self):
@@ -148,6 +178,29 @@ class MonitorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             compass.issue_state("missing")
 
+    def test_suspended_github_monitor_is_not_a_failure(self):
+        sources = {
+            "cursor-rules": {
+                "url": "https://prod.cursor.com/docs/rules",
+                "monitoring": {
+                    "status": "suspended",
+                    "reason": "cross-host redirect outside the approved source boundary",
+                    "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+                },
+            },
+        }
+        state, _ = compass.monitor(sources, {}, lambda *_: self.fail("unexpected fetch"))
+        issue = {
+            "title": compass.ISSUE_TITLE,
+            "user": {"login": "github-actions[bot]"},
+            "number": 1,
+            "body": compass.MARKER + json.dumps(state) + "\n-->",
+        }
+        with patch.object(compass, "gh", return_value=[[issue]]) as gh, \
+                patch.object(compass, "monitor", return_value=(state, [])):
+            self.assertEqual(compass.github_monitor("owner/repo", sources), 0)
+            self.assertEqual(gh.call_count, 1)
+
     def test_unchanged_github_does_not_write(self):
         state, _ = compass.monitor(self.sources, {}, lambda s, h: self.fp)
         issue = {"title": compass.ISSUE_TITLE, "user": {"login": "github-actions[bot]"},
@@ -164,6 +217,67 @@ class MonitorTests(unittest.TestCase):
                 patch.object(compass, "monitor", return_value=(state, [])):
             self.assertEqual(compass.github_monitor("owner/repo", self.sources), 1)
             self.assertEqual(gh.call_count, 2)
+
+    def test_suspended_source_is_not_fetched_or_counted_as_success(self):
+        reason = "cross-host redirect outside the approved source boundary"
+        sources = {
+            "cursor-rules": {
+                "url": "https://prod.cursor.com/docs/rules",
+                "monitoring": {
+                    "status": "suspended",
+                    "reason": reason,
+                    "approval": "owner",
+                },
+            },
+        }
+        fingerprint = compass.fingerprint("last successful content\n" * 10)
+        previous = {
+            "cursor-rules": {
+                "url": sources["cursor-rules"]["url"],
+                "status": "error",
+                "fingerprint": fingerprint,
+                "error": "ValueError",
+            },
+        }
+
+        def unexpected_fetch(*_):
+            self.fail("suspended source must not be fetched")
+
+        state, events = compass.monitor(sources, previous, unexpected_fetch)
+        self.assertEqual(state["cursor-rules"]["status"], "suspended")
+        self.assertEqual(state["cursor-rules"]["fingerprint"], fingerprint)
+        self.assertEqual(events, [{
+            "id": "cursor-rules",
+            "event": "suspended",
+            "reason": reason,
+        }])
+        report = compass.summary(sources, state, events)
+        self.assertIn("Registered sources: 1", report)
+        self.assertIn("Monitored sources: 0", report)
+        self.assertIn("Successful sources: 0", report)
+        self.assertIn("Suspended sources: 1", report)
+        self.assertIn(reason, report)
+
+    def test_active_sources_still_fetch_when_another_source_is_suspended(self):
+        sources = {
+            "active": {"url": "https://example.org/active"},
+            "cursor-rules": {
+                "url": "https://prod.cursor.com/docs/rules",
+                "monitoring": {
+                    "status": "suspended",
+                    "reason": "cross-host redirect outside the approved source boundary",
+                    "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+                },
+            },
+        }
+        fetched = []
+        state, _ = compass.monitor(
+            sources, {},
+            lambda source, hosts: fetched.append(source["url"]) or self.fp,
+        )
+        self.assertEqual(fetched, ["https://example.org/active"])
+        self.assertEqual(state["active"]["status"], "ok")
+        self.assertEqual(state["cursor-rules"]["status"], "suspended")
 
 
 class SafetyTests(unittest.TestCase):

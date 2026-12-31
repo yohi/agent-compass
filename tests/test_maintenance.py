@@ -31,6 +31,46 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIs(m.observe(s, self.source, "later", "2026-11-28"), b)
         self.assertEqual(m.read_state(m.state_body(s)), s)
 
+    def test_suspended_source_is_not_fetched_or_published_by_maintenance(self):
+        source = copy.deepcopy(self.sources["cursor-rules"])
+        source["monitoring"] = {
+            "status": "suspended",
+            "reason": "cross-host redirect outside the approved source boundary",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+
+        class FakeLedger:
+            def __init__(self, _repo):
+                self.state = m.empty_state()
+                self.state["sources"]["cursor-rules"] = {
+                    "stage": "ready",
+                    "next_cursor": 0,
+                    "document_end": True,
+                }
+
+            def load_archive(self, *_):
+                raise AssertionError("suspended source proposal must not be published")
+
+            def save(self):
+                pass
+
+        with patch.object(compass, "load_registry", return_value=(
+            {"cursor-rules": source}, {}, {},
+        )), patch.object(m, "Ledger", FakeLedger), \
+                patch.object(compass, "fetch_document") as fetch, \
+                patch.object(m, "publish") as publish:
+            result = m.run(
+                m.REPO,
+                "a" * 40,
+                "synthetic-key",
+                True,
+                {},
+            )
+
+        self.assertEqual(result, 0)
+        fetch.assert_not_called()
+        publish.assert_not_called()
+
     def test_durable_budget_and_daily_reset(self):
         s = m.empty_state()
         c = copy.deepcopy(self.c)

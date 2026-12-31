@@ -174,7 +174,12 @@
     "target": "cursor",
     "kind": "official-docs",
     "checked": "2026-11-27",
-    "format": "html"
+    "format": "html",
+    "monitoring": {
+      "status": "suspended",
+      "reason": "cross-host redirect outside the approved source boundary",
+      "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY"
+    }
   },
   {
     "id": "cursor-agent-guide",

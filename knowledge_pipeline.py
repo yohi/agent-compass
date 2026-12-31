@@ -14,6 +14,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 
+import compass
 import knowledge_batch
 import knowledge_domains
 import knowledge_runtime_budget
@@ -1872,6 +1873,8 @@ def _observed_candidate_context(candidate, context, source, fetched, today):
             if not isinstance(source_row, dict) \
                     or snapshot.get("final_url") != source_row.get("url"):
                 return None
+            if compass.source_suspended(source_row):
+                return None
             source_context.append({
                 "source_id": evidence_source_id,
                 "url": source_row["url"],
@@ -2331,6 +2334,15 @@ def _due_carry(sources, evidence, observations, today, selected):
         ):
             remaining.append(row["id"])
     return sorted(remaining)
+
+
+def _active_revalidation_sources(sources, registry_sources):
+    if not isinstance(registry_sources, dict):
+        return list(sources)
+    return [
+        row for row in sources
+        if not compass.source_suspended(registry_sources.get(row.get("id"), {}))
+    ]
 
 
 def _dependency_closed_discoveries(discovered, state):
@@ -2806,6 +2818,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
     eligible = set()
     candidate_group_eligible = {}
     registration_resume_candidates = []
+    suspended_context_candidates = []
     try:
         snapshot = endpoint.pipeline_snapshot()
         if not isinstance(snapshot, dict):
@@ -2820,14 +2833,21 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if not _context_matches_control(context, control, runtime):
             return _summary("CONTEXT_STALE")
         today = _now_utc(clock).date().isoformat()
+        registry_sources = context.get("sources", {})
+        suspended_source_ids = {
+            source_id for source_id, source_row in registry_sources.items()
+            if compass.source_suspended(source_row)
+        } if isinstance(registry_sources, dict) else set()
+        revalidation_sources = _active_revalidation_sources(sources, registry_sources)
         due = knowledge_domains.select_revalidation(
-            sources, evidence, observations, today,
+            revalidation_sources, evidence, observations, today,
         )
         if stage != "curate" and state is not None:
             extraction_pending = {
                 source_id for source_id, progress in state.get("extraction_progress", {}).items()
                 if isinstance(progress, dict) and progress.get("status") == "PENDING"
             } if callable(providers.get("extract")) and not quota_unknown else set()
+            extraction_pending.difference_update(suspended_source_ids)
             linked_batch_ids = {
                 item["candidate_id"]
                 for batch in state["batches"].values()
@@ -2905,11 +2925,25 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 }
                 and candidate["state"] == "VALIDATED"
             })
+            suspended_source_ids = {
+                source_id for source_id, source_row
+                in context.get("sources", {}).items()
+                if compass.source_suspended(source_row)
+            }
+            suspended_context_candidates = sorted(
+                ident for ident, required in candidate_context_pending.items()
+                if required.intersection(suspended_source_ids)
+            )
+            candidate_context_pending = {
+                ident: required for ident, required in candidate_context_pending.items()
+                if ident not in suspended_context_candidates
+            }
             eligible = {
                 row["id"] for row in sources if isinstance(row, dict)
                 and row.get("verification_state", "UNVERIFIED") in {"ACTIVE", "UNVERIFIED"}
                 and isinstance(row.get("id"), str)
             }
+            eligible.difference_update(suspended_source_ids)
             # Keep the historical ACTIVE/UNVERIFIED set for extraction and
             # single-source cursor recovery. Only an exact saved SEMANTIC
             # evidence group may additionally fit a registered STALE source.
@@ -2935,7 +2969,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         # observations. Re-fetching here would violate the one-fetch budget.
         due = []
     initial_due = deepcopy(due)
-    carry = _due_carry(sources, evidence, observations, today, due)
+    carry = _due_carry(revalidation_sources, evidence, observations, today, due)
     result = _summary(
         "OFFLINE" if mode == "offline" else "RUNNING",
         due_count=len(due),
@@ -3070,6 +3104,52 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 )
             )
         )
+    suspended_work_ids = set(suspended_context_candidates)
+    for candidate in work:
+        if candidate.get("operation_kind") != "SEMANTIC":
+            continue
+        required_source_ids = {candidate.get("source_id")} | {
+            item.get("source_id")
+            for item in candidate.get("evidence", [])
+            if isinstance(item, dict)
+        }
+        if required_source_ids.intersection(suspended_source_ids):
+            suspended_work_ids.add(candidate.get("candidate_id"))
+    suspended_work_ids.discard(None)
+    if suspended_work_ids:
+        prior_holds = result.get("candidate_context_holds", [])
+        result["candidate_context_holds"] = [
+            hold for hold in prior_holds
+            if hold.get("reason") != "source_suspended"
+        ] + [
+            {"candidate_id": ident, "reason": "source_suspended"}
+            for ident in sorted(suspended_work_ids)
+        ]
+    if suspended_work_ids:
+        result["held_candidate_ids"] = sorted(
+            set(result["held_candidate_ids"]) | suspended_work_ids,
+        )
+        work = [
+            candidate for candidate in work
+            if candidate.get("candidate_id") not in suspended_work_ids
+        ]
+    suspended_maintenance_ids = {
+        candidate["candidate_id"] for candidate in work
+        if isinstance(candidate.get("candidate_id"), str)
+        and candidate.get("source_id") in suspended_source_ids
+        and candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}
+        and (
+            candidate.get("state") in {"RECOVERABLE", "READY"}
+            or candidate.get("state") == "BATCHED"
+            and candidate["candidate_id"] in batched_candidate_ids
+        )
+    }
+    if suspended_maintenance_ids:
+        result["held_candidate_ids"].extend(sorted(suspended_maintenance_ids))
+        work = [
+            candidate for candidate in work
+            if candidate.get("candidate_id") not in suspended_maintenance_ids
+        ]
     persisted_work_ids = {
         candidate["candidate_id"] for candidate in work
         if isinstance(candidate, dict)
@@ -3184,15 +3264,35 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
             observation_blocked_source_ids, today,
             candidate_group_eligible=candidate_group_eligible,
         )
+        deferred = sorted(set(deferred) | set(suspended_context_candidates))
         if deferred:
-            result["candidate_context_holds"] = [
-                {"candidate_id": ident, "reason": "candidate_context_unavailable"}
-                for ident in deferred
-            ]
+            candidate_context_holds = result.setdefault(
+                "candidate_context_holds", [],
+            )
+            existing_hold_keys = {
+                (hold.get("candidate_id"), hold.get("reason"))
+                for hold in candidate_context_holds
+                if isinstance(hold, dict)
+            }
+            for ident in deferred:
+                reason = (
+                    "source_suspended"
+                    if ident in suspended_context_candidates
+                    else "candidate_context_unavailable"
+                )
+                hold_key = (ident, reason)
+                if hold_key not in existing_hold_keys:
+                    candidate_context_holds.append({
+                        "candidate_id": ident,
+                        "reason": reason,
+                    })
+                    existing_hold_keys.add(hold_key)
             result["held_candidate_ids"].extend(deferred)
         result["due_count"] = len(due)
         result["due_source_ids"] = [row["source_id"] for row in due]
-        result["due_carry"] = _due_carry(sources, evidence, observations, today, due)
+        result["due_carry"] = _due_carry(
+            revalidation_sources, evidence, observations, today, due,
+        )
     if stage != "curate":
         result["source_selection"] = _source_selection_observability(
             initial_due, due, candidate_context_pending,
@@ -3767,6 +3867,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         if not isinstance(ident, str) or ident in seen:
             continue
         seen.add(ident)
+        if candidate.get("operation_kind") == "SEMANTIC":
+            required_source_ids = {candidate.get("source_id")} | {
+                item.get("source_id")
+                for item in candidate.get("evidence", [])
+                if isinstance(item, dict)
+            }
+            if required_source_ids.intersection(suspended_source_ids):
+                result["held_candidate_ids"] = sorted(
+                    set(result["held_candidate_ids"]) | {ident},
+                )
+                holds = result.setdefault("candidate_context_holds", [])
+                if not any(
+                    hold.get("candidate_id") == ident
+                    and hold.get("reason") == "source_suspended"
+                    for hold in holds
+                ):
+                    holds.append({
+                        "candidate_id": ident,
+                        "reason": "source_suspended",
+                    })
+                continue
         if candidate.get("operation_kind") in {"SUPPRESS", "REFRESH", "RESTORE"}:
             # Maintenance is authorized by its own receipt kind and must never
             # fall through to semantic inference while that receipt is pending.
