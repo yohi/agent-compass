@@ -16,6 +16,7 @@ on:
           - autonomous
           - reconcile-operational
           - recover-semantic
+          - reconcile-publication
         default: offline
       scheduler_slot:
         description: "Deterministic CircleCI UTC scheduler slot; ignored for Owner runs"
@@ -47,6 +48,30 @@ on:
         type: number
       master_sha:
         description: "Exact current master SHA for Owner recovery only"
+        required: false
+        type: string
+      publication_batch_id:
+        description: "Exact merged Batch ID for Owner publication settlement only"
+        required: false
+        type: string
+      publication_pages_run_id:
+        description: "Exact successful scheduled Pages Run ID"
+        required: false
+        type: string
+      publication_pages_run_attempt:
+        description: "Exact successful scheduled Pages Run attempt"
+        required: false
+        type: string
+      publication_health_run_id:
+        description: "Exact successful linked Health Run ID"
+        required: false
+        type: string
+      publication_health_run_attempt:
+        description: "Exact successful linked Health Run attempt"
+        required: false
+        type: string
+      publication_approval_sha256:
+        description: "Owner-approved digest of the reconstructed publication identity"
         required: false
         type: string
 
@@ -268,3 +293,40 @@ jobs:
           KNOWLEDGE_RECOVERY_CONTROL_EPOCH: ${{ inputs.control_epoch }}
           KNOWLEDGE_RECOVERY_MASTER_SHA: ${{ inputs.master_sha }}
         run: python knowledge_github.py --stage recover-semantic
+
+  reconcile-publication:
+    if: >-
+      github.repository == 'yohi/agent-compass' &&
+      github.ref == 'refs/heads/master' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      inputs.mode == 'reconcile-publication'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: agent-compass-knowledge-writer
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Reconcile exact scheduled publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KNOWLEDGE_PIPELINE_WORKFLOW_ID: ${{ vars.KNOWLEDGE_PIPELINE_WORKFLOW_ID }}
+          KNOWLEDGE_PUBLICATION_BATCH_ID: ${{ inputs.publication_batch_id }}
+          KNOWLEDGE_PUBLICATION_PAGES_RUN_ID: ${{ inputs.publication_pages_run_id }}
+          KNOWLEDGE_PUBLICATION_PAGES_RUN_ATTEMPT: ${{ inputs.publication_pages_run_attempt }}
+          KNOWLEDGE_PUBLICATION_HEALTH_RUN_ID: ${{ inputs.publication_health_run_id }}
+          KNOWLEDGE_PUBLICATION_HEALTH_RUN_ATTEMPT: ${{ inputs.publication_health_run_attempt }}
+          KNOWLEDGE_PUBLICATION_APPROVAL_SHA256: ${{ inputs.publication_approval_sha256 }}
+        run: python knowledge_github.py --stage reconcile-publication

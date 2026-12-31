@@ -713,6 +713,32 @@ historical authentication; the stored State proof supports later idempotent
 reads after artifact expiry. Manual Pages publication remains a human-operated
 publication, not evidence that autonomous Pages dispatch was exercised.
 
+### Owner settlement of a scheduled publication
+
+`reconcile-publication` is a separate Owner-dispatched settlement step; it does
+not change the normal pipeline publication path. First merge the approved code
+through its ordinary review process. Then, from that new master and current
+State, run the read-only `preview-publication-approval` stage with the exact
+scheduled Pages and Portal Health run IDs and attempts. Use only the resulting
+approval digest for the Owner-only Workflow dispatch. A digest from an earlier
+master or State head is stale and must not be reused.
+
+The initial settlement requires the original dispatch intent, current live
+Control/master and State CAS, no competing writers, and exact successful
+scheduled Pages/Health evidence with the matching artifact and Manifest. The
+artifact retention deadline still applies. The saved State keeps the original
+dispatch intent separately from the actual published Manifest digest and binds
+both to the approval payload. Do not change the batch's original Policy
+Identity, create a different publication date/epoch, or settle a different set
+of evidence. Merge approval and State settlement are separate Owner decisions;
+neither step performs the other.
+
+After a successful settlement, retrying the Owner workflow is read-only and
+idempotent only for the exact saved Pages/Health run IDs and attempts. It uses
+the authenticated State proof and does not require the artifact to remain
+available. A different run or attempt is held, not treated as an equivalent
+publication.
+
 Pipeline summaries contain bounded identifiers and fixed reason codes, not
 source bodies, prompts, provider responses, secrets or arbitrary exceptions.
 Review due/carry source IDs, fetch/suppression/refresh counts, held and ready

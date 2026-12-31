@@ -5,6 +5,7 @@ import json
 import unittest
 
 import knowledge_state
+from knowledge_types import canonical
 from knowledge_state import (
     GitStateBackend,
     InMemoryStore,
@@ -48,6 +49,180 @@ class FakeGitEndpoint:
 
 
 class KnowledgeStateTests(unittest.TestCase):
+    def test_publication_approval_digest_is_domain_separated_and_exact(self):
+        payload = {
+            "schema_version": 1,
+            "repository": "yohi/agent-compass",
+            "operation": "reconcile-publication",
+            "batch_id": "a" * 64,
+            "batch_identity_sha256": "b" * 64,
+            "merge_sha": "c" * 40,
+            "state_head": "d" * 40,
+            "master_sha": "e" * 40,
+            "control_epoch": 4,
+            "dispatch_attempt": 2,
+            "expected_manifest_sha256": "f" * 64,
+            "pages_workflow_id": 431989275,
+            "pages_run_id": 52734520691,
+            "pages_run_attempt": 1,
+            "health_workflow_id": 432380094,
+            "health_run_id": 52734798721,
+            "health_run_attempt": 1,
+            "artifact_id": 18233832384,
+            "artifact_archive_sha256": "1" * 64,
+            "manifest_sha256": "2" * 64,
+            "build_date": "2026-12-30",
+            "model_variables": {
+                "expected_sha256": "3" * 64,
+                "published_sha256": "4" * 64,
+                "difference_paths": ["api/v1/model-variables.json"],
+                "values_sha256": "5" * 64,
+            },
+        }
+
+        digest = knowledge_state.publication_approval_digest(payload)
+
+        self.assertRegex(digest, r"^[0-9a-f]{64}$")
+        self.assertEqual(
+            digest,
+            knowledge_state.publication_approval_digest(dict(reversed(
+                list(payload.items()),
+            ))),
+        )
+        changed = copy.deepcopy(payload)
+        changed["artifact_id"] += 1
+        self.assertNotEqual(
+            digest, knowledge_state.publication_approval_digest(changed),
+        )
+        missing = copy.deepcopy(payload)
+        del missing["health_run_attempt"]
+        with self.assertRaisesRegex(ValueError, "publication_approval_shape"):
+            knowledge_state.publication_approval_digest(missing)
+
+    def test_scheduled_publication_state_preserves_intent_and_actual_manifest(self):
+        batch_id = "a" * 64
+        row = {
+            "batch_id": batch_id,
+            "status": "PUBLISHED",
+            "merge_sha": "b" * 40,
+            "control_epoch": 4,
+            "publication_manifest_sha256": "c" * 64,
+            "published_manifest_sha256": "d" * 64,
+            "published_build_date": "2026-12-30",
+            "published_run_id": 52734520691,
+            "published_run_attempt": 1,
+            "publication_dispatch_history": {
+                "merge_sha": "b" * 40,
+                "manifest_sha256": "c" * 64,
+                "build_date": "2026-12-30",
+                "attempt": 2,
+                "run_id": None,
+            },
+        }
+        identity_sha = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        variables = {
+            "expected_sha256": "1" * 64,
+            "published_sha256": "2" * 64,
+            "difference_paths": ["api/v1/model-variables.json"],
+            "values_sha256": "3" * 64,
+        }
+        payload = {
+            "schema_version": 1,
+            "repository": "yohi/agent-compass",
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": identity_sha,
+            "merge_sha": row["merge_sha"],
+            "state_head": "e" * 40,
+            "master_sha": "f" * 40,
+            "control_epoch": 4,
+            "dispatch_attempt": 2,
+            "expected_manifest_sha256": "c" * 64,
+            "pages_workflow_id": 431989275,
+            "pages_run_id": 52734520691,
+            "pages_run_attempt": 1,
+            "health_workflow_id": 432380094,
+            "health_run_id": 52734798721,
+            "health_run_attempt": 1,
+            "artifact_id": 18233832384,
+            "artifact_archive_sha256": "4" * 64,
+            "manifest_sha256": "d" * 64,
+            "build_date": "2026-12-30",
+            "model_variables": variables,
+        }
+        row["publication_evidence"] = {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": "d" * 64,
+            "expected_manifest_sha256": "c" * 64,
+            "build_date": "2026-12-30",
+            "run_id": 52734520691,
+            "run_attempt": 1,
+            "health_run_id": 52734798721,
+            "health_run_attempt": 1,
+            "artifact_id": 18233832384,
+            "artifact_sha256": "4" * 64,
+            "pages_workflow_id": 431989275,
+            "health_workflow_id": 432380094,
+            "model_variables": variables,
+            "approval": {
+                "digest": knowledge_state.publication_approval_digest(payload),
+                "payload": payload,
+                "owner_id": 5344985,
+                "run_id": 99,
+                "run_attempt": 1,
+                "workflow_id": 431989275,
+            },
+        }
+        state = empty_state()
+        state["batches"][batch_id] = row
+
+        validate_state(state)
+
+        invalid = copy.deepcopy(state)
+        invalid["batches"][batch_id]["publication_evidence"][
+            "manifest_sha256"
+        ] = "c" * 64
+        with self.assertRaisesRegex(
+            ValueError, "batch_publication_evidence_shape",
+        ):
+            validate_state(invalid)
+
+        mutations = (
+            ("publication_dispatch_history", None),
+            ("publication_dispatch_history.manifest_sha256", "e" * 64),
+            ("publication_dispatch_history.build_date", "2026-12-29"),
+            ("published_manifest_sha256", None),
+            ("publication_evidence", None),
+        )
+        for field, replacement in mutations:
+            with self.subTest(field=field):
+                corrupted = copy.deepcopy(state)
+                target = corrupted["batches"][batch_id]
+                if "." in field:
+                    outer, inner = field.split(".")
+                    target[outer][inner] = replacement
+                elif replacement is None:
+                    target.pop(field)
+                else:
+                    target[field] = replacement
+                with self.assertRaises(ValueError):
+                    validate_state(corrupted)
+
+        mixed_manual = copy.deepcopy(state)
+        mixed_evidence = mixed_manual["batches"][batch_id]["publication_evidence"]
+        mixed_evidence["kind"] = "OWNER_MANUAL_PAGES"
+        for field in ("expected_manifest_sha256", "model_variables", "approval"):
+            mixed_evidence.pop(field)
+        with self.assertRaises(ValueError):
+            validate_state(mixed_manual)
+
     def setUp(self):
         self.now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
         self.state = empty_state()
