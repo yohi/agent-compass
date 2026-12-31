@@ -5497,6 +5497,94 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             endpoint.verify_assisted_publication(batch_id, merge_sha)
         self.assertTrue(all(method == "GET" for method, _, _ in api.calls))
 
+    def test_existing_dispatch_publication_allows_only_model_variables_digest_difference(self):
+        import check_portal
+
+        merge_sha = "c" * 40
+        batch_id, row, _proof = publication_batch_fixture("a" * 40, merge_sha)
+        row["publication_dispatch"] = {
+            "merge_sha": merge_sha,
+            "manifest_sha256": "f" * 64,
+            "build_date": "2026-12-05",
+            "attempt": 2,
+            "run_id": None,
+        }
+        expected = {
+            "schema_version": 1,
+            "base_url": "https://yohi.github.io/agent-compass/",
+            "registry_sha256": "9" * 64,
+            "files": {
+                "api/v1/model-variables.json": {
+                    "bytes": 12, "sha256": "8" * 64,
+                },
+                "api/v1/sources.json": {
+                    "bytes": 12, "sha256": "7" * 64,
+                },
+            },
+        }
+        actual = json.loads(json.dumps(expected))
+        actual["files"]["api/v1/model-variables.json"]["sha256"] = "6" * 64
+        raw = json.dumps(actual, separators=(",", ":")).encode()
+        endpoint = knowledge_github.GitHubPipelineEndpoint(
+            api=RecordingAPI({}), env={},
+        )
+        endpoint._publication_row = mock.Mock(return_value=row)
+        endpoint.expected_publication_manifest = mock.Mock(return_value="f" * 64)
+        endpoint._publication_manifests[(batch_id, merge_sha)] = {
+            "bytes": json.dumps(expected, separators=(",", ":")).encode(),
+            "build_date": "2026-12-05",
+        }
+        endpoint._verify_historical_publication = mock.Mock(return_value={
+            "kind": "OWNER_MANUAL_PAGES",
+            "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+            "build_date": "2026-12-05",
+            "run_id": 911,
+            "run_attempt": 1,
+            "health_run_id": 912,
+            "health_run_attempt": 1,
+            "artifact_id": 913,
+            "artifact_sha256": "5" * 64,
+            "pages_workflow_id": 914,
+            "health_workflow_id": 915,
+            "_manifest": actual,
+            "_manifest_bytes": raw,
+        })
+
+        with mock.patch.object(check_portal, "verify") as verify:
+            result = endpoint.verify_existing_dispatch_publication(
+                batch_id, merge_sha, 2,
+            )
+        self.assertEqual(result["kind"], "TRUSTED_PAGES_DISPATCH")
+        self.assertEqual(result["dispatch_attempt"], 2)
+        self.assertEqual(result["dispatch_merge_sha"], merge_sha)
+        self.assertEqual(result["dispatch_manifest_sha256"], "f" * 64)
+        endpoint._verify_historical_publication.assert_called_once_with(
+            batch_id, merge_sha, expected_event="workflow_dispatch",
+            dispatch_attempt=2, include_manifest=True,
+        )
+        verify.assert_called_once_with(expected=raw)
+
+        changed = json.loads(json.dumps(actual))
+        changed["files"]["api/v1/sources.json"]["sha256"] = "4" * 64
+        bad_raw = json.dumps(changed, separators=(",", ":")).encode()
+        endpoint._verify_historical_publication.return_value.update({
+            "_manifest": changed, "_manifest_bytes": bad_raw,
+        })
+        with mock.patch.object(check_portal, "verify") as verify:
+            with self.assertRaisesRegex(
+                ValueError, "github_publication_manifest_difference",
+            ):
+                endpoint.verify_existing_dispatch_publication(
+                    batch_id, merge_sha, 2,
+                )
+        verify.assert_not_called()
+        with self.assertRaisesRegex(
+            ValueError, "github_pages_dispatch_attempt",
+        ):
+            endpoint.verify_existing_dispatch_publication(
+                batch_id, merge_sha, 3,
+            )
+
     @mock.patch.object(knowledge_github, "datetime", wraps=datetime)
     def test_historical_owner_manual_publication_checks_numeric_owner_identity(
         self, datetime_mock,

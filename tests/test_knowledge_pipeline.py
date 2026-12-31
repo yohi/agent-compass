@@ -7503,6 +7503,85 @@ class KnowledgePipelineTests(unittest.TestCase):
         )
         self.assertEqual(endpoint.dispatch_calls, 0)
 
+    def test_autonomous_curate_settles_persisted_dispatch_after_master_advance(self):
+        batch_id, store, endpoint = self._assisted_merged_fixture()
+        batch = knowledge_batch.reconcile_merge(
+            store.load()[1]["batches"][batch_id], endpoint, store,
+        )
+        head, state = store.load()
+        batch = state["batches"][batch_id]
+        batch["publication_dispatch"] = {
+            "merge_sha": batch["merge_sha"],
+            "manifest_sha256": "6" * 64,
+            "build_date": "2026-12-13",
+            "attempt": 2,
+            "run_id": None,
+        }
+        store.commit(head, state)
+        original_budgets = copy.deepcopy(store.load()[1]["budgets"])
+        original_attempts = copy.deepcopy(store.load()[1]["attempts"])
+        endpoint.control = control_snapshot(
+            authority="pipeline", mode="autonomous",
+            epoch=batch["control_epoch"],
+        )
+        endpoint.control["commit_sha"] = "d" * 40
+        endpoint.current_master = "d" * 40
+        endpoint.runtime.update({
+            "master_sha": "d" * 40,
+            "mode": "autonomous",
+            "pipeline_mode": "autonomous",
+            "control_epoch": batch["control_epoch"],
+        })
+        endpoint.verify_existing_dispatch_publication = Mock(return_value={
+            "kind": "TRUSTED_PAGES_DISPATCH",
+            "manifest_sha256": "8" * 64,
+            "build_date": "2026-12-13",
+            "run_id": 911,
+            "run_attempt": 1,
+            "health_run_id": 912,
+            "health_run_attempt": 1,
+            "artifact_id": 913,
+            "artifact_sha256": "7" * 64,
+            "pages_workflow_id": 914,
+            "health_workflow_id": 915,
+            "dispatch_merge_sha": batch["merge_sha"],
+            "dispatch_manifest_sha256": "6" * 64,
+            "dispatch_attempt": 2,
+        })
+
+        result = knowledge_pipeline.run(
+            "autonomous", store, {
+                "curate": lambda *_: self.fail("settlement must precede inference"),
+                "discover_candidates": lambda *_, **__: [],
+                "fetch_source": lambda *_: self.fail("settlement must not fetch"),
+            }, endpoint, Clock(), stage="curate",
+        )
+
+        self.assertEqual(
+            result["publication_reconciliations"][0]["status"], "PUBLISHED",
+            result,
+        )
+        settled = store.load()[1]["batches"][batch_id]
+        self.assertEqual(settled["status"], "PUBLISHED")
+        self.assertNotIn("publication_dispatch", settled)
+        self.assertEqual(settled["publication_evidence"]["kind"],
+                         "TRUSTED_PAGES_DISPATCH")
+        self.assertEqual(store.load()[1]["budgets"], original_budgets)
+        self.assertEqual(store.load()[1]["attempts"], original_attempts)
+        endpoint.verify_existing_dispatch_publication.assert_called_once_with(
+            batch_id, batch["merge_sha"], 2,
+        )
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        replay = knowledge_pipeline.resume(
+            settled, endpoint, store,
+            runtime=knowledge_pipeline._runtime(
+                endpoint, {}, "autonomous",
+            ),
+        )
+        self.assertEqual(replay["status"], "PUBLISHED", replay)
+        self.assertTrue(replay.get("idempotent"))
+        endpoint.verify_existing_dispatch_publication.assert_called_once()
+
     def test_pr74_historical_evidence_settles_exact_batch_without_external_writes(self):
         fixture_path = (
             Path(__file__).parent / "fixtures" / "knowledge-publication"
@@ -7648,7 +7727,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             runtime=runtime,
         )
         self.assertEqual(
-            dispatch_conflict["reason"], "PUBLICATION_STATE_CONFLICT",
+            dispatch_conflict["reason"], "PUBLICATION_EVIDENCE_UNAVAILABLE",
         )
         self.assertEqual(
             dispatch_conflict_store.load()[1]["batches"][batch["batch_id"]][

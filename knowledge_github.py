@@ -4635,10 +4635,94 @@ class GitHubPipelineEndpoint:
             batch_id, merge_sha, expected_event="workflow_dispatch",
         )
 
+    def verify_existing_dispatch_publication(
+        self, batch_id, merge_sha, dispatch_attempt,
+    ):
+        """Authenticate one already-persisted Pages dispatch without retrying."""
+        self._positive_id(dispatch_attempt, "github_pages_dispatch_attempt")
+        if dispatch_attempt > 2:
+            raise ValueError("github_pages_dispatch_attempt")
+        row = self._publication_row(batch_id, merge_sha)
+        intent = row.get("publication_dispatch")
+        if not isinstance(intent, dict) \
+                or intent.get("merge_sha") != merge_sha \
+                or intent.get("attempt") != dispatch_attempt:
+            raise ValueError("github_publication_dispatch_identity")
+        build_date = intent.get("build_date")
+        try:
+            knowledge_state._valid_day(build_date, "github_publication_build_date")
+        except ValueError:
+            raise ValueError("github_publication_dispatch_identity") from None
+        expected_sha = self.expected_publication_manifest(
+            batch_id, merge_sha, build_date=build_date,
+        )
+        if intent.get("manifest_sha256") != expected_sha:
+            raise ValueError("github_publication_dispatch_identity")
+        evidence = self._verify_historical_publication(
+            batch_id, merge_sha,
+            expected_event="workflow_dispatch",
+            dispatch_attempt=dispatch_attempt,
+            include_manifest=True,
+        )
+        if not isinstance(evidence, dict) or evidence.get("status"):
+            return evidence
+        if (
+            intent.get("run_id") is not None
+            and evidence.get("run_id") != intent.get("run_id")
+            or evidence.get("build_date") != build_date
+        ):
+            raise ValueError("github_publication_run_changed")
+        expected = json.loads(
+            self._publication_manifests[(batch_id, merge_sha)]["bytes"],
+        )
+        actual = evidence.pop("_manifest")
+        expected_files = expected.get("files")
+        actual_files = actual.get("files")
+        model_path = "api/v1/model-variables.json"
+        if not isinstance(expected_files, dict) \
+                or not isinstance(actual_files, dict) \
+                or set(expected) != set(actual) \
+                or set(expected_files) != set(actual_files) \
+                or model_path not in expected_files \
+                or any(
+                    expected.get(key) != actual.get(key)
+                    for key in set(expected) - {"files"}
+                ) \
+                or any(
+                    expected_files[path] != actual_files[path]
+                    for path in expected_files if path != model_path
+                ):
+            raise ValueError("github_publication_manifest_difference")
+        expected_model = expected_files[model_path]
+        actual_model = actual_files[model_path]
+        if not isinstance(expected_model, dict) \
+                or not isinstance(actual_model, dict) \
+                or set(expected_model) != {"bytes", "sha256"} \
+                or set(actual_model) != {"bytes", "sha256"} \
+                or expected_model.get("bytes") != actual_model.get("bytes") \
+                or expected_model.get("sha256") == actual_model.get("sha256"):
+            raise ValueError("github_publication_manifest_difference")
+        import check_portal
+        check_portal.verify(expected=evidence.pop("_manifest_bytes"))
+        evidence["kind"] = "TRUSTED_PAGES_DISPATCH"
+        evidence.update({
+            "dispatch_merge_sha": merge_sha,
+            "dispatch_manifest_sha256": intent["manifest_sha256"],
+            "dispatch_attempt": dispatch_attempt,
+        })
+        return evidence
+
     def _verify_historical_publication(
         self, batch_id, merge_sha, *, expected_event,
+        dispatch_attempt=None, include_manifest=False,
     ):
-        self._publication_row(batch_id, merge_sha)
+        row = self._publication_row(batch_id, merge_sha)
+        if dispatch_attempt is not None:
+            self._positive_id(
+                dispatch_attempt, "github_pages_dispatch_attempt",
+            )
+            if expected_event != "workflow_dispatch" or dispatch_attempt > 2:
+                raise ValueError("github_pages_dispatch_attempt")
         master = self.current_ref("master")
         self._checked_sha(master, "github_publication_master")
         for path in (".github/workflows/pages.yml",
@@ -4663,9 +4747,20 @@ class GitHubPipelineEndpoint:
                 pages_workflow["workflow_id"], merge_sha,
                 event=expected_event,
             )
-            if len(pages_runs) != 1:
+            if dispatch_attempt is None and len(pages_runs) != 1:
                 raise ValueError("github_publication_run_ambiguous")
-            selected = pages_runs[0]
+            if dispatch_attempt is not None \
+                    and len(pages_runs) != dispatch_attempt:
+                raise ValueError("github_publication_run_ambiguous")
+            selected = (
+                pages_runs[dispatch_attempt - 1]
+                if dispatch_attempt is not None else pages_runs[0]
+            )
+            intent = row.get("publication_dispatch")
+            saved_run_id = intent.get("run_id") if isinstance(intent, dict) else None
+            if dispatch_attempt is not None and saved_run_id is not None \
+                    and selected.get("id") != saved_run_id:
+                raise ValueError("github_publication_run_changed")
             pages = self._pages_run_status(
                 merge_sha,
                 run_id=selected["id"],
@@ -4917,6 +5012,9 @@ class GitHubPipelineEndpoint:
                 "pages_workflow_id": pages_workflow["workflow_id"],
                 "health_workflow_id": workflow_id,
             })
+            if include_manifest:
+                result["_manifest"] = manifest
+                result["_manifest_bytes"] = raw
         return result
 
     def dispatch_pages(self, batch_id):

@@ -2777,8 +2777,7 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                             batch, endpoint, store, control, runtime,
                         )
                 else:
-                    outcome = {"status": "HOLD", "batch_id": batch_id,
-                               "reason": "historical_dispatch_unsettled"}
+                    outcome = resume(batch, endpoint, store, runtime=runtime)
                 state_head, state = store.load()
                 knowledge_state.validate_state(state)
                 if outcome.get("status") == "PUBLISHED" and (
@@ -3920,7 +3919,8 @@ def _settle_historical_publication(
         "policy_identity", "control_epoch", "merge_sha",
     )
     if row.get("status") not in {"MERGED", "PUBLISHED"} \
-            or row.get("publication_dispatch") is not None \
+            or input_batch.get("publication_dispatch") \
+            != row.get("publication_dispatch") \
             or any(
                 input_batch.get(field) != row.get(field)
                 for field in identity_fields
@@ -3929,18 +3929,74 @@ def _settle_historical_publication(
     for field in identity_fields:
         if field not in row:
             return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
-    evidence_fields = {
+    owner_evidence_fields = {
         "kind", "manifest_sha256", "build_date", "run_id",
         "run_attempt", "health_run_id", "health_run_attempt",
         "artifact_id", "artifact_sha256", "pages_workflow_id",
         "health_workflow_id",
     }
-    verifier = getattr(endpoint, "verify_historical_publication", None)
+    trusted_evidence_fields = owner_evidence_fields | {
+        "dispatch_merge_sha", "dispatch_manifest_sha256",
+        "dispatch_attempt",
+    }
+    dispatch_intent = row.get("publication_dispatch")
+    dispatch_attempt = None
+    if dispatch_intent is not None:
+        if not isinstance(dispatch_intent, dict) \
+                or dispatch_intent.get("merge_sha") != row.get("merge_sha") \
+                or type(dispatch_intent.get("attempt")) is not int \
+                or not 1 <= dispatch_intent["attempt"] <= 2 \
+                or (
+                    dispatch_intent.get("run_id") is not None
+                    and (
+                        type(dispatch_intent["run_id"]) is not int
+                        or dispatch_intent["run_id"] <= 0
+                    )
+                ):
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+        dispatch_attempt = dispatch_intent["attempt"]
+        verifier = getattr(
+            endpoint, "verify_existing_dispatch_publication", None,
+        )
+    else:
+        verifier = getattr(endpoint, "verify_historical_publication", None)
     if row.get("status") == "PUBLISHED":
         stored = row.get("publication_evidence")
         if (
-            isinstance(stored, dict) and set(stored) == evidence_fields
-            and stored.get("kind") == "OWNER_MANUAL_PAGES"
+            isinstance(stored, dict)
+            and set(stored) == (
+                trusted_evidence_fields
+                if stored.get("kind") == "TRUSTED_PAGES_DISPATCH"
+                else owner_evidence_fields
+            )
+            and stored.get("kind") in {
+                "OWNER_MANUAL_PAGES", "TRUSTED_PAGES_DISPATCH",
+            }
+            and (
+                dispatch_intent is None
+                and stored.get("kind") == "OWNER_MANUAL_PAGES"
+                or stored.get("kind") == "TRUSTED_PAGES_DISPATCH"
+                and stored.get("dispatch_merge_sha") == row.get("merge_sha")
+                and type(stored.get("dispatch_attempt")) is int
+                and 1 <= stored["dispatch_attempt"] <= 2
+                and isinstance(stored.get("dispatch_manifest_sha256"), str)
+                and SHA256.fullmatch(
+                    stored["dispatch_manifest_sha256"],
+                )
+                and (
+                    dispatch_intent is None
+                    or isinstance(dispatch_intent, dict)
+                    and stored.get("run_id") == dispatch_intent.get("run_id")
+                    and stored.get("build_date")
+                    == dispatch_intent.get("build_date")
+                    and stored.get("dispatch_merge_sha")
+                    == dispatch_intent.get("merge_sha")
+                    and stored.get("dispatch_manifest_sha256")
+                    == dispatch_intent.get("manifest_sha256")
+                    and stored.get("dispatch_attempt")
+                    == dispatch_intent.get("attempt")
+                )
+            )
             and stored.get("manifest_sha256")
             == row.get("publication_manifest_sha256")
             and stored.get("build_date") == row.get("published_build_date")
@@ -3958,7 +4014,11 @@ def _settle_historical_publication(
     if not callable(verifier):
         return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
     try:
-        evidence = verifier(batch_id, row["merge_sha"])
+        evidence = (
+            verifier(batch_id, row["merge_sha"], dispatch_attempt)
+            if dispatch_attempt is not None
+            else verifier(batch_id, row["merge_sha"])
+        )
     except Exception as exc:
         reason = str(exc)
         if reason == "github_publication_evidence_expired":
@@ -3970,6 +4030,7 @@ def _settle_historical_publication(
             "github_publication_verifier_changed", "github_manifest_archive_digest",
             "github_manifest_archive_shape", "github_manifest_archive_entries",
             "github_manifest_export_digest", "github_manifest_artifact_identity",
+            "github_publication_manifest_difference",
         }:
             return {**held, "reason": "PUBLICATION_IDENTITY_MISMATCH"}
         return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
@@ -3979,8 +4040,31 @@ def _settle_historical_publication(
     if isinstance(evidence, dict) and evidence.get("status") \
             == "PUBLICATION_EVIDENCE_UNAVAILABLE":
         return {**held, "reason": "PUBLICATION_EVIDENCE_UNAVAILABLE"}
-    if not isinstance(evidence, dict) or set(evidence) != evidence_fields \
-            or evidence.get("kind") != "OWNER_MANUAL_PAGES" \
+    if not isinstance(evidence, dict) or set(evidence) != (
+        trusted_evidence_fields
+        if dispatch_intent is not None else owner_evidence_fields
+    ) \
+            or evidence.get("kind") not in {
+                "OWNER_MANUAL_PAGES", "TRUSTED_PAGES_DISPATCH",
+            } \
+            or (
+                dispatch_intent is None
+                and evidence.get("kind") != "OWNER_MANUAL_PAGES"
+                or isinstance(dispatch_intent, dict)
+                and (
+                    evidence.get("kind") != "TRUSTED_PAGES_DISPATCH"
+                    or dispatch_intent.get("run_id") is not None
+                    and evidence.get("run_id") != dispatch_intent.get("run_id")
+                    or evidence.get("build_date")
+                    != dispatch_intent.get("build_date")
+                    or evidence.get("dispatch_merge_sha")
+                    != dispatch_intent.get("merge_sha")
+                    or evidence.get("dispatch_manifest_sha256")
+                    != dispatch_intent.get("manifest_sha256")
+                    or evidence.get("dispatch_attempt")
+                    != dispatch_intent.get("attempt")
+                )
+            ) \
             or not isinstance(evidence.get("manifest_sha256"), str) \
             or not SHA256.fullmatch(evidence["manifest_sha256"]) \
             or not isinstance(evidence.get("artifact_sha256"), str) \
@@ -4015,6 +4099,10 @@ def _settle_historical_publication(
             None, evidence["manifest_sha256"],
         }:
             return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+        if dispatch_intent is not None:
+            if settled.get("publication_dispatch") != dispatch_intent:
+                return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+            settled.pop("publication_dispatch")
         settled.update({
             "status": "PUBLISHED",
             "merge_tree_digest": proof["tree_digest"],
@@ -4095,18 +4183,6 @@ def resume(batch, endpoint, store, runtime=None):
             and canonical_merge.get("status") == "RACE":
         return {
             "status": "ALERT", "reason": "master_advanced_race",
-            "batch_id": batch_id,
-        }
-    if isinstance(canonical_merge, dict) \
-            and canonical_merge.get("status") == "MERGED" \
-            and control.get("master_sha") != current.get("merge_sha") \
-            and runtime.get("master_sha") == control.get("master_sha") \
-            and runtime.get("mode") == "autonomous" \
-            and current.get("status") == "MERGED" \
-            and current.get("publication_dispatch") is not None:
-        return {
-            "status": "HOLD",
-            "reason": "PUBLICATION_STATE_CONFLICT",
             "batch_id": batch_id,
         }
     if isinstance(canonical_merge, dict) \
