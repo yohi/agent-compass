@@ -79,6 +79,77 @@ def _require(condition, code):
         raise ValueError(code)
 
 
+PUBLICATION_APPROVAL_FIELDS = frozenset({
+    "schema_version", "repository", "operation", "batch_id",
+    "batch_identity_sha256", "merge_sha", "state_head", "master_sha",
+    "control_epoch", "dispatch_attempt", "expected_manifest_sha256",
+    "pages_workflow_id", "pages_run_id", "pages_run_attempt",
+    "health_workflow_id", "health_run_id", "health_run_attempt",
+    "artifact_id", "artifact_archive_sha256", "manifest_sha256",
+    "build_date", "model_variables",
+})
+
+
+def publication_approval_digest(payload):
+    """Hash one closed, deterministic Owner approval identity."""
+    _require(
+        isinstance(payload, dict)
+        and set(payload) == PUBLICATION_APPROVAL_FIELDS
+        and type(payload.get("schema_version")) is int
+        and payload["schema_version"] == 1
+        and payload.get("repository") == "yohi/agent-compass"
+        and payload.get("operation") == "reconcile-publication",
+        "publication_approval_shape",
+    )
+    for field in (
+        "batch_id", "batch_identity_sha256", "expected_manifest_sha256",
+        "artifact_archive_sha256", "manifest_sha256",
+    ):
+        _require(
+            isinstance(payload.get(field), str)
+            and SHA256_RE.fullmatch(payload[field]) is not None,
+            "publication_approval_digest",
+        )
+    for field in ("merge_sha", "state_head", "master_sha"):
+        _require(
+            isinstance(payload.get(field), str)
+            and GIT_SHA_RE.fullmatch(payload[field]) is not None,
+            "publication_approval_sha",
+        )
+    for field in (
+        "control_epoch", "dispatch_attempt", "pages_workflow_id",
+        "pages_run_id", "pages_run_attempt", "health_workflow_id",
+        "health_run_id", "health_run_attempt", "artifact_id",
+    ):
+        _require(
+            type(payload.get(field)) is int and payload[field] > 0,
+            "publication_approval_id",
+        )
+    try:
+        _valid_day(payload.get("build_date"), "publication_approval_date")
+    except (TypeError, ValueError):
+        raise ValueError("publication_approval_date") from None
+    variables = payload.get("model_variables")
+    _require(
+        isinstance(variables, dict)
+        and set(variables) == {
+            "expected_sha256", "published_sha256",
+            "difference_paths", "values_sha256",
+        }
+        and all(
+            isinstance(variables.get(field), str)
+            and SHA256_RE.fullmatch(variables[field]) is not None
+            for field in ("expected_sha256", "published_sha256", "values_sha256")
+        )
+        and variables.get("difference_paths")
+        == ["api/v1/model-variables.json"],
+        "publication_approval_model_variables",
+    )
+    return hashlib.sha256(
+        b"agent-compass-owner-publication-recovery-v1\n" + canonical(payload),
+    ).hexdigest()
+
+
 def validate_curator_quota(limits):
     """Validate immutable (daily, monthly) limits independently of state."""
     _require(type(limits) is tuple and len(limits) == 2, "curator_quota")
@@ -782,6 +853,44 @@ def validate_state(state: dict) -> KnowledgeState:
                 or type(marker["run_id"]) is int and marker["run_id"] > 0,
                 "batch_publication_dispatch_run",
             )
+        scheduled_markers = {
+            "publication_dispatch_history", "published_manifest_sha256",
+        }
+        evidence_value = value.get("publication_evidence")
+        if isinstance(evidence_value, dict) \
+                and evidence_value.get("kind") \
+                == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+            scheduled_markers.add("publication_evidence")
+        if scheduled_markers & set(value):
+            _require(
+                {
+                    "publication_dispatch_history",
+                    "published_manifest_sha256",
+                    "publication_evidence",
+                    "published_build_date",
+                    "published_run_id",
+                    "published_run_attempt",
+                    "publication_manifest_sha256",
+                } <= set(value),
+                "batch_scheduled_publication_fields",
+            )
+        if "publication_dispatch_history" in value:
+            marker = value["publication_dispatch_history"]
+            _require(
+                value.get("status") == "PUBLISHED"
+                and isinstance(marker, dict)
+                and set(marker) == {
+                    "merge_sha", "manifest_sha256", "build_date",
+                    "attempt", "run_id",
+                }
+                and marker.get("merge_sha") == value.get("merge_sha")
+                and marker.get("run_id") is None
+                and type(marker.get("attempt")) is int
+                and marker["attempt"] > 0,
+                "batch_publication_dispatch_history",
+            )
+            _sha256(marker["manifest_sha256"], "batch_publication_dispatch_history")
+            _valid_day(marker["build_date"], "batch_publication_dispatch_history")
         if "published_build_date" in value:
             _require(
                 value.get("status") == "PUBLISHED"
@@ -803,6 +912,12 @@ def validate_state(state: dict) -> KnowledgeState:
                 and value["published_run_attempt"] > 0,
                 "batch_published_run",
             )
+        if "published_manifest_sha256" in value:
+            _require(
+                value.get("status") == "PUBLISHED",
+                "batch_published_manifest_state",
+            )
+            _sha256(value["published_manifest_sha256"], "batch_published_manifest")
         if "publication_evidence" in value:
             evidence = value["publication_evidence"]
             evidence_fields = {
@@ -811,16 +926,39 @@ def validate_state(state: dict) -> KnowledgeState:
                 "artifact_id", "artifact_sha256", "pages_workflow_id",
                 "health_workflow_id",
             }
-            _require(
-                value.get("status") == "PUBLISHED"
-                and "publication_dispatch" not in value
-                and isinstance(evidence, dict)
+            manual = (
+                isinstance(evidence, dict)
                 and set(evidence) == evidence_fields
                 and evidence.get("kind") == "OWNER_MANUAL_PAGES"
                 and evidence.get("manifest_sha256")
                 == value.get("publication_manifest_sha256")
-                and evidence.get("build_date")
-                == value.get("published_build_date")
+                and "publication_dispatch_history" not in value
+            )
+            scheduled_fields = evidence_fields | {
+                "expected_manifest_sha256", "model_variables", "approval",
+            }
+            scheduled = (
+                isinstance(evidence, dict)
+                and set(evidence) == scheduled_fields
+                and evidence.get("kind")
+                == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION"
+                and evidence.get("expected_manifest_sha256")
+                == value.get("publication_manifest_sha256")
+                and evidence.get("manifest_sha256")
+                == value.get("published_manifest_sha256")
+                and "publication_dispatch_history" in value
+                and value["publication_dispatch_history"].get(
+                    "manifest_sha256",
+                ) == evidence.get("expected_manifest_sha256")
+                and value["publication_dispatch_history"].get(
+                    "build_date",
+                ) == evidence.get("build_date")
+            )
+            _require(
+                value.get("status") == "PUBLISHED"
+                and "publication_dispatch" not in value
+                and (manual or scheduled)
+                and evidence.get("build_date") == value.get("published_build_date")
                 and evidence.get("run_id") == value.get("published_run_id")
                 and evidence.get("run_attempt")
                 == value.get("published_run_attempt"),
@@ -840,6 +978,77 @@ def validate_state(state: dict) -> KnowledgeState:
                     type(evidence[field]) is int and evidence[field] > 0,
                     "batch_publication_evidence_id",
                 )
+            if scheduled:
+                variables = evidence["model_variables"]
+                _require(
+                    isinstance(variables, dict)
+                    and set(variables) == {
+                        "expected_sha256", "published_sha256",
+                        "difference_paths", "values_sha256",
+                    }
+                    and variables.get("difference_paths")
+                    == ["api/v1/model-variables.json"],
+                    "batch_publication_model_variables",
+                )
+                for field in (
+                    "expected_sha256", "published_sha256", "values_sha256",
+                ):
+                    _sha256(variables[field], "batch_publication_model_variables")
+                approval = evidence["approval"]
+                _require(
+                    isinstance(approval, dict)
+                    and set(approval) == {
+                        "digest", "payload", "owner_id", "run_id",
+                        "run_attempt", "workflow_id",
+                    }
+                    and approval.get("digest")
+                    == publication_approval_digest(approval.get("payload")),
+                    "batch_publication_approval",
+                )
+                payload = approval["payload"]
+                identity_digest = hashlib.sha256(canonical({
+                    field: value.get(field)
+                    for field in (
+                        "batch_id", "base", "head", "pr_number", "items",
+                        "record_digests", "file_digests", "expected_tree",
+                        "policy_identity", "control_epoch", "merge_sha",
+                    )
+                })).hexdigest()
+                _require(
+                    payload.get("batch_id") == value.get("batch_id")
+                    and payload.get("batch_identity_sha256") == identity_digest
+                    and payload.get("merge_sha") == value.get("merge_sha")
+                    and payload.get("control_epoch") == value.get("control_epoch")
+                    and payload.get("dispatch_attempt")
+                    == value["publication_dispatch_history"]["attempt"]
+                    and payload.get("expected_manifest_sha256")
+                    == evidence.get("expected_manifest_sha256")
+                    and payload.get("manifest_sha256")
+                    == evidence.get("manifest_sha256")
+                    and payload.get("build_date") == evidence.get("build_date")
+                    and payload.get("pages_workflow_id")
+                    == evidence.get("pages_workflow_id")
+                    and payload.get("pages_run_id") == evidence.get("run_id")
+                    and payload.get("pages_run_attempt")
+                    == evidence.get("run_attempt")
+                    and payload.get("health_workflow_id")
+                    == evidence.get("health_workflow_id")
+                    and payload.get("health_run_id")
+                    == evidence.get("health_run_id")
+                    and payload.get("health_run_attempt")
+                    == evidence.get("health_run_attempt")
+                    and payload.get("artifact_id") == evidence.get("artifact_id")
+                    and payload.get("artifact_archive_sha256")
+                    == evidence.get("artifact_sha256")
+                    and payload.get("model_variables")
+                    == evidence.get("model_variables"),
+                    "batch_publication_approval_binding",
+                )
+                for field in ("owner_id", "run_id", "run_attempt", "workflow_id"):
+                    _require(
+                        type(approval.get(field)) is int and approval[field] > 0,
+                        "batch_publication_approval_identity",
+                    )
         _record_size(value, "batch_record_size")
 
     _validate_budget(state)

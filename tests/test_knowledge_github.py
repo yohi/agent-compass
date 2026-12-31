@@ -1,7 +1,7 @@
 import base64
 import copy
 from contextlib import redirect_stdout, redirect_stderr
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 import io
 import unittest
 import hashlib
@@ -353,6 +353,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
     def test_circleci_scheduler_runtime_hands_off_initial_admission_to_curate(self):
         slot = "circleci-20261224-1847z"
+        slot_validator = knowledge_pipeline.scheduler_slot_is_current
 
         def make_endpoint(stage, *, attempt=1, admission=None, prior_run=False,
                           github_env=None):
@@ -388,6 +389,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "event": "workflow_dispatch",
                 "run_attempt": attempt,
                 "status": "in_progress",
+                "created_at": "2026-12-24T18:48:25Z",
                 "repository": {"full_name": "yohi/agent-compass"},
                 "head_repository": {"full_name": "yohi/agent-compass"},
                 "actor": {"login": "agent-compass-scheduler[bot]"},
@@ -422,8 +424,14 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 ),
                 mock.patch.object(
                     knowledge_github.knowledge_pipeline,
-                    "scheduler_slot_is_current", return_value=True,
-                ),
+                    "scheduler_slot_is_current",
+                    side_effect=lambda candidate_slot, run_created_at, _now: (
+                        slot_validator(
+                            candidate_slot, run_created_at,
+                            datetime(2026, 12, 24, 23, 39, 57, tzinfo=UTC),
+                        )
+                    ),
+                ) as slot_admission,
             ):
                 maintenance_runtime = maintenance.runtime_context(
                     scheduler_stage="maintenance",
@@ -440,6 +448,9 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             self.assertIs(
                 pipeline_runtime.get("scheduler_slot_valid"), True,
             )
+            slot_admission.assert_any_call(
+                slot, "2026-12-24T18:48:25Z", mock.ANY,
+            )
             maintenance._scheduler_slot_has_prior_run.assert_has_calls([
                 mock.call(slot, 101),
                 mock.call(slot, 101),
@@ -448,6 +459,57 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 github_env.read_text(encoding="utf-8"),
                 "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION=circleci-20261224-1847z|101|1\n",
             )
+
+        with tempfile.TemporaryDirectory() as directory:
+            github_env = Path(directory) / "github_env"
+            delayed = make_endpoint(
+                "maintenance", github_env=github_env,
+            )
+            timeline = []
+            delayed.get_attempt_jobs.side_effect = lambda *_args: (
+                timeline.append("jobs"),
+                {
+                    "jobs": [{
+                        "id": 303, "name": "curate", "status": "in_progress",
+                    }],
+                    "total_count": 1,
+                },
+            )[1]
+            delayed._scheduler_slot_has_prior_run.side_effect = (
+                lambda *_args: (timeline.append("history"), False)[1]
+            )
+
+            class FakeClock:
+                UTC = UTC
+
+            clock_times = iter((
+                datetime(2026, 12, 25, 18, 46, 59, tzinfo=UTC),
+                datetime(2026, 12, 25, 18, 47, 0, tzinfo=UTC),
+            ))
+            FakeClock.now = mock.Mock(
+                side_effect=lambda *_args, **_kwargs: (
+                    timeline.append("clock"), next(clock_times),
+                )[1],
+            )
+            with (
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "load_live_control", return_value=control,
+                ),
+                mock.patch.object(knowledge_github, "datetime", FakeClock),
+            ):
+                delayed_runtime = delayed.runtime_context(
+                    scheduler_stage="maintenance",
+                )
+
+            self.assertEqual(delayed_runtime, {})
+            self.assertEqual(FakeClock.now.call_count, 2)
+            self.assertEqual(timeline, ["clock", "jobs", "history", "clock"])
+            delayed.get_attempt_jobs.assert_called_once_with(101, 1)
+            delayed._scheduler_slot_has_prior_run.assert_called_once_with(
+                slot, 101,
+            )
+            self.assertFalse(github_env.exists())
 
         curate = make_endpoint(
             "curate", admission=f"{slot}|101|1",
@@ -473,6 +535,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
     def test_circleci_scheduler_runtime_rejects_unadmitted_curate_and_invalid_entries(self):
         slot = "circleci-20261224-1847z"
+        slot_validator = knowledge_pipeline.scheduler_slot_is_current
         control = {
             "master_sha": "a" * 40,
             "epoch": 3,
@@ -482,7 +545,8 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
 
         def runtime_for(stage, *, attempt=1, admission=None, now_valid=False,
                         prior_run=False, scheduler_source="circleci",
-                        triggering_actor="agent-compass-scheduler[bot]"):
+                        triggering_actor="agent-compass-scheduler[bot]",
+                        created_at="2026-12-24T18:48:25Z"):
             env = {
                 "GITHUB_REPOSITORY": "yohi/agent-compass",
                 "GITHUB_REF": "refs/heads/master",
@@ -512,6 +576,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "event": "workflow_dispatch",
                 "run_attempt": attempt,
                 "status": "in_progress",
+                "created_at": created_at,
                 "repository": {"full_name": "yohi/agent-compass"},
                 "head_repository": {"full_name": "yohi/agent-compass"},
                 "actor": {"login": "agent-compass-scheduler[bot]"},
@@ -533,7 +598,14 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 ),
                 mock.patch.object(
                     knowledge_github.knowledge_pipeline,
-                    "scheduler_slot_is_current", return_value=now_valid,
+                    "scheduler_slot_is_current",
+                    side_effect=lambda candidate_slot, run_created_at, _now: (
+                        now_valid
+                        and slot_validator(
+                            candidate_slot, run_created_at,
+                            datetime(2026, 12, 24, 23, 39, 57, tzinfo=UTC),
+                        )
+                    ),
                 ),
             ):
                 runtime = endpoint.runtime_context(scheduler_stage=stage)
@@ -544,14 +616,19 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             ("curate_mismatched_handoff", "curate", 1, f"{slot}|101|2", True, False),
             ("curate_malformed_handoff", "curate", 1, "malformed", True, False),
             ("maintenance_outside_window", "maintenance", 1, None, False, False),
+            ("maintenance_missing_created_at", "maintenance", 1, None, True, False,
+             None),
             ("maintenance_rerun", "maintenance", 2, None, True, False),
             ("maintenance_duplicate_slot", "maintenance", 1, None, True, True),
         )
-        for name, stage, attempt, admission, now_valid, prior_run in cases:
+        for case in cases:
+            name, stage, attempt, admission, now_valid, prior_run = case[:6]
+            created_at = case[6] if len(case) > 6 else "2026-12-24T18:48:25Z"
             with self.subTest(name=name):
                 endpoint, runtime = runtime_for(
                     stage, attempt=attempt, admission=admission,
                     now_valid=now_valid, prior_run=prior_run,
+                    created_at=created_at,
                 )
                 self.assertEqual(runtime, {})
                 if stage == "maintenance" and (
@@ -2247,6 +2324,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             runtime = endpoint.runtime_context()
 
         self.assertEqual(runtime.get("actor"), "yohi")
+        self.assertEqual(runtime.get("workflow_id"), 44)
         self.assertIsNone(runtime.get("scheduler_slot"))
         self.assertEqual(runtime.get("scheduler_source"), "circleci")
         self.assertFalse(runtime.get("scheduler_slot_valid"))
@@ -5822,6 +5900,82 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.expected_publication_manifest = mock.Mock(
             return_value=manifest_sha,
         )
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint.verify_publication(batch_id)
+
+    def test_schedule_pages_run_is_not_a_normal_publication_success(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        run = {
+            "id": 701,
+            "workflow_id": 44,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint_type._validate_pages_run_identity(
+                run, 701, 1, 44, merge_sha, None,
+                error_code="github_pages_run_changed",
+                require_success=True,
+            )
+        endpoint_type._validate_pages_run_identity(
+            run, 701, 1, 44, merge_sha, "schedule",
+            error_code="github_pages_run_changed",
+            require_success=True,
+        )
+
+    def test_normal_publication_verification_does_not_accept_schedule_only(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        batch_id, row, _proof = publication_batch_fixture("a" * 40, merge_sha)
+        expected_manifest = "d" * 64
+        schedule_run = {
+            "id": 701,
+            "workflow_id": 44,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-12-30T00:00:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            portal_verifier=lambda _expected: True,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("e" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.publication_build_date = mock.Mock(return_value="2026-12-30")
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=expected_manifest,
+        )
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/","files":{}}'
+        endpoint._publication_manifests[(batch_id, merge_sha)] = {
+            "bytes": manifest,
+            "run_id": None,
+            "build_date": "2026-12-30",
+        }
+        endpoint._pages_workflow_info = mock.Mock(return_value={
+            "workflow_id": 44,
+        })
+        endpoint._pages_workflow_runs = mock.Mock(return_value=[schedule_run])
+        endpoint.get_run = mock.Mock(return_value=schedule_run)
 
         with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
             endpoint.verify_publication(batch_id)
