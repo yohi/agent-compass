@@ -553,6 +553,19 @@ def authorize_mutation(control, expected_epoch, operation, runtime):
             and isinstance(runtime.get("approval_digest"), str)
             and SHA256.fullmatch(runtime["approval_digest"]) is not None
         )
+    if operation == "publication_reconciliation":
+        return (
+            current["writer_authority"] == "pipeline"
+            and current["pipeline_mode"] == "autonomous"
+            and runtime.get("mode") == "publication_reconciliation"
+            and runtime.get("event") == "workflow_dispatch"
+            and runtime.get("workflow_path")
+            == ".github/workflows/knowledge-pipeline.yml"
+            and _owner_runtime(runtime)
+            and runtime.get("owner_verified") is True
+            and isinstance(runtime.get("approval_digest"), str)
+            and SHA256.fullmatch(runtime["approval_digest"]) is not None
+        )
     if operation == "rollback":
         return (
             (current["writer_authority"], current["pipeline_mode"])
@@ -1360,6 +1373,206 @@ def reconcile_operational_reservation(endpoint, store, approval_digest):
                 "outcome": "CHARGED_UNKNOWN"}
     except Exception:
         # A lost write response is not a success; re-read using the same approval.
+        return held
+
+
+def reconcile_publication(endpoint, store, approval_digest):
+    """Settle one Owner-approved scheduled publication without dispatching it."""
+    held = {"status": "HOLD"}
+    if not isinstance(approval_digest, str) or not SHA256.fullmatch(
+        approval_digest,
+    ):
+        return held
+    try:
+        runtime = endpoint.publication_reconciliation_runtime()
+        control = load_live_control(endpoint)
+        if not isinstance(runtime, dict) or runtime.get("owner_verified") is not True \
+                or runtime.get("event") != "workflow_dispatch" \
+                or runtime.get("master_sha") != control["master_sha"] \
+                or runtime.get("control_epoch") != control["epoch"] \
+                or not authorize_mutation(
+                    control, control["epoch"], "publication_reconciliation",
+                    runtime,
+                ):
+            return held
+        head, state = store.load()
+        knowledge_state.validate_state(state)
+        batch_id = runtime.get("batch_id")
+        row = state.get("batches", {}).get(batch_id)
+        if not isinstance(row, dict) or row.get("batch_id") != batch_id:
+            return held
+        if row.get("status") == "PUBLISHED":
+            evidence = row.get("publication_evidence")
+            approval = evidence.get("approval") if isinstance(evidence, dict) else None
+            if isinstance(approval, dict) \
+                    and approval.get("digest") == approval_digest \
+                    and evidence.get("kind") \
+                    == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+                return {
+                    "status": "PUBLISHED", "batch_id": batch_id,
+                    "manifest_sha256": evidence["manifest_sha256"],
+                    "idempotent": True,
+                }
+            return held
+        if row.get("status") != "MERGED":
+            return held
+        intent = row.get("publication_dispatch")
+        if not isinstance(intent, dict) or intent.get("run_id") is not None \
+                or row.get("merge_sha") != runtime.get("merge_sha") \
+                or runtime.get("state_head") != head \
+                or intent.get("attempt") != runtime.get(
+                    "expected_dispatch_attempt",
+                ):
+            return held
+        for item in row.get("items", []):
+            candidate = state.get("candidates", {}).get(item.get("candidate_id"))
+            if not isinstance(candidate, dict) \
+                    or revision_digest(candidate) != item.get("revision_digest") \
+                    or candidate.get("state") not in {"BATCHED", "MERGED"}:
+                return held
+
+        verifier = getattr(endpoint, "verify_owner_scheduled_publication", None)
+        if not callable(verifier):
+            return held
+        proof = verifier(deepcopy(row), deepcopy(runtime), deepcopy(control))
+        if not isinstance(proof, dict) or set(proof) != {
+            "approval_payload", "approval_digest", "publication_evidence",
+        }:
+            return held
+        payload = proof["approval_payload"]
+        calculated = knowledge_state.publication_approval_digest(payload)
+        if calculated != approval_digest or proof["approval_digest"] != calculated:
+            return held
+        batch_identity = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        expected = {
+            "repository": "yohi/agent-compass",
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": batch_identity,
+            "merge_sha": row["merge_sha"],
+            "state_head": head,
+            "master_sha": control["master_sha"],
+            "control_epoch": control["epoch"],
+            "dispatch_attempt": intent["attempt"],
+            "expected_manifest_sha256": intent["manifest_sha256"],
+        }
+        if any(payload.get(key) != value for key, value in expected.items()):
+            return held
+        evidence = proof["publication_evidence"]
+        evidence_fields = {
+            "kind", "manifest_sha256", "expected_manifest_sha256",
+            "build_date", "run_id", "run_attempt", "health_run_id",
+            "health_run_attempt", "artifact_id", "artifact_sha256",
+            "pages_workflow_id", "health_workflow_id", "model_variables",
+        }
+        if (
+            not isinstance(evidence, dict)
+            or set(evidence) != evidence_fields
+            or evidence.get("kind") != "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION"
+            or evidence.get("expected_manifest_sha256")
+            != intent["manifest_sha256"]
+            or evidence.get("build_date") != intent["build_date"]
+            or evidence.get("run_id") != runtime.get("pages_run_id")
+            or evidence.get("run_attempt") != runtime.get("pages_run_attempt")
+            or evidence.get("health_run_id") != runtime.get("health_run_id")
+            or evidence.get("health_run_attempt")
+            != runtime.get("health_run_attempt")
+            or not isinstance(evidence.get("manifest_sha256"), str)
+            or not SHA256.fullmatch(evidence["manifest_sha256"])
+            or not isinstance(evidence.get("artifact_sha256"), str)
+            or not SHA256.fullmatch(evidence["artifact_sha256"])
+        ):
+            return held
+        knowledge_state._valid_day(evidence.get("build_date"), "publication_date")
+        for field in (
+            "run_id", "run_attempt", "health_run_id", "health_run_attempt",
+            "artifact_id", "pages_workflow_id", "health_workflow_id",
+        ):
+            if type(evidence.get(field)) is not int or evidence[field] <= 0:
+                return held
+        variables = evidence.get("model_variables")
+        if not isinstance(variables, dict) or set(variables) != {
+            "expected_sha256", "published_sha256", "difference_paths",
+            "values_sha256",
+        } or variables.get("difference_paths") != [
+            "api/v1/model-variables.json",
+        ]:
+            return held
+        for key in ("expected_sha256", "published_sha256", "values_sha256"):
+            if not isinstance(variables.get(key), str) \
+                    or not SHA256.fullmatch(variables[key]):
+                return held
+        evidence_bindings = {
+            "manifest_sha256": evidence["manifest_sha256"],
+            "build_date": evidence["build_date"],
+            "pages_workflow_id": evidence["pages_workflow_id"],
+            "pages_run_id": evidence["run_id"],
+            "pages_run_attempt": evidence["run_attempt"],
+            "health_workflow_id": evidence["health_workflow_id"],
+            "health_run_id": evidence["health_run_id"],
+            "health_run_attempt": evidence["health_run_attempt"],
+            "artifact_id": evidence["artifact_id"],
+            "artifact_archive_sha256": evidence["artifact_sha256"],
+            "model_variables": variables,
+        }
+        if any(payload.get(key) != value for key, value in evidence_bindings.items()):
+            return held
+        if endpoint.publication_reconciliation_runtime() != runtime \
+                or load_live_control(endpoint) != control \
+                or store.load()[0] != head \
+                or not endpoint.publication_writers_absent(runtime):
+            return held
+
+        updated = deepcopy(state)
+        settled = updated["batches"][batch_id]
+        settled["publication_dispatch_history"] = deepcopy(
+            settled.pop("publication_dispatch"),
+        )
+        settled.update({
+            "status": "PUBLISHED",
+            "published_build_date": evidence["build_date"],
+            "published_run_id": evidence["run_id"],
+            "published_run_attempt": evidence["run_attempt"],
+            "published_manifest_sha256": evidence["manifest_sha256"],
+            "publication_evidence": {
+                **deepcopy(evidence),
+                "approval": {
+                    "digest": calculated,
+                    "payload": deepcopy(payload),
+                    "owner_id": runtime["owner_id"],
+                    "run_id": runtime["run_id"],
+                    "run_attempt": runtime["run_attempt"],
+                    "workflow_id": runtime["workflow_id"],
+                },
+            },
+        })
+        for item in settled.get("items", []):
+            updated["candidates"][item["candidate_id"]]["state"] = "MERGED"
+        knowledge_state.validate_state(updated)
+        if load_live_control(endpoint) != control \
+                or endpoint.publication_reconciliation_runtime() != runtime \
+                or not endpoint.publication_writers_absent(runtime):
+            return held
+        new_head = _FencedStore(
+            store, endpoint, control["epoch"], runtime,
+            operation="publication_reconciliation",
+        ).commit(head, updated)
+        read_head, readback = store.load()
+        if read_head != new_head or readback != updated \
+                or load_live_control(endpoint) != control:
+            return held
+        return {
+            "status": "PUBLISHED", "batch_id": batch_id,
+            "manifest_sha256": evidence["manifest_sha256"],
+        }
+    except Exception:
         return held
 
 

@@ -2283,6 +2283,85 @@ class GitHubPipelineEndpoint:
         return {**runtime, "mode": "operational_reconciliation", "owner_verified": True,
                 "owner_id": owner["id"], "approval_digest": digest}
 
+    def publication_reconciliation_runtime(self):
+        """Authenticate the dedicated Owner workflow and pin current State."""
+        runtime = self.runtime_context(job_name="reconcile-publication")
+        if not runtime or runtime.get("event") != "workflow_dispatch":
+            return {}
+        environment = self.env
+        approval = environment.get("KNOWLEDGE_PUBLICATION_APPROVAL_SHA256")
+        batch_id = environment.get("KNOWLEDGE_PUBLICATION_BATCH_ID")
+        if not isinstance(approval, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(approval) \
+                or not isinstance(batch_id, str) \
+                or not knowledge_state.SHA256_RE.fullmatch(batch_id):
+            return {}
+        ids = {}
+        for field, name in (
+            ("pages_run_id", "KNOWLEDGE_PUBLICATION_PAGES_RUN_ID"),
+            ("pages_run_attempt", "KNOWLEDGE_PUBLICATION_PAGES_RUN_ATTEMPT"),
+            ("health_run_id", "KNOWLEDGE_PUBLICATION_HEALTH_RUN_ID"),
+            ("health_run_attempt", "KNOWLEDGE_PUBLICATION_HEALTH_RUN_ATTEMPT"),
+        ):
+            value = environment.get(name)
+            if not isinstance(value, str) or not re.fullmatch(r"[1-9][0-9]*", value):
+                return {}
+            ids[field] = int(value)
+        run = self.get_run(runtime["run_id"])
+        repository = self._request("GET", f"repos/{REPOSITORY}")
+        owner = repository.get("owner") if isinstance(repository, dict) else None
+        if not isinstance(repository, dict) or repository.get("full_name") != REPOSITORY \
+                or not isinstance(owner, dict) or owner.get("login") != "yohi" \
+                or owner.get("type") != "User" or type(owner.get("id")) is not int \
+                or owner["id"] <= 0 or run.get("status") != "in_progress" \
+                or run.get("run_attempt") != runtime["run_attempt"] \
+                or run.get("head_sha") != runtime["master_sha"] \
+                or run.get("path") != runtime["workflow_path"] \
+                or run.get("event") != "workflow_dispatch":
+            return {}
+        for field in ("actor", "triggering_actor"):
+            actor = run.get(field)
+            if not isinstance(actor, dict) or actor.get("login") != "yohi" \
+                    or actor.get("type") != "User" \
+                    or type(actor.get("id")) is not int \
+                    or actor["id"] != owner["id"]:
+                return {}
+        store = getattr(self, "store", None)
+        if store is None:
+            return {}
+        state_head, state = store.load()
+        row = state.get("batches", {}).get(batch_id)
+        if not isinstance(row, dict) or row.get("status") not in {
+            "MERGED", "PUBLISHED",
+        }:
+            return {}
+        marker = row.get(
+            "publication_dispatch"
+            if row.get("status") == "MERGED"
+            else "publication_dispatch_history",
+        )
+        if not isinstance(marker, dict):
+            return {}
+        control = knowledge_pipeline.load_live_control(self)
+        if control.get("master_sha") != runtime.get("master_sha") \
+                or control.get("epoch") != runtime.get("control_epoch"):
+            return {}
+        return {
+            **runtime,
+            "mode": "publication_reconciliation",
+            "owner_verified": True,
+            "owner_id": owner["id"],
+            "approval_digest": approval,
+            "batch_id": batch_id,
+            "merge_sha": row.get("merge_sha"),
+            "expected_dispatch_attempt": marker.get("attempt"),
+            "state_head": state_head,
+            **ids,
+        }
+
+    def publication_writers_absent(self, runtime):
+        return self._operational_writers_absent(runtime)
+
     def _operational_writers_absent(self, runtime):
         # All repository runs are considered potentially writing here, including
         # legacy workflow groups. Do not cancel or modify any competing run.
@@ -4156,7 +4235,9 @@ class GitHubPipelineEndpoint:
         for run in runs:
             if event is not None and run.get("event") != event:
                 raise ValueError("github_pages_run_event")
-            if run.get("event") not in {"push", "workflow_dispatch"}:
+            if run.get("event") not in {
+                "push", "workflow_dispatch", "schedule",
+            }:
                 continue
             run_id = run.get("id")
             attempt = run.get("run_attempt")
@@ -4209,7 +4290,9 @@ class GitHubPipelineEndpoint:
                 or run.get("path") != ".github/workflows/pages.yml" \
                 or run.get("head_branch") != "master" \
                 or run.get("head_sha") != merge_sha \
-                or run.get("event") not in {"push", "workflow_dispatch"} \
+                or run.get("event") not in {
+                    "push", "workflow_dispatch", "schedule",
+                } \
                 or expected_event is not None \
                 and run.get("event") != expected_event \
                 or type(run.get("run_attempt")) is not int \
@@ -4233,7 +4316,9 @@ class GitHubPipelineEndpoint:
         expected_event=None,
     ):
         if expected_event is not None \
-                and expected_event not in {"push", "workflow_dispatch"}:
+                and expected_event not in {
+                    "push", "workflow_dispatch", "schedule",
+                }:
             raise ValueError("github_pages_run_event")
         details = self._pages_workflow_info(merge_sha)
         if run_id is None:
@@ -4329,7 +4414,9 @@ class GitHubPipelineEndpoint:
             expected_event="workflow_dispatch",
         )
 
-    def _build_publication_manifest(self, merge_sha, build_date):
+    def _build_publication_manifest(
+        self, merge_sha, build_date, model_variables=None,
+    ):
         """Build the expected manifest from the exact fetched commit tree."""
         self._checked_sha(merge_sha, "github_publication_merge_sha")
         try:
@@ -4379,13 +4466,27 @@ class GitHubPipelineEndpoint:
                     timeout=60,
                     shell=False,
                 )
-                script = (
-                    "import build_site,sys;"
-                    "build_site.build(sys.argv[1],today_utc=sys.argv[2],"
-                    "strict_history=True)"
-                )
+                variables_file = Path(temporary) / "model-variables.json"
+                if model_variables is None:
+                    script = (
+                        "import build_site,sys;"
+                        "build_site.build(sys.argv[1],today_utc=sys.argv[2],"
+                        "strict_history=True)"
+                    )
+                    command = [sys.executable, "-c", script, str(output), build_date]
+                else:
+                    variables_file.write_bytes(canonical(model_variables))
+                    script = (
+                        "import build_site,json,sys;"
+                        "build_site.build(sys.argv[1],today_utc=sys.argv[2],"
+                        "strict_history=True,model_variables=json.load(open(sys.argv[3])))"
+                    )
+                    command = [
+                        sys.executable, "-c", script, str(output), build_date,
+                        str(variables_file),
+                    ]
                 subprocess.run(
-                    [sys.executable, "-c", script, str(output), build_date],
+                    command,
                     cwd=worktree,
                     check=True,
                     capture_output=True,
@@ -4635,8 +4736,62 @@ class GitHubPipelineEndpoint:
             batch_id, merge_sha, expected_event="workflow_dispatch",
         )
 
+    def verify_owner_scheduled_publication(self, row, runtime, control):
+        """Rebuild approval and authenticate exact scheduled Pages/Health runs."""
+        batch_id = row.get("batch_id") if isinstance(row, dict) else None
+        merge_sha = row.get("merge_sha") if isinstance(row, dict) else None
+        evidence = self._verify_historical_publication(
+            batch_id, merge_sha, expected_event="schedule",
+            expected_pages_run_id=runtime.get("pages_run_id"),
+            expected_pages_attempt=runtime.get("pages_run_attempt"),
+            expected_health_run_id=runtime.get("health_run_id"),
+            expected_health_attempt=runtime.get("health_run_attempt"),
+        )
+        if not isinstance(evidence, dict) or evidence.get("status"):
+            raise ValueError("github_publication_evidence_unavailable")
+        intent = row.get("publication_dispatch")
+        model = evidence.get("model_variables")
+        payload = {
+            "schema_version": 1,
+            "repository": REPOSITORY,
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": hashlib.sha256(canonical({
+                field: row.get(field)
+                for field in (
+                    "batch_id", "base", "head", "pr_number", "items",
+                    "record_digests", "file_digests", "expected_tree",
+                    "policy_identity", "control_epoch", "merge_sha",
+                )
+            })).hexdigest(),
+            "merge_sha": merge_sha,
+            "state_head": runtime["state_head"],
+            "master_sha": control["master_sha"],
+            "control_epoch": control["epoch"],
+            "dispatch_attempt": intent["attempt"],
+            "expected_manifest_sha256": intent["manifest_sha256"],
+            "pages_workflow_id": evidence["pages_workflow_id"],
+            "pages_run_id": evidence["run_id"],
+            "pages_run_attempt": evidence["run_attempt"],
+            "health_workflow_id": evidence["health_workflow_id"],
+            "health_run_id": evidence["health_run_id"],
+            "health_run_attempt": evidence["health_run_attempt"],
+            "artifact_id": evidence["artifact_id"],
+            "artifact_archive_sha256": evidence["artifact_sha256"],
+            "manifest_sha256": evidence["manifest_sha256"],
+            "build_date": evidence["build_date"],
+            "model_variables": model,
+        }
+        return {
+            "approval_payload": payload,
+            "approval_digest": knowledge_state.publication_approval_digest(payload),
+            "publication_evidence": evidence,
+        }
+
     def _verify_historical_publication(
         self, batch_id, merge_sha, *, expected_event,
+        expected_pages_run_id=None, expected_pages_attempt=None,
+        expected_health_run_id=None, expected_health_attempt=None,
     ):
         self._publication_row(batch_id, merge_sha)
         master = self.current_ref("master")
@@ -4644,7 +4799,9 @@ class GitHubPipelineEndpoint:
         for path in (".github/workflows/pages.yml",
                      ".github/workflows/portal-health.yml", "check_portal.py"):
             blobs = []
-            for ref in (merge_sha, master):
+            refs = (merge_sha,) if expected_event == "schedule" \
+                else (merge_sha, master)
+            for ref in refs:
                 value = self._request(
                     "GET", f"repos/{REPOSITORY}/contents/{path}?ref={ref}",
                 )
@@ -4654,11 +4811,14 @@ class GitHubPipelineEndpoint:
                 blobs.append(self._checked_sha(
                     value.get("sha"), "github_publication_verifier_blob",
                 ))
-            if blobs[0] != blobs[1]:
+            if len(blobs) == 2 and blobs[0] != blobs[1]:
                 raise ValueError("github_publication_verifier_changed")
-        pages_workflow = None
+        pages_workflow = (
+            self._pages_workflow_info(merge_sha)
+            if expected_event in {"workflow_dispatch", "schedule"}
+            else None
+        )
         if expected_event == "workflow_dispatch":
-            pages_workflow = self._pages_workflow_info(merge_sha)
             pages_runs = self._pages_workflow_runs(
                 pages_workflow["workflow_id"], merge_sha,
                 event=expected_event,
@@ -4670,6 +4830,12 @@ class GitHubPipelineEndpoint:
                 merge_sha,
                 run_id=selected["id"],
                 expected_attempt=selected["run_attempt"],
+                expected_event=expected_event,
+            )
+        elif expected_pages_run_id is not None:
+            pages = self._pages_run_status(
+                merge_sha, run_id=expected_pages_run_id,
+                expected_attempt=expected_pages_attempt,
                 expected_event=expected_event,
             )
         else:
@@ -4799,6 +4965,95 @@ class GitHubPipelineEndpoint:
                     or not isinstance(entry.get("sha256"), str) \
                     or not knowledge_state.SHA256_RE.fullmatch(entry["sha256"]):
                 raise ValueError("github_manifest_export_digest")
+        if expected_event == "schedule":
+            expected_manifest_bytes = self._build_publication_manifest(
+                merge_sha, build_date,
+            )
+            if hashlib.sha256(expected_manifest_bytes).hexdigest() \
+                    != self._publication_row(batch_id, merge_sha)[
+                        "publication_dispatch"
+                    ]["manifest_sha256"]:
+                raise ValueError("github_publication_expected_manifest")
+            expected_manifest = json.loads(
+                expected_manifest_bytes.decode("utf-8"),
+                object_pairs_hook=_strict_object,
+            )
+            model_entry = manifest["files"].get(
+                "api/v1/model-variables.json",
+            )
+            if not isinstance(model_entry, dict):
+                raise ValueError("github_publication_model_variables")
+            variable_names = {
+                "GEMINI_ALTERNATE_MODEL", "GEMINI_ANALYZE_MODEL",
+                "GEMINI_CLASSIFY_MODEL", "GEMINI_COMPLEX_MODEL",
+                "GROQ_MODEL", "NVIDIA_FALLBACK_MODEL",
+                "NVIDIA_PRIMARY_MODEL", "OPENROUTER_MODEL",
+            }
+            jobs_page = self.get_attempt_jobs(run_id, attempt)
+            build_jobs = [
+                job for job in jobs_page["jobs"]
+                if job.get("name") == "build"
+            ]
+            if len(build_jobs) != 1 \
+                    or build_jobs[0].get("status") != "completed" \
+                    or build_jobs[0].get("conclusion") != "success":
+                raise ValueError("github_publication_model_variables")
+            build_steps = build_jobs[0].get("steps")
+            if not isinstance(build_steps, list) or len([
+                step for step in build_steps
+                if isinstance(step, dict) and step.get("name") == "Build site"
+                and step.get("status") == "completed"
+                and step.get("conclusion") == "success"
+            ]) != 1:
+                raise ValueError("github_publication_model_variables")
+            build_log = self._read_job_log(build_jobs[0]["id"])
+            if not isinstance(build_log, str) \
+                    or len(build_log.encode("utf-8")) > 1024 * 1024:
+                raise ValueError("github_publication_model_variables")
+            build_log = "\n".join(
+                self._strip_log_timestamp(line)
+                for line in build_log.splitlines()
+            )
+            values = {}
+            for variable_name in variable_names:
+                matches = re.findall(
+                    rf"(?m)^\s+PAGES_MODEL_{re.escape(variable_name)}: ([^\r\n]+)$",
+                    build_log,
+                )
+                if len(matches) != 1:
+                    raise ValueError("github_publication_model_variables")
+                values[variable_name] = matches[0]
+            model_document = {"schema_version": 1, "variables": values}
+            model_raw = canonical(model_document) + b"\n"
+            if len(model_raw) != model_entry["bytes"] \
+                    or hashlib.sha256(model_raw).hexdigest() \
+                    != model_entry["sha256"]:
+                raise ValueError("github_publication_model_variables")
+            if any(not isinstance(value, str) or not value for value in values.values()):
+                raise ValueError("github_publication_model_variables")
+            differences = sorted(
+                path for path in set(expected_manifest["files"]) | set(manifest["files"])
+                if expected_manifest["files"].get(path) != manifest["files"].get(path)
+            )
+            if differences != ["api/v1/model-variables.json"]:
+                raise ValueError("github_publication_manifest_difference")
+            rebuilt = self._build_publication_manifest(
+                merge_sha, build_date, values,
+            )
+            if rebuilt != raw:
+                raise ValueError("github_publication_model_variables")
+            model_variables = {
+                "expected_sha256": expected_manifest["files"][
+                    "api/v1/model-variables.json"
+                ]["sha256"],
+                "published_sha256": model_entry["sha256"],
+                "difference_paths": differences,
+                "values_sha256": hashlib.sha256(
+                    canonical(values),
+                ).hexdigest(),
+            }
+        else:
+            model_variables = None
 
         # Bind the successful health job to this exact upstream run, attempt
         # and artifact digest, not just to a workflow name or successful run.
@@ -4826,9 +5081,15 @@ class GitHubPipelineEndpoint:
             if not isinstance(summary, dict) or summary.get("conclusion") != "success":
                 continue
             health_id = summary.get("id")
+            if expected_health_run_id is not None \
+                    and health_id != expected_health_run_id:
+                continue
             self._positive_id(health_id, "github_health_run_id")
             summary_attempt = summary.get("run_attempt")
             self._positive_id(summary_attempt, "github_health_attempt")
+            if expected_health_attempt is not None \
+                    and summary_attempt != expected_health_attempt:
+                continue
             health = self.get_run(health_id)
             if not isinstance(health, dict):
                 continue
@@ -4916,6 +5177,21 @@ class GitHubPipelineEndpoint:
                 "artifact_sha256": hashlib.sha256(archive).hexdigest(),
                 "pages_workflow_id": pages_workflow["workflow_id"],
                 "health_workflow_id": workflow_id,
+            })
+        elif expected_event == "schedule":
+            health_id, health_attempt = verified_health[0]
+            result.update({
+                "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+                "expected_manifest_sha256": self._publication_row(
+                    batch_id, merge_sha,
+                )["publication_dispatch"]["manifest_sha256"],
+                "health_run_id": health_id,
+                "health_run_attempt": health_attempt,
+                "artifact_id": artifact_id,
+                "artifact_sha256": hashlib.sha256(archive).hexdigest(),
+                "pages_workflow_id": pages_workflow["workflow_id"],
+                "health_workflow_id": workflow_id,
+                "model_variables": model_variables,
             })
         return result
 
@@ -5411,7 +5687,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--stage",
-        choices=("maintenance", "curate", "reconcile-operational", "recover-semantic"),
+        choices=(
+            "maintenance", "curate", "reconcile-operational",
+            "recover-semantic", "reconcile-publication",
+            "preview-publication-approval",
+        ),
         required=True,
     )
     args = parser.parse_args(argv)
@@ -5423,6 +5703,56 @@ def main(argv=None):
         )
         print(json.dumps(result, sort_keys=True))
         return 0 if result["status"] in {"RECONCILED", "ALREADY_RECONCILED"} else 1
+    if args.stage == "reconcile-publication":
+        endpoint = GitHubPipelineEndpoint(env=dict(os.environ))
+        endpoint.stage = args.stage
+        store = knowledge_state.GitStateBackend(endpoint)
+        endpoint.store = store
+        result = knowledge_pipeline.reconcile_publication(
+            endpoint, store,
+            endpoint.env.get("KNOWLEDGE_PUBLICATION_APPROVAL_SHA256"),
+        )
+        print(json.dumps(result, sort_keys=True))
+        return 0 if result.get("status") == "PUBLISHED" else 1
+    if args.stage == "preview-publication-approval":
+        endpoint = GitHubPipelineEndpoint(env=dict(os.environ))
+        store = knowledge_state.GitStateBackend(endpoint)
+        endpoint.store = store
+        batch_id = endpoint.env.get("KNOWLEDGE_PUBLICATION_BATCH_ID")
+        state_head, state = store.load()
+        row = state.get("batches", {}).get(batch_id)
+        if not isinstance(row, dict) or row.get("status") != "MERGED":
+            print(json.dumps({"status": "DENIED"}, sort_keys=True))
+            return 1
+        try:
+            control = knowledge_pipeline.load_live_control(endpoint)
+            ids = {}
+            for field, name in (
+                ("pages_run_id", "KNOWLEDGE_PUBLICATION_PAGES_RUN_ID"),
+                ("pages_run_attempt", "KNOWLEDGE_PUBLICATION_PAGES_RUN_ATTEMPT"),
+                ("health_run_id", "KNOWLEDGE_PUBLICATION_HEALTH_RUN_ID"),
+                ("health_run_attempt", "KNOWLEDGE_PUBLICATION_HEALTH_RUN_ATTEMPT"),
+            ):
+                value = endpoint.env.get(name)
+                if not isinstance(value, str) or not re.fullmatch(
+                    r"[1-9][0-9]*", value,
+                ):
+                    raise ValueError("publication_run_input")
+                ids[field] = int(value)
+            runtime = {"state_head": state_head, **ids}
+            proof = endpoint.verify_owner_scheduled_publication(
+                row, runtime, control,
+            )
+            print(json.dumps({
+                "status": "PREVIEW",
+                "approval_payload": proof["approval_payload"],
+                "approval_digest": proof["approval_digest"],
+                "publication_evidence": proof["publication_evidence"],
+            }, sort_keys=True))
+            return 0
+        except Exception:
+            print(json.dumps({"status": "DENIED"}, sort_keys=True))
+            return 1
     mode = os.environ.get("KNOWLEDGE_PIPELINE_MODE", "manual")
     if mode not in {"assisted", "autonomous"}:
         print(json.dumps({"status": "DISABLED"}, sort_keys=True))

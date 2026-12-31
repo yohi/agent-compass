@@ -776,6 +776,81 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def test_publication_reconciliation_rejects_approval_digest_mismatch(self):
+        batch_id = "a" * 64
+        row = {
+            "batch_id": batch_id, "status": "MERGED",
+            "merge_sha": "b" * 40, "control_epoch": 4,
+            "publication_manifest_sha256": "c" * 64,
+            "publication_dispatch": {
+                "merge_sha": "b" * 40, "manifest_sha256": "c" * 64,
+                "build_date": "2026-12-30", "attempt": 2, "run_id": None,
+            },
+            "items": [],
+        }
+        state = empty_state()
+        state["batches"][batch_id] = row
+        store = InMemoryStore(state)
+        state_head, _ = store.load()
+        control = control_snapshot("pipeline", "autonomous", 4)
+        control["commit_sha"] = "d" * 40
+        runtime = {
+            "repository": REPOSITORY, "ref": MASTER,
+            "event": "workflow_dispatch", "actor": "yohi",
+            "triggering_actor": "yohi",
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "master_sha": "d" * 40, "control_epoch": 4,
+            "run_id": 99, "run_attempt": 1, "workflow_id": 100,
+            "owner_id": 5344985, "owner_verified": True,
+            "mode": "publication_reconciliation",
+            "approval_digest": "e" * 64, "batch_id": batch_id,
+            "merge_sha": row["merge_sha"],
+            "expected_dispatch_attempt": 2, "state_head": state_head,
+        }
+        endpoint = Mock()
+        endpoint.read_master_control.return_value = control
+        endpoint.publication_reconciliation_runtime.return_value = runtime
+        identity_sha = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        payload = {
+            "schema_version": 1, "repository": REPOSITORY,
+            "operation": "reconcile-publication", "batch_id": batch_id,
+            "batch_identity_sha256": identity_sha, "merge_sha": row["merge_sha"],
+            "state_head": "e" * 40, "master_sha": "d" * 40,
+            "control_epoch": 4, "dispatch_attempt": 2,
+            "expected_manifest_sha256": "c" * 64,
+            "pages_workflow_id": 431989275, "pages_run_id": 52734520691,
+            "pages_run_attempt": 1, "health_workflow_id": 432380094,
+            "health_run_id": 52734798721, "health_run_attempt": 1,
+            "artifact_id": 18233832384, "artifact_archive_sha256": "f" * 64,
+            "manifest_sha256": "1" * 64, "build_date": "2026-12-30",
+            "model_variables": {
+                "expected_sha256": "2" * 64,
+                "published_sha256": "3" * 64,
+                "difference_paths": ["api/v1/model-variables.json"],
+                "values_sha256": "4" * 64,
+            },
+        }
+        endpoint.verify_owner_scheduled_publication.return_value = {
+            "approval_payload": payload,
+            "approval_digest": knowledge_state.publication_approval_digest(payload),
+            "publication_evidence": {},
+        }
+
+        result = knowledge_pipeline.reconcile_publication(
+            endpoint, store, "5" * 64,
+        )
+
+        self.assertEqual(result["status"], "HOLD")
+        endpoint.verify_owner_scheduled_publication.assert_called_once()
+        self.assertEqual(store.load()[1]["batches"][batch_id], row)
+
     def _baseline_revalidation_selection(self, sources, today, limit=10):
         urgent = sorted(
             (
