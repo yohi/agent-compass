@@ -3104,6 +3104,32 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
                 )
             )
         )
+    suspended_work_ids = set(suspended_context_candidates)
+    if stage == "curate":
+        for candidate in work:
+            if candidate.get("operation_kind") != "SEMANTIC":
+                continue
+            required_source_ids = {candidate.get("source_id")} | {
+                item.get("source_id")
+                for item in candidate.get("evidence", [])
+                if isinstance(item, dict)
+            }
+            if required_source_ids.intersection(suspended_source_ids):
+                suspended_work_ids.add(candidate.get("candidate_id"))
+        suspended_work_ids.discard(None)
+        if suspended_work_ids:
+            result["candidate_context_holds"] = [
+                {"candidate_id": ident, "reason": "source_suspended"}
+                for ident in sorted(suspended_work_ids)
+            ]
+    if suspended_work_ids:
+        result["held_candidate_ids"] = sorted(
+            set(result["held_candidate_ids"]) | suspended_work_ids,
+        )
+        work = [
+            candidate for candidate in work
+            if candidate.get("candidate_id") not in suspended_work_ids
+        ]
     suspended_maintenance_ids = {
         candidate["candidate_id"] for candidate in work
         if isinstance(candidate.get("candidate_id"), str)

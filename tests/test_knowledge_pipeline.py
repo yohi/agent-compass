@@ -3889,6 +3889,52 @@ class KnowledgePipelineTests(unittest.TestCase):
             "reason": "candidate_context_unavailable",
         }])
 
+    def test_suspended_candidate_source_holds_without_invoking_curator_in_each_stage(self):
+        for stage in ("all", "curate"):
+            with self.subTest(stage=stage):
+                candidate = make_candidate()
+                candidate["state"] = "VALIDATED"
+                candidate_context = make_context(candidate)
+                endpoint = PipelineEndpoint()
+                endpoint.snapshot["context"].update(copy.deepcopy(candidate_context))
+                endpoint.snapshot["context"]["sources"][candidate["source_id"]][
+                    "monitoring"
+                ] = {
+                    "status": "suspended",
+                    "reason": "fixture suspension",
+                    "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+                }
+                endpoint.snapshot["context"]["candidate_contexts"] = {
+                    candidate["candidate_id"]: copy.deepcopy(candidate_context),
+                }
+                store = CountingStore()
+                head, state = store.load()
+                state["candidates"][candidate["candidate_id"]] = candidate
+                store.commit(head, state)
+                curator_calls = []
+
+                result = knowledge_pipeline.run(
+                    "assisted",
+                    store,
+                    {
+                        "curate": lambda *args: curator_calls.append(
+                            args[0]["candidate_id"],
+                        ),
+                    },
+                    endpoint,
+                    Clock(),
+                    stage=stage,
+                )
+
+                self.assertEqual(curator_calls, [])
+                self.assertIn(candidate["candidate_id"], result["held_candidate_ids"])
+                self.assertNotIn(candidate["candidate_id"], result["ready_candidate_ids"])
+                _, final_state = store.load()
+                self.assertEqual(
+                    final_state["candidates"][candidate["candidate_id"]]["state"],
+                    "VALIDATED",
+                )
+
     def test_saved_extractor_candidate_rebuilds_context_when_extractor_disabled(self):
         candidate = make_candidate()
         candidate["state"] = "EXTRACTED"
