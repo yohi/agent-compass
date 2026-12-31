@@ -774,7 +774,8 @@ def validate_state(state: dict) -> KnowledgeState:
                 "batch_publication_dispatch_date",
             )
             _require(
-                type(marker["attempt"]) is int and marker["attempt"] > 0,
+                type(marker["attempt"]) is int
+                and 1 <= marker["attempt"] <= 2,
                 "batch_publication_dispatch_attempt",
             )
             _require(
@@ -805,25 +806,48 @@ def validate_state(state: dict) -> KnowledgeState:
             )
         if "publication_evidence" in value:
             evidence = value["publication_evidence"]
-            evidence_fields = {
+            owner_evidence_fields = {
                 "kind", "manifest_sha256", "build_date", "run_id",
                 "run_attempt", "health_run_id", "health_run_attempt",
                 "artifact_id", "artifact_sha256", "pages_workflow_id",
                 "health_workflow_id",
             }
+            trusted_evidence_fields = owner_evidence_fields | {
+                "dispatch_merge_sha", "dispatch_manifest_sha256",
+                "dispatch_attempt",
+            }
+            kind = evidence.get("kind") if isinstance(evidence, dict) else None
+            evidence_fields = (
+                owner_evidence_fields if kind == "OWNER_MANUAL_PAGES"
+                else trusted_evidence_fields
+                if kind == "TRUSTED_PAGES_DISPATCH" else set()
+            )
             _require(
                 value.get("status") == "PUBLISHED"
                 and "publication_dispatch" not in value
                 and isinstance(evidence, dict)
                 and set(evidence) == evidence_fields
-                and evidence.get("kind") == "OWNER_MANUAL_PAGES"
                 and evidence.get("manifest_sha256")
                 == value.get("publication_manifest_sha256")
                 and evidence.get("build_date")
                 == value.get("published_build_date")
                 and evidence.get("run_id") == value.get("published_run_id")
                 and evidence.get("run_attempt")
-                == value.get("published_run_attempt"),
+                == value.get("published_run_attempt")
+                and (
+                    kind == "OWNER_MANUAL_PAGES"
+                    or kind == "TRUSTED_PAGES_DISPATCH"
+                    and evidence.get("dispatch_merge_sha")
+                    == value.get("merge_sha")
+                    and isinstance(
+                        evidence.get("dispatch_manifest_sha256"), str,
+                    )
+                    and SHA256_RE.fullmatch(
+                        evidence["dispatch_manifest_sha256"],
+                    ) is not None
+                    and type(evidence.get("dispatch_attempt")) is int
+                    and 1 <= evidence["dispatch_attempt"] <= 2
+                ),
                 "batch_publication_evidence_shape",
             )
             _valid_day(evidence["build_date"], "batch_publication_evidence_date")

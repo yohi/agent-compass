@@ -511,6 +511,7 @@ class KnowledgeStateTests(unittest.TestCase):
             ("manifest_sha256", "not-a-digest"),
             ("build_date", "2027-02-30"),
             ("attempt", 0),
+            ("attempt", 3),
             ("attempt", True),
             ("run_id", 0),
             ("run_id", False),
@@ -527,6 +528,47 @@ class KnowledgeStateTests(unittest.TestCase):
 
         for label, value, invalid in invalid_markers:
             with self.subTest(field=label, value=value), self.assertRaises(ValueError):
+                validate_state(invalid)
+
+    def test_trusted_dispatch_evidence_binds_settled_intent_and_attempt_cap(self):
+        batch_id = "b" * 64
+        state = empty_state()
+        state["batches"][batch_id] = {
+            "batch_id": batch_id,
+            "status": "PUBLISHED",
+            "merge_sha": "a" * 40,
+            "publication_manifest_sha256": "d" * 64,
+            "published_build_date": "2026-12-06",
+            "published_run_id": 91,
+            "published_run_attempt": 1,
+            "publication_evidence": {
+                "kind": "TRUSTED_PAGES_DISPATCH",
+                "manifest_sha256": "d" * 64,
+                "build_date": "2026-12-06",
+                "run_id": 91,
+                "run_attempt": 1,
+                "health_run_id": 92,
+                "health_run_attempt": 1,
+                "artifact_id": 93,
+                "artifact_sha256": "e" * 64,
+                "pages_workflow_id": 94,
+                "health_workflow_id": 95,
+                "dispatch_merge_sha": "a" * 40,
+                "dispatch_manifest_sha256": "c" * 64,
+                "dispatch_attempt": 2,
+            },
+        }
+        validate_state(state)
+
+        for field, value in (
+            ("dispatch_merge_sha", "f" * 40),
+            ("dispatch_manifest_sha256", "not-a-digest"),
+            ("dispatch_attempt", 3),
+            ("dispatch_attempt", True),
+        ):
+            invalid = copy.deepcopy(state)
+            invalid["batches"][batch_id]["publication_evidence"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                 validate_state(invalid)
 
     def test_published_build_date_is_validated_and_legacy_rows_remain_readable(self):
