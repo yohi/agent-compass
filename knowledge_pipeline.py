@@ -1404,10 +1404,21 @@ def reconcile_publication(endpoint, store, approval_digest):
         if row.get("status") == "PUBLISHED":
             evidence = row.get("publication_evidence")
             approval = evidence.get("approval") if isinstance(evidence, dict) else None
+            submitted_evidence_matches = isinstance(evidence, dict) and all(
+                type(runtime.get(runtime_field)) is int
+                and runtime.get(runtime_field) == evidence.get(evidence_field)
+                for runtime_field, evidence_field in (
+                    ("pages_run_id", "run_id"),
+                    ("pages_run_attempt", "run_attempt"),
+                    ("health_run_id", "health_run_id"),
+                    ("health_run_attempt", "health_run_attempt"),
+                )
+            )
             if isinstance(approval, dict) \
                     and approval.get("digest") == approval_digest \
                     and evidence.get("kind") \
-                    == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+                    == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION" \
+                    and submitted_evidence_matches:
                 return {
                     "status": "PUBLISHED", "batch_id": batch_id,
                     "manifest_sha256": evidence["manifest_sha256"],

@@ -194,6 +194,35 @@ class KnowledgeStateTests(unittest.TestCase):
         ):
             validate_state(invalid)
 
+        mutations = (
+            ("publication_dispatch_history", None),
+            ("publication_dispatch_history.manifest_sha256", "e" * 64),
+            ("publication_dispatch_history.build_date", "2026-12-29"),
+            ("published_manifest_sha256", None),
+            ("publication_evidence", None),
+        )
+        for field, replacement in mutations:
+            with self.subTest(field=field):
+                corrupted = copy.deepcopy(state)
+                target = corrupted["batches"][batch_id]
+                if "." in field:
+                    outer, inner = field.split(".")
+                    target[outer][inner] = replacement
+                elif replacement is None:
+                    target.pop(field)
+                else:
+                    target[field] = replacement
+                with self.assertRaises(ValueError):
+                    validate_state(corrupted)
+
+        mixed_manual = copy.deepcopy(state)
+        mixed_evidence = mixed_manual["batches"][batch_id]["publication_evidence"]
+        mixed_evidence["kind"] = "OWNER_MANUAL_PAGES"
+        for field in ("expected_manifest_sha256", "model_variables", "approval"):
+            mixed_evidence.pop(field)
+        with self.assertRaises(ValueError):
+            validate_state(mixed_manual)
+
     def setUp(self):
         self.now = datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc)
         self.state = empty_state()

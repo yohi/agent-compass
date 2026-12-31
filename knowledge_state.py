@@ -853,6 +853,27 @@ def validate_state(state: dict) -> KnowledgeState:
                 or type(marker["run_id"]) is int and marker["run_id"] > 0,
                 "batch_publication_dispatch_run",
             )
+        scheduled_markers = {
+            "publication_dispatch_history", "published_manifest_sha256",
+        }
+        evidence_value = value.get("publication_evidence")
+        if isinstance(evidence_value, dict) \
+                and evidence_value.get("kind") \
+                == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+            scheduled_markers.add("publication_evidence")
+        if scheduled_markers & set(value):
+            _require(
+                {
+                    "publication_dispatch_history",
+                    "published_manifest_sha256",
+                    "publication_evidence",
+                    "published_build_date",
+                    "published_run_id",
+                    "published_run_attempt",
+                    "publication_manifest_sha256",
+                } <= set(value),
+                "batch_scheduled_publication_fields",
+            )
         if "publication_dispatch_history" in value:
             marker = value["publication_dispatch_history"]
             _require(
@@ -926,6 +947,12 @@ def validate_state(state: dict) -> KnowledgeState:
                 and evidence.get("manifest_sha256")
                 == value.get("published_manifest_sha256")
                 and "publication_dispatch_history" in value
+                and value["publication_dispatch_history"].get(
+                    "manifest_sha256",
+                ) == evidence.get("expected_manifest_sha256")
+                and value["publication_dispatch_history"].get(
+                    "build_date",
+                ) == evidence.get("build_date")
             )
             _require(
                 value.get("status") == "PUBLISHED"

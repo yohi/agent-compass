@@ -4232,12 +4232,13 @@ class GitHubPipelineEndpoint:
 
         matching = []
         seen_ids = set()
+        accepted_events = (
+            {"push", "workflow_dispatch"} if event is None else {event}
+        )
         for run in runs:
             if event is not None and run.get("event") != event:
                 raise ValueError("github_pages_run_event")
-            if run.get("event") not in {
-                "push", "workflow_dispatch", "schedule",
-            }:
+            if run.get("event") not in accepted_events:
                 continue
             run_id = run.get("id")
             attempt = run.get("run_attempt")
@@ -4293,6 +4294,7 @@ class GitHubPipelineEndpoint:
                 or run.get("event") not in {
                     "push", "workflow_dispatch", "schedule",
                 } \
+                or expected_event is None and run.get("event") == "schedule" \
                 or expected_event is not None \
                 and run.get("event") != expected_event \
                 or type(run.get("run_attempt")) is not int \

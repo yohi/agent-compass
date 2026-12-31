@@ -776,6 +776,307 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 
 class KnowledgePipelineTests(unittest.TestCase):
+    def test_owner_publication_settlement_moves_intent_and_preserves_other_state(self):
+        batch_id = "a" * 64
+        row = {
+            "batch_id": batch_id,
+            "status": "MERGED",
+            "merge_sha": "b" * 40,
+            "control_epoch": 4,
+            "publication_manifest_sha256": "c" * 64,
+            "publication_dispatch": {
+                "merge_sha": "b" * 40,
+                "manifest_sha256": "c" * 64,
+                "build_date": "2026-12-30",
+                "attempt": 2,
+                "run_id": None,
+            },
+            "items": [],
+        }
+        other_batch = {"batch_id": "9" * 64, "status": "EXHAUSTED"}
+        state = empty_state()
+        state["batches"][batch_id] = row
+        state["batches"][other_batch["batch_id"]] = other_batch
+        store = InMemoryStore(state)
+        store._head = "e" * 40
+        state_head, initial_state = store.load()
+        control = control_snapshot("pipeline", "autonomous", 4)
+        control["commit_sha"] = "d" * 40
+        variables = {
+            "expected_sha256": "2" * 64,
+            "published_sha256": "3" * 64,
+            "difference_paths": ["api/v1/model-variables.json"],
+            "values_sha256": "4" * 64,
+        }
+        identity_sha = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        payload = {
+            "schema_version": 1,
+            "repository": REPOSITORY,
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": identity_sha,
+            "merge_sha": row["merge_sha"],
+            "state_head": state_head,
+            "master_sha": "d" * 40,
+            "control_epoch": 4,
+            "dispatch_attempt": 2,
+            "expected_manifest_sha256": "c" * 64,
+            "pages_workflow_id": 431989275,
+            "pages_run_id": 701,
+            "pages_run_attempt": 1,
+            "health_workflow_id": 432380094,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+            "artifact_id": 703,
+            "artifact_archive_sha256": "4" * 64,
+            "manifest_sha256": "d" * 64,
+            "build_date": "2026-12-30",
+            "model_variables": variables,
+        }
+        approval_digest = knowledge_state.publication_approval_digest(payload)
+        evidence = {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": "d" * 64,
+            "expected_manifest_sha256": "c" * 64,
+            "build_date": "2026-12-30",
+            "run_id": 701,
+            "run_attempt": 1,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+            "artifact_id": 703,
+            "artifact_sha256": "4" * 64,
+            "pages_workflow_id": 431989275,
+            "health_workflow_id": 432380094,
+            "model_variables": variables,
+        }
+        runtime = {
+            "repository": REPOSITORY,
+            "ref": MASTER,
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "master_sha": "d" * 40,
+            "control_epoch": 4,
+            "run_id": 99,
+            "run_attempt": 1,
+            "workflow_id": 100,
+            "owner_id": 5344985,
+            "owner_verified": True,
+            "mode": "publication_reconciliation",
+            "approval_digest": approval_digest,
+            "batch_id": batch_id,
+            "merge_sha": row["merge_sha"],
+            "expected_dispatch_attempt": 2,
+            "state_head": state_head,
+            "pages_run_id": 701,
+            "pages_run_attempt": 1,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+        }
+        endpoint = Mock()
+        endpoint.read_master_control.return_value = control
+        endpoint.publication_reconciliation_runtime.return_value = runtime
+        endpoint.publication_writers_absent.return_value = True
+        endpoint.verify_owner_scheduled_publication.return_value = {
+            "approval_payload": payload,
+            "approval_digest": approval_digest,
+            "publication_evidence": evidence,
+        }
+        quota_before = copy.deepcopy(initial_state["budgets"])
+        reservations_before = copy.deepcopy(initial_state["attempts"])
+
+        result = knowledge_pipeline.reconcile_publication(
+            endpoint, store, approval_digest,
+        )
+
+        self.assertEqual(result, {
+            "status": "PUBLISHED",
+            "batch_id": batch_id,
+            "manifest_sha256": "d" * 64,
+        })
+        new_head, updated = store.load()
+        self.assertNotEqual(new_head, state_head)
+        settled = updated["batches"][batch_id]
+        self.assertEqual(settled["status"], "PUBLISHED")
+        self.assertNotIn("publication_dispatch", settled)
+        self.assertEqual(settled["publication_dispatch_history"], row["publication_dispatch"])
+        self.assertEqual(settled["published_manifest_sha256"], "d" * 64)
+        self.assertEqual(settled["publication_evidence"]["manifest_sha256"], "d" * 64)
+        self.assertEqual(updated["batches"][other_batch["batch_id"]], other_batch)
+        self.assertEqual(updated["budgets"], quota_before)
+        self.assertEqual(updated["attempts"], reservations_before)
+        knowledge_state.validate_state(updated)
+
+    def test_published_owner_reconciliation_requires_exact_saved_run_ids(self):
+        batch_id = "a" * 64
+        row = {
+            "batch_id": batch_id,
+            "status": "PUBLISHED",
+            "merge_sha": "b" * 40,
+            "control_epoch": 4,
+            "publication_manifest_sha256": "c" * 64,
+            "published_manifest_sha256": "d" * 64,
+            "published_build_date": "2026-12-30",
+            "published_run_id": 701,
+            "published_run_attempt": 1,
+            "publication_dispatch_history": {
+                "merge_sha": "b" * 40,
+                "manifest_sha256": "c" * 64,
+                "build_date": "2026-12-30",
+                "attempt": 2,
+                "run_id": None,
+            },
+        }
+        variables = {
+            "expected_sha256": "1" * 64,
+            "published_sha256": "2" * 64,
+            "difference_paths": ["api/v1/model-variables.json"],
+            "values_sha256": "3" * 64,
+        }
+        identity_sha = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        payload = {
+            "schema_version": 1,
+            "repository": REPOSITORY,
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": identity_sha,
+            "merge_sha": row["merge_sha"],
+            "state_head": "e" * 40,
+            "master_sha": "f" * 40,
+            "control_epoch": 4,
+            "dispatch_attempt": 2,
+            "expected_manifest_sha256": "c" * 64,
+            "pages_workflow_id": 431989275,
+            "pages_run_id": 701,
+            "pages_run_attempt": 1,
+            "health_workflow_id": 432380094,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+            "artifact_id": 703,
+            "artifact_archive_sha256": "4" * 64,
+            "manifest_sha256": "d" * 64,
+            "build_date": "2026-12-30",
+            "model_variables": variables,
+        }
+        approval_digest = knowledge_state.publication_approval_digest(payload)
+        row["publication_evidence"] = {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": "d" * 64,
+            "expected_manifest_sha256": "c" * 64,
+            "build_date": "2026-12-30",
+            "run_id": 701,
+            "run_attempt": 1,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+            "artifact_id": 703,
+            "artifact_sha256": "4" * 64,
+            "pages_workflow_id": 431989275,
+            "health_workflow_id": 432380094,
+            "model_variables": variables,
+            "approval": {
+                "digest": approval_digest,
+                "payload": payload,
+                "owner_id": 5344985,
+                "run_id": 99,
+                "run_attempt": 1,
+                "workflow_id": 100,
+            },
+        }
+        state = empty_state()
+        state["batches"][batch_id] = row
+        store = InMemoryStore(state)
+        initial_head, initial_state = store.load()
+        control = control_snapshot("pipeline", "autonomous", 4)
+        control["commit_sha"] = "f" * 40
+        runtime = {
+            "repository": REPOSITORY,
+            "ref": MASTER,
+            "event": "workflow_dispatch",
+            "actor": "yohi",
+            "triggering_actor": "yohi",
+            "workflow_path": ".github/workflows/knowledge-pipeline.yml",
+            "master_sha": "f" * 40,
+            "control_epoch": 4,
+            "run_id": 99,
+            "run_attempt": 1,
+            "workflow_id": 100,
+            "owner_id": 5344985,
+            "owner_verified": True,
+            "mode": "publication_reconciliation",
+            "approval_digest": approval_digest,
+            "batch_id": batch_id,
+            "merge_sha": row["merge_sha"],
+            "expected_dispatch_attempt": 2,
+            "state_head": initial_head,
+            "pages_run_id": 799,
+            "pages_run_attempt": 1,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+        }
+        endpoint = Mock()
+        endpoint.read_master_control.return_value = control
+        endpoint.publication_reconciliation_runtime.return_value = runtime
+
+        rejected = knowledge_pipeline.reconcile_publication(
+            endpoint, store, approval_digest,
+        )
+
+        self.assertEqual(rejected, {"status": "HOLD"})
+        self.assertEqual(store.load(), (initial_head, initial_state))
+        endpoint.verify_owner_scheduled_publication.assert_not_called()
+
+        for field, wrong_value in (
+            ("pages_run_id", 799),
+            ("pages_run_attempt", 2),
+            ("health_run_id", 799),
+            ("health_run_attempt", 2),
+        ):
+            runtime.update({
+                "pages_run_id": 701,
+                "pages_run_attempt": 1,
+                "health_run_id": 702,
+                "health_run_attempt": 3,
+            })
+            runtime[field] = wrong_value
+            rejected = knowledge_pipeline.reconcile_publication(
+                endpoint, store, approval_digest,
+            )
+            self.assertEqual(rejected, {"status": "HOLD"}, field)
+            self.assertEqual(store.load(), (initial_head, initial_state), field)
+        runtime.update({
+            "pages_run_id": 701,
+            "pages_run_attempt": 1,
+            "health_run_id": 702,
+            "health_run_attempt": 3,
+        })
+        accepted = knowledge_pipeline.reconcile_publication(
+            endpoint, store, approval_digest,
+        )
+
+        self.assertEqual(accepted, {
+            "status": "PUBLISHED",
+            "batch_id": batch_id,
+            "manifest_sha256": "d" * 64,
+            "idempotent": True,
+        })
+        self.assertEqual(store.load(), (initial_head, initial_state))
+        endpoint.verify_owner_scheduled_publication.assert_not_called()
+
     def test_publication_reconciliation_rejects_approval_digest_mismatch(self):
         batch_id = "a" * 64
         row = {
