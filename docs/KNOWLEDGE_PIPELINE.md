@@ -186,6 +186,12 @@ batches, live writer state and possible old/new schedule overlap before
 merging; do not replay work or reset quota to compensate for a schedule
 change. CI and publication may still require a later scheduled run.
 
+CircleCI scheduler admission validates the trusted GitHub Run `created_at`
+against the exact UTC slot and its 30-minute dispatch window, then permits
+first maintenance admission only until the next daily slot begins. Job start
+time does not invalidate a Run accepted in its own slot; the existing
+same-Run, same-attempt maintenance-to-curate handoff remains required.
+
 ### Manual legacy recovery order
 
 Removing the legacy schedules does not change the Knowledge Pipeline schedule

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -117,18 +117,67 @@ class KnowledgeCutoverTests(unittest.TestCase):
     def test_scheduler_slot_must_match_exact_utc_window(self):
         slot = "circleci-20261224-1847z"
         self.assertTrue(knowledge_pipeline.scheduler_slot_is_current(
-            slot, datetime(2026, 12, 24, 19, 16, tzinfo=timezone.utc),
+            slot, "2026-12-24T18:48:25Z",
+            datetime(2026, 12, 24, 19, 16, tzinfo=UTC),
         ))
-        for invalid_slot, now in (
-            (slot, datetime(2026, 12, 24, 19, 17, tzinfo=timezone.utc)),
-            (slot, datetime(2026, 12, 24, 18, 46, tzinfo=timezone.utc)),
-            ("circleci-20261223-1847z", datetime(2026, 12, 24, 18, 50, tzinfo=timezone.utc)),
-            ("circleci-20261324-1847z", datetime(2026, 12, 24, 18, 50, tzinfo=timezone.utc)),
+        for invalid_slot, created_at, now in (
+            (
+                slot, "2026-12-24T19:17:00Z",
+                datetime(2026, 12, 24, 23, 00, tzinfo=UTC),
+            ),
+            (
+                slot, "2026-12-24T18:46:59Z",
+                datetime(2026, 12, 24, 18, 50, tzinfo=UTC),
+            ),
+            (
+                "circleci-20261223-1847z", "2026-12-24T18:48:25Z",
+                datetime(2026, 12, 24, 18, 50, tzinfo=UTC),
+            ),
+            (
+                "circleci-20261324-1847z", "2026-12-24T18:48:25Z",
+                datetime(2026, 12, 24, 18, 50, tzinfo=UTC),
+            ),
         ):
-            with self.subTest(slot=invalid_slot, now=now):
+            with self.subTest(slot=invalid_slot, created_at=created_at, now=now):
                 self.assertFalse(knowledge_pipeline.scheduler_slot_is_current(
-                    invalid_slot, now,
+                    invalid_slot, created_at, now,
                 ))
+
+    def test_scheduler_admission_uses_run_creation_and_expires_at_next_slot(self):
+        slot = "circleci-20261230-1847z"
+        delayed_start = datetime(2026, 12, 30, 23, 39, 57, tzinfo=UTC)
+        created_at = "2026-12-30T18:48:25Z"
+
+        self.assertTrue(knowledge_pipeline.scheduler_slot_is_current(
+            slot, created_at, delayed_start,
+        ))
+
+        invalid_cases = (
+            (slot, "2026-12-30T18:46:59Z", delayed_start),
+            (slot, "2026-12-30T19:17:00Z", delayed_start),
+            (slot, "2026-12-30T18:48:25Z", datetime(
+                2026, 12, 31, 18, 47, tzinfo=UTC,
+            )),
+            (slot, "2026-12-30T18:48:25Z", datetime(
+                2026, 12, 30, 18, 48, 24, tzinfo=UTC,
+            )),
+            (slot, None, delayed_start),
+            (slot, "not-a-timestamp", delayed_start),
+            (slot, "2026-12-30T18:48:25", delayed_start),
+            (slot, "2026-12-30T18:48:26Z", datetime(
+                2026, 12, 30, 18, 48, 25, tzinfo=UTC,
+            )),
+            ("circleci-20261231-1847z", created_at, delayed_start),
+        )
+        for candidate_slot, candidate_created_at, now in invalid_cases:
+            with self.subTest(
+                slot=candidate_slot, created_at=candidate_created_at, now=now,
+            ):
+                self.assertFalse(
+                    knowledge_pipeline.scheduler_slot_is_current(
+                        candidate_slot, candidate_created_at, now,
+                    ),
+                )
 
     def test_scheduler_duplicate_gate_ignores_current_run_but_rejects_prior_slot(self):
         slot = "circleci-20261224-1847z"
