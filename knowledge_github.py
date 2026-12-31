@@ -2229,6 +2229,12 @@ class GitHubPipelineEndpoint:
                     ) is not False
                 ):
                     return {}
+                if not scheduler_slot_handoff_valid \
+                        and not knowledge_pipeline.scheduler_slot_is_current(
+                            scheduler_slot, run.get("created_at"),
+                            datetime.now(UTC),
+                        ):
+                    return {}
             result = {
                 "repository": repository,
                 "ref": ref,

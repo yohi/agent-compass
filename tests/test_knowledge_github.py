@@ -460,6 +460,57 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
                 "KNOWLEDGE_PIPELINE_SCHEDULER_ADMISSION=circleci-20261224-1847z|101|1\n",
             )
 
+        with tempfile.TemporaryDirectory() as directory:
+            github_env = Path(directory) / "github_env"
+            delayed = make_endpoint(
+                "maintenance", github_env=github_env,
+            )
+            timeline = []
+            delayed.get_attempt_jobs.side_effect = lambda *_args: (
+                timeline.append("jobs"),
+                {
+                    "jobs": [{
+                        "id": 303, "name": "curate", "status": "in_progress",
+                    }],
+                    "total_count": 1,
+                },
+            )[1]
+            delayed._scheduler_slot_has_prior_run.side_effect = (
+                lambda *_args: (timeline.append("history"), False)[1]
+            )
+
+            class FakeClock:
+                UTC = UTC
+
+            clock_times = iter((
+                datetime(2026, 12, 25, 18, 46, 59, tzinfo=UTC),
+                datetime(2026, 12, 25, 18, 47, 0, tzinfo=UTC),
+            ))
+            FakeClock.now = mock.Mock(
+                side_effect=lambda *_args, **_kwargs: (
+                    timeline.append("clock"), next(clock_times),
+                )[1],
+            )
+            with (
+                mock.patch.object(
+                    knowledge_github.knowledge_pipeline,
+                    "load_live_control", return_value=control,
+                ),
+                mock.patch.object(knowledge_github, "datetime", FakeClock),
+            ):
+                delayed_runtime = delayed.runtime_context(
+                    scheduler_stage="maintenance",
+                )
+
+            self.assertEqual(delayed_runtime, {})
+            self.assertEqual(FakeClock.now.call_count, 2)
+            self.assertEqual(timeline, ["clock", "jobs", "history", "clock"])
+            delayed.get_attempt_jobs.assert_called_once_with(101, 1)
+            delayed._scheduler_slot_has_prior_run.assert_called_once_with(
+                slot, 101,
+            )
+            self.assertFalse(github_env.exists())
+
         curate = make_endpoint(
             "curate", admission=f"{slot}|101|1",
         )
