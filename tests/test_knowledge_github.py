@@ -2273,6 +2273,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             runtime = endpoint.runtime_context()
 
         self.assertEqual(runtime.get("actor"), "yohi")
+        self.assertEqual(runtime.get("workflow_id"), 44)
         self.assertIsNone(runtime.get("scheduler_slot"))
         self.assertEqual(runtime.get("scheduler_source"), "circleci")
         self.assertFalse(runtime.get("scheduler_slot_valid"))
@@ -5848,6 +5849,82 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
         endpoint.expected_publication_manifest = mock.Mock(
             return_value=manifest_sha,
         )
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint.verify_publication(batch_id)
+
+    def test_schedule_pages_run_is_not_a_normal_publication_success(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        run = {
+            "id": 701,
+            "workflow_id": 44,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+
+        with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
+            endpoint_type._validate_pages_run_identity(
+                run, 701, 1, 44, merge_sha, None,
+                error_code="github_pages_run_changed",
+                require_success=True,
+            )
+        endpoint_type._validate_pages_run_identity(
+            run, 701, 1, 44, merge_sha, "schedule",
+            error_code="github_pages_run_changed",
+            require_success=True,
+        )
+
+    def test_normal_publication_verification_does_not_accept_schedule_only(self):
+        endpoint_type = self.require_endpoint()
+        merge_sha = "c" * 40
+        batch_id, row, _proof = publication_batch_fixture("a" * 40, merge_sha)
+        expected_manifest = "d" * 64
+        schedule_run = {
+            "id": 701,
+            "workflow_id": 44,
+            "path": ".github/workflows/pages.yml",
+            "head_branch": "master",
+            "head_sha": merge_sha,
+            "event": "schedule",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "created_at": "2026-12-30T00:00:00Z",
+            "repository": {"full_name": "yohi/agent-compass"},
+            "head_repository": {"full_name": "yohi/agent-compass"},
+        }
+        endpoint = endpoint_type(
+            api=RecordingAPI({}),
+            env={},
+            portal_verifier=lambda _expected: True,
+        )
+        endpoint.store = mock.Mock()
+        endpoint.store.load.return_value = ("e" * 40, {
+            "batches": {batch_id: row},
+        })
+        endpoint.publication_build_date = mock.Mock(return_value="2026-12-30")
+        endpoint.expected_publication_manifest = mock.Mock(
+            return_value=expected_manifest,
+        )
+        manifest = b'{"schema_version":1,"base_url":"https://yohi.github.io/agent-compass/","files":{}}'
+        endpoint._publication_manifests[(batch_id, merge_sha)] = {
+            "bytes": manifest,
+            "run_id": None,
+            "build_date": "2026-12-30",
+        }
+        endpoint._pages_workflow_info = mock.Mock(return_value={
+            "workflow_id": 44,
+        })
+        endpoint._pages_workflow_runs = mock.Mock(return_value=[schedule_run])
+        endpoint.get_run = mock.Mock(return_value=schedule_run)
 
         with self.assertRaisesRegex(ValueError, "github_pages_run_changed"):
             endpoint.verify_publication(batch_id)
