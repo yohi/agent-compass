@@ -777,6 +777,26 @@ class FencedGitEndpoint(PipelineEndpoint):
 
 class KnowledgePipelineTests(unittest.TestCase):
     @staticmethod
+    def _publication_batch_identity(row):
+        return hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+
+    @staticmethod
+    def _publication_model_variables():
+        return {
+            "expected_sha256": "2" * 64,
+            "published_sha256": "3" * 64,
+            "difference_paths": ["api/v1/model-variables.json"],
+            "values_sha256": "4" * 64,
+        }
+
+    @staticmethod
     def _scheduled_publication_evidence(payload):
         return {
             "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
@@ -819,20 +839,8 @@ class KnowledgePipelineTests(unittest.TestCase):
         state_head, initial_state = store.load()
         control = control_snapshot("pipeline", "autonomous", 4)
         control["commit_sha"] = "d" * 40
-        variables = {
-            "expected_sha256": "2" * 64,
-            "published_sha256": "3" * 64,
-            "difference_paths": ["api/v1/model-variables.json"],
-            "values_sha256": "4" * 64,
-        }
-        identity_sha = hashlib.sha256(canonical({
-            field: row.get(field)
-            for field in (
-                "batch_id", "base", "head", "pr_number", "items",
-                "record_digests", "file_digests", "expected_tree",
-                "policy_identity", "control_epoch", "merge_sha",
-            )
-        })).hexdigest()
+        variables = self._publication_model_variables()
+        identity_sha = self._publication_batch_identity(row)
         payload = {
             "schema_version": 1,
             "repository": REPOSITORY,
@@ -962,14 +970,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "difference_paths": ["api/v1/model-variables.json"],
             "values_sha256": "3" * 64,
         }
-        identity_sha = hashlib.sha256(canonical({
-            field: row.get(field)
-            for field in (
-                "batch_id", "base", "head", "pr_number", "items",
-                "record_digests", "file_digests", "expected_tree",
-                "policy_identity", "control_epoch", "merge_sha",
-            )
-        })).hexdigest()
+        identity_sha = self._publication_batch_identity(row)
         payload = {
             "schema_version": 1,
             "repository": REPOSITORY,
@@ -1135,14 +1136,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         endpoint = Mock()
         endpoint.read_master_control.return_value = control
         endpoint.publication_reconciliation_runtime.return_value = runtime
-        identity_sha = hashlib.sha256(canonical({
-            field: row.get(field)
-            for field in (
-                "batch_id", "base", "head", "pr_number", "items",
-                "record_digests", "file_digests", "expected_tree",
-                "policy_identity", "control_epoch", "merge_sha",
-            )
-        })).hexdigest()
+        identity_sha = self._publication_batch_identity(row)
         payload = {
             "schema_version": 1, "repository": REPOSITORY,
             "operation": "reconcile-publication", "batch_id": batch_id,
@@ -1155,12 +1149,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "health_run_id": 52734798721, "health_run_attempt": 1,
             "artifact_id": 18233832384, "artifact_archive_sha256": "f" * 64,
             "manifest_sha256": "1" * 64, "build_date": "2026-12-30",
-            "model_variables": {
-                "expected_sha256": "2" * 64,
-                "published_sha256": "3" * 64,
-                "difference_paths": ["api/v1/model-variables.json"],
-                "values_sha256": "4" * 64,
-            },
+            "model_variables": self._publication_model_variables(),
         }
         valid_digest = knowledge_state.publication_approval_digest(payload)
         runtime["approval_digest"] = valid_digest
@@ -7886,20 +7875,8 @@ class KnowledgePipelineTests(unittest.TestCase):
             **intent,
             "run_id": None,
         }
-        model_variables = {
-            "expected_sha256": "2" * 64,
-            "published_sha256": "3" * 64,
-            "difference_paths": ["api/v1/model-variables.json"],
-            "values_sha256": "4" * 64,
-        }
-        identity_sha = hashlib.sha256(canonical({
-            field: row.get(field)
-            for field in (
-                "batch_id", "base", "head", "pr_number", "items",
-                "record_digests", "file_digests", "expected_tree",
-                "policy_identity", "control_epoch", "merge_sha",
-            )
-        })).hexdigest()
+        model_variables = self._publication_model_variables()
+        identity_sha = self._publication_batch_identity(row)
         payload = {
             "schema_version": 1,
             "repository": REPOSITORY,
