@@ -783,7 +783,6 @@ class KnowledgePipelineTests(unittest.TestCase):
             "status": "MERGED",
             "merge_sha": "b" * 40,
             "control_epoch": 4,
-            "publication_manifest_sha256": "c" * 64,
             "publication_dispatch": {
                 "merge_sha": "b" * 40,
                 "manifest_sha256": "c" * 64,
@@ -893,6 +892,23 @@ class KnowledgePipelineTests(unittest.TestCase):
         quota_before = copy.deepcopy(initial_state["budgets"])
         reservations_before = copy.deepcopy(initial_state["attempts"])
 
+        store._state["batches"][batch_id][
+            "publication_manifest_sha256"
+        ] = "f" * 64
+        conflict = knowledge_pipeline.reconcile_publication(
+            endpoint, store, approval_digest,
+        )
+        self.assertEqual(conflict["status"], "HOLD", conflict)
+        self.assertEqual(
+            store.load()[1]["batches"][batch_id][
+                "publication_manifest_sha256"
+            ],
+            "f" * 64,
+        )
+        store._state["batches"][batch_id].pop(
+            "publication_manifest_sha256",
+        )
+
         result = knowledge_pipeline.reconcile_publication(
             endpoint, store, approval_digest,
         )
@@ -907,6 +923,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         settled = updated["batches"][batch_id]
         self.assertEqual(settled["status"], "PUBLISHED")
         self.assertNotIn("publication_dispatch", settled)
+        self.assertEqual(settled["publication_manifest_sha256"], "c" * 64)
         self.assertEqual(settled["publication_dispatch_history"], row["publication_dispatch"])
         self.assertEqual(settled["published_manifest_sha256"], "d" * 64)
         self.assertEqual(settled["publication_evidence"]["manifest_sha256"], "d" * 64)
@@ -1092,6 +1109,7 @@ class KnowledgePipelineTests(unittest.TestCase):
         state = empty_state()
         state["batches"][batch_id] = row
         store = InMemoryStore(state)
+        store._head = "e" * 40
         state_head, _ = store.load()
         control = control_snapshot("pipeline", "autonomous", 4)
         control["commit_sha"] = "d" * 40
@@ -1104,9 +1122,11 @@ class KnowledgePipelineTests(unittest.TestCase):
             "run_id": 99, "run_attempt": 1, "workflow_id": 100,
             "owner_id": 5344985, "owner_verified": True,
             "mode": "publication_reconciliation",
-            "approval_digest": "e" * 64, "batch_id": batch_id,
+            "approval_digest": None, "batch_id": batch_id,
             "merge_sha": row["merge_sha"],
             "expected_dispatch_attempt": 2, "state_head": state_head,
+            "pages_run_id": 52734520691, "pages_run_attempt": 1,
+            "health_run_id": 52734798721, "health_run_attempt": 1,
         }
         endpoint = Mock()
         endpoint.read_master_control.return_value = control
@@ -1123,7 +1143,7 @@ class KnowledgePipelineTests(unittest.TestCase):
             "schema_version": 1, "repository": REPOSITORY,
             "operation": "reconcile-publication", "batch_id": batch_id,
             "batch_identity_sha256": identity_sha, "merge_sha": row["merge_sha"],
-            "state_head": "e" * 40, "master_sha": "d" * 40,
+            "state_head": state_head, "master_sha": "d" * 40,
             "control_epoch": 4, "dispatch_attempt": 2,
             "expected_manifest_sha256": "c" * 64,
             "pages_workflow_id": 431989275, "pages_run_id": 52734520691,
@@ -1138,9 +1158,11 @@ class KnowledgePipelineTests(unittest.TestCase):
                 "values_sha256": "4" * 64,
             },
         }
+        valid_digest = knowledge_state.publication_approval_digest(payload)
+        runtime["approval_digest"] = valid_digest
         endpoint.verify_owner_scheduled_publication.return_value = {
             "approval_payload": payload,
-            "approval_digest": knowledge_state.publication_approval_digest(payload),
+            "approval_digest": valid_digest,
             "publication_evidence": {},
         }
 
@@ -1151,6 +1173,34 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(result["status"], "HOLD")
         endpoint.verify_owner_scheduled_publication.assert_called_once()
         self.assertEqual(store.load()[1]["batches"][batch_id], row)
+
+        evidence = {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": payload["manifest_sha256"],
+            "expected_manifest_sha256": payload["expected_manifest_sha256"],
+            "build_date": payload["build_date"],
+            "run_id": payload["pages_run_id"],
+            "run_attempt": payload["pages_run_attempt"],
+            "health_run_id": payload["health_run_id"],
+            "health_run_attempt": payload["health_run_attempt"],
+            "artifact_id": payload["artifact_id"],
+            "artifact_sha256": payload["artifact_archive_sha256"],
+            "pages_workflow_id": payload["pages_workflow_id"],
+            "health_workflow_id": payload["health_workflow_id"],
+            "model_variables": payload["model_variables"],
+        }
+        endpoint.verify_owner_scheduled_publication.return_value = {
+            "approval_payload": payload,
+            "approval_digest": valid_digest,
+            "publication_evidence": evidence,
+        }
+        accepted = knowledge_pipeline.reconcile_publication(
+            endpoint, store, valid_digest,
+        )
+        self.assertEqual(accepted["status"], "PUBLISHED", accepted)
+        self.assertEqual(
+            accepted["manifest_sha256"], evidence["manifest_sha256"],
+        )
 
     def _baseline_revalidation_selection(self, sources, today, limit=10):
         urgent = sorted(
@@ -7829,6 +7879,129 @@ class KnowledgePipelineTests(unittest.TestCase):
         self.assertEqual(replay["status"], "PUBLISHED", replay)
         self.assertEqual(store.load()[1], after)
         self.assertEqual(endpoint.dispatch_calls, 0)
+
+    def test_resume_returns_saved_scheduled_publication_without_state_write(self):
+        _result, store, endpoint = self._run_autonomous_flow()
+        batch_id = endpoint.plan["batch_id"]
+        head, state = store.load()
+        row = state["batches"][batch_id]
+        intent = {
+            "merge_sha": row["merge_sha"],
+            "manifest_sha256": row["publication_manifest_sha256"],
+            "build_date": row["published_build_date"],
+            "attempt": 1,
+            "run_id": None,
+        }
+        row["publication_dispatch_history"] = {
+            **intent,
+            "run_id": None,
+        }
+        model_variables = {
+            "expected_sha256": "2" * 64,
+            "published_sha256": "3" * 64,
+            "difference_paths": ["api/v1/model-variables.json"],
+            "values_sha256": "4" * 64,
+        }
+        identity_sha = hashlib.sha256(canonical({
+            field: row.get(field)
+            for field in (
+                "batch_id", "base", "head", "pr_number", "items",
+                "record_digests", "file_digests", "expected_tree",
+                "policy_identity", "control_epoch", "merge_sha",
+            )
+        })).hexdigest()
+        payload = {
+            "schema_version": 1,
+            "repository": REPOSITORY,
+            "operation": "reconcile-publication",
+            "batch_id": batch_id,
+            "batch_identity_sha256": identity_sha,
+            "merge_sha": row["merge_sha"],
+            "state_head": row["base"],
+            "master_sha": endpoint.runtime["master_sha"],
+            "control_epoch": row["control_epoch"],
+            "dispatch_attempt": intent["attempt"],
+            "expected_manifest_sha256": intent["manifest_sha256"],
+            "pages_workflow_id": 431989275,
+            "pages_run_id": 701,
+            "pages_run_attempt": 1,
+            "health_workflow_id": 432380094,
+            "health_run_id": 702,
+            "health_run_attempt": 1,
+            "artifact_id": 703,
+            "artifact_archive_sha256": "4" * 64,
+            "manifest_sha256": endpoint.verified_manifest,
+            "build_date": intent["build_date"],
+            "model_variables": model_variables,
+        }
+        evidence = {
+            "kind": "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION",
+            "manifest_sha256": payload["manifest_sha256"],
+            "expected_manifest_sha256": payload["expected_manifest_sha256"],
+            "build_date": payload["build_date"],
+            "run_id": payload["pages_run_id"],
+            "run_attempt": payload["pages_run_attempt"],
+            "health_run_id": payload["health_run_id"],
+            "health_run_attempt": payload["health_run_attempt"],
+            "artifact_id": payload["artifact_id"],
+            "artifact_sha256": payload["artifact_archive_sha256"],
+            "pages_workflow_id": payload["pages_workflow_id"],
+            "health_workflow_id": payload["health_workflow_id"],
+            "model_variables": model_variables,
+        }
+        approval_digest = knowledge_state.publication_approval_digest(payload)
+        row.update({
+            "publication_manifest_sha256": intent["manifest_sha256"],
+            "published_manifest_sha256": evidence["manifest_sha256"],
+            "published_build_date": evidence["build_date"],
+            "published_run_id": evidence["run_id"],
+            "published_run_attempt": evidence["run_attempt"],
+            "publication_evidence": {
+                **evidence,
+                "approval": {
+                    "digest": approval_digest,
+                    "payload": payload,
+                    "owner_id": 5344985,
+                    "run_id": 99,
+                    "run_attempt": 1,
+                    "workflow_id": 100,
+                },
+            },
+        })
+        store.commit(head, state)
+        before = store.load()
+        endpoint.dispatch_calls = 0
+        endpoint.runtime.update({
+            "master_sha": endpoint.control["commit_sha"],
+            "control_epoch": row["control_epoch"],
+        })
+        runtime = knowledge_pipeline._runtime(endpoint, {}, "autonomous")
+
+        result = knowledge_pipeline.resume(
+            row, endpoint, store, runtime=runtime,
+        )
+
+        self.assertEqual(result["status"], "PUBLISHED", result)
+        self.assertEqual(result["manifest_sha256"], evidence["manifest_sha256"])
+        self.assertEqual(store.load(), before)
+        self.assertEqual(endpoint.dispatch_calls, 0)
+        for field, mutate in (
+            ("kind", lambda value: value.update(kind="OWNER_MANUAL_PAGES")),
+            ("fields", lambda value: value.update(unexpected=True)),
+            (
+                "approval_digest",
+                lambda value: value["approval"].update(digest="0" * 64),
+            ),
+        ):
+            with self.subTest(field=field):
+                tampered_store = InMemoryStore(before[1])
+                tampered_row = tampered_store._state["batches"][batch_id]
+                mutate(tampered_row["publication_evidence"])
+                rejected = knowledge_pipeline.resume(
+                    tampered_row, endpoint, tampered_store, runtime=runtime,
+                )
+                self.assertEqual(rejected["status"], "HOLD", rejected)
+                self.assertEqual(endpoint.dispatch_calls, 0)
 
     def test_autonomous_curate_settles_historical_owner_dispatch_before_new_work(self):
         batch_id, store, endpoint = self._assisted_merged_fixture()

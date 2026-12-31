@@ -2243,6 +2243,7 @@ class GitHubPipelineEndpoint:
                 "scheduler_slot_valid": scheduler_slot_valid,
                 "workflow_path": ".github/workflows/knowledge-pipeline.yml",
                 "workflow_blob_sha": workflow_blob_sha,
+                "workflow_id": workflow_id,
                 "run_id": run_id,
                 "run_attempt": run_attempt,
                 "job_id": jobs[0]["id"],

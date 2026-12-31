@@ -1435,6 +1435,9 @@ def reconcile_publication(endpoint, store, approval_digest):
                     "expected_dispatch_attempt",
                 ):
             return held
+        recorded_manifest = row.get("publication_manifest_sha256")
+        if recorded_manifest not in {None, intent.get("manifest_sha256")}:
+            return held
         for item in row.get("items", []):
             candidate = state.get("candidates", {}).get(item.get("candidate_id"))
             if not isinstance(candidate, dict) \
@@ -1548,6 +1551,7 @@ def reconcile_publication(endpoint, store, approval_digest):
         )
         settled.update({
             "status": "PUBLISHED",
+            "publication_manifest_sha256": intent["manifest_sha256"],
             "published_build_date": evidence["build_date"],
             "published_run_id": evidence["run_id"],
             "published_run_attempt": evidence["run_attempt"],
@@ -4273,6 +4277,134 @@ def _settle_historical_publication(
     }
 
 
+def _verify_saved_scheduled_publication(batch_id, row, canonical_merge):
+    """Return stored Owner-scheduled publication evidence without writing state."""
+    held = {"status": "HOLD", "batch_id": batch_id}
+    proof_fields = {
+        "status", "ancestor", "base", "batch_id", "tree_digest",
+        "receipt_digest", "record_digests", "merge_sha",
+    }
+    if not isinstance(canonical_merge, dict) \
+            or set(canonical_merge) != proof_fields \
+            or canonical_merge.get("status") != "MERGED" \
+            or canonical_merge.get("ancestor") is not True \
+            or canonical_merge.get("batch_id") != batch_id \
+            or canonical_merge.get("base") != row.get("base") \
+            or canonical_merge.get("tree_digest") != row.get("expected_tree") \
+            or canonical_merge.get("merge_sha") != row.get("merge_sha") \
+            or canonical_merge.get("record_digests") != row.get("record_digests") \
+            or canonical_merge.get("receipt_digest") != row.get(
+                "file_digests", {},
+            ).get(f"adoptions/{batch_id}.json"):
+        return {**held, "reason": "canonical_merge_mismatch"}
+    evidence_fields = {
+        "kind", "manifest_sha256", "expected_manifest_sha256",
+        "build_date", "run_id", "run_attempt", "health_run_id",
+        "health_run_attempt", "artifact_id", "artifact_sha256",
+        "pages_workflow_id", "health_workflow_id", "model_variables",
+        "approval",
+    }
+    evidence = row.get("publication_evidence")
+    if not isinstance(evidence, dict) or set(evidence) != evidence_fields \
+            or evidence.get("kind") != "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    approval = evidence.get("approval")
+    approval_fields = {
+        "digest", "payload", "owner_id", "run_id", "run_attempt",
+        "workflow_id",
+    }
+    if not isinstance(approval, dict) or set(approval) != approval_fields \
+            or not isinstance(approval.get("payload"), dict):
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    payload = approval["payload"]
+    try:
+        calculated = knowledge_state.publication_approval_digest(payload)
+        knowledge_state._valid_day(
+            evidence.get("build_date"), "publication_build_date",
+        )
+    except (TypeError, ValueError):
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    if approval.get("digest") != calculated \
+            or not isinstance(evidence.get("manifest_sha256"), str) \
+            or not SHA256.fullmatch(evidence["manifest_sha256"]) \
+            or not isinstance(evidence.get("expected_manifest_sha256"), str) \
+            or not SHA256.fullmatch(evidence["expected_manifest_sha256"]) \
+            or not isinstance(evidence.get("artifact_sha256"), str) \
+            or not SHA256.fullmatch(evidence["artifact_sha256"]):
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    for field in (
+        "run_id", "run_attempt", "health_run_id", "health_run_attempt",
+        "artifact_id", "pages_workflow_id", "health_workflow_id",
+    ):
+        if type(evidence.get(field)) is not int or evidence[field] <= 0:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    for field in ("owner_id", "run_id", "run_attempt", "workflow_id"):
+        if type(approval.get(field)) is not int or approval[field] <= 0:
+            return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    variables = evidence.get("model_variables")
+    if not isinstance(variables, dict) or set(variables) != {
+        "expected_sha256", "published_sha256", "difference_paths",
+        "values_sha256",
+    } or variables.get("difference_paths") != [
+        "api/v1/model-variables.json",
+    ]:
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    identity_sha = hashlib.sha256(canonical({
+        field: row.get(field)
+        for field in (
+            "batch_id", "base", "head", "pr_number", "items",
+            "record_digests", "file_digests", "expected_tree",
+            "policy_identity", "control_epoch", "merge_sha",
+        )
+    })).hexdigest()
+    history = row.get("publication_dispatch_history")
+    expected_payload = {
+        "repository": REPOSITORY,
+        "operation": "reconcile-publication",
+        "batch_id": batch_id,
+        "batch_identity_sha256": identity_sha,
+        "merge_sha": row.get("merge_sha"),
+        "control_epoch": row.get("control_epoch"),
+        "dispatch_attempt": history.get("attempt") if isinstance(history, dict) else None,
+        "expected_manifest_sha256": evidence["expected_manifest_sha256"],
+        "pages_workflow_id": evidence["pages_workflow_id"],
+        "pages_run_id": evidence["run_id"],
+        "pages_run_attempt": evidence["run_attempt"],
+        "health_workflow_id": evidence["health_workflow_id"],
+        "health_run_id": evidence["health_run_id"],
+        "health_run_attempt": evidence["health_run_attempt"],
+        "artifact_id": evidence["artifact_id"],
+        "artifact_archive_sha256": evidence["artifact_sha256"],
+        "manifest_sha256": evidence["manifest_sha256"],
+        "build_date": evidence["build_date"],
+        "model_variables": variables,
+    }
+    if row.get("status") != "PUBLISHED" \
+            or not isinstance(history, dict) \
+            or set(history) != {
+                "merge_sha", "manifest_sha256", "build_date", "attempt", "run_id",
+            } \
+            or history.get("merge_sha") != row.get("merge_sha") \
+            or history.get("manifest_sha256") != evidence["expected_manifest_sha256"] \
+            or history.get("build_date") != evidence["build_date"] \
+            or history.get("run_id") is not None \
+            or row.get("publication_manifest_sha256") \
+            != evidence["expected_manifest_sha256"] \
+            or row.get("published_manifest_sha256") != evidence["manifest_sha256"] \
+            or row.get("published_build_date") != evidence["build_date"] \
+            or row.get("published_run_id") != evidence["run_id"] \
+            or row.get("published_run_attempt") != evidence["run_attempt"] \
+            or any(payload.get(key) != value for key, value in expected_payload.items()):
+        return {**held, "reason": "PUBLICATION_STATE_CONFLICT"}
+    return {
+        "status": "PUBLISHED",
+        "batch_id": batch_id,
+        "source_commit": row["merge_sha"],
+        "manifest_sha256": evidence["manifest_sha256"],
+        "idempotent": True,
+    }
+
+
 def resume(batch, endpoint, store, runtime=None):
     """Reconcile a possibly merged batch and retry only exact-manifest publication."""
     if not isinstance(batch, dict):
@@ -4351,6 +4483,12 @@ def resume(batch, endpoint, store, runtime=None):
             and batch.get("publication_evidence") == current.get(
                 "publication_evidence",
             ):
+        evidence = current.get("publication_evidence")
+        if isinstance(evidence, dict) and evidence.get("kind") \
+                == "OWNER_AUTHORIZED_SCHEDULED_PUBLICATION":
+            return _verify_saved_scheduled_publication(
+                batch_id, current, canonical_merge,
+            )
         return _settle_historical_publication(
             endpoint, store, runtime, control, head, batch_id,
             batch, current, canonical_merge,

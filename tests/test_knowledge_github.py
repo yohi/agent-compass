@@ -2247,6 +2247,7 @@ class GitHubPipelineEndpointTests(unittest.TestCase):
             runtime = endpoint.runtime_context()
 
         self.assertEqual(runtime.get("actor"), "yohi")
+        self.assertEqual(runtime.get("workflow_id"), 44)
         self.assertIsNone(runtime.get("scheduler_slot"))
         self.assertEqual(runtime.get("scheduler_source"), "circleci")
         self.assertFalse(runtime.get("scheduler_slot_valid"))
