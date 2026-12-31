@@ -2685,6 +2685,40 @@ class KnowledgePipelineTests(unittest.TestCase):
              "reason": "source_suspended"},
             result.get("candidate_context_holds", []),
         )
+        self.assertEqual(
+            result["held_candidate_ids"].count(candidate["candidate_id"]), 1,
+        )
+
+    def test_suspended_semantic_hold_survives_deferred_resume_selection(self):
+        _, candidate, endpoint, store = self._saved_extracted_candidate_fixture()
+        candidate["state"] = "CURATED"
+        candidate["operation_kind"] = "SEMANTIC"
+        source_id = candidate["source_id"]
+        endpoint.snapshot["context"]["sources"][source_id]["monitoring"] = {
+            "status": "suspended",
+            "reason": "source boundary changed",
+            "approval": "AGENT_COMPASS_CURSOR_SOURCE_LIFECYCLE_RECOVERY",
+        }
+        head, state = store.load()
+        state["candidates"][candidate["candidate_id"]] = candidate
+        store.commit(head, state)
+
+        with patch.object(
+            knowledge_domains, "select_revalidation", return_value=[],
+        ), patch.object(
+            knowledge_pipeline, "_select_resume_sources",
+            return_value=([], ["deferred-candidate"]),
+        ):
+            result = knowledge_pipeline.run(
+                "assisted", store, {}, endpoint, Clock(), stage="all",
+            )
+
+        self.assertIn(
+            {"candidate_id": candidate["candidate_id"],
+             "reason": "source_suspended"},
+            result.get("candidate_context_holds", []),
+            result,
+        )
 
     def test_candidate_context_resume_reobserves_stale_evidence_source(self):
         text, candidate, endpoint, store = self._saved_extracted_candidate_fixture()

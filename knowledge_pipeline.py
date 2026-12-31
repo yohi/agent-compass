@@ -3266,12 +3266,27 @@ def run(mode, store, providers, endpoint, clock, *, stage="all"):
         )
         deferred = sorted(set(deferred) | set(suspended_context_candidates))
         if deferred:
-            result["candidate_context_holds"] = [
-                {"candidate_id": ident,
-                 "reason": ("source_suspended" if ident in suspended_context_candidates
-                            else "candidate_context_unavailable")}
-                for ident in deferred
-            ]
+            candidate_context_holds = result.setdefault(
+                "candidate_context_holds", [],
+            )
+            existing_hold_keys = {
+                (hold.get("candidate_id"), hold.get("reason"))
+                for hold in candidate_context_holds
+                if isinstance(hold, dict)
+            }
+            for ident in deferred:
+                reason = (
+                    "source_suspended"
+                    if ident in suspended_context_candidates
+                    else "candidate_context_unavailable"
+                )
+                hold_key = (ident, reason)
+                if hold_key not in existing_hold_keys:
+                    candidate_context_holds.append({
+                        "candidate_id": ident,
+                        "reason": reason,
+                    })
+                    existing_hold_keys.add(hold_key)
             result["held_candidate_ids"].extend(deferred)
         result["due_count"] = len(due)
         result["due_source_ids"] = [row["source_id"] for row in due]
