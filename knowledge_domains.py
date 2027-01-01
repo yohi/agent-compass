@@ -407,8 +407,7 @@ def discover_candidates(indexes: dict, observations: list[dict], canonical: dict
 
         for kind, value in pairs:
             if kind != "model-mention" \
-                    or not any(value.startswith(prefix) for prefix in index["model_prefixes"]) \
-                    or not re.search(r"\d", value) \
+                    or not discovery.valid_model_mention(value, index["model_prefixes"]) \
                     or not registration.literal_model(text, value):
                 continue
             lifecycle, lifecycle_quote = _explicit_lifecycle(text, value)

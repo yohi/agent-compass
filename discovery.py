@@ -21,6 +21,7 @@ HINT = re.compile(
     r"context|memory|guide|kimi|glm|qwen|deepseek|gemini|claude|gpt", re.I
 )
 TOKEN = re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9]*(?:[-.][A-Za-z0-9]+)+(?![A-Za-z0-9_-])")
+DOCUMENT_SUFFIXES = frozenset({".html", ".htm", ".md", ".mdx", ".pdf", ".rst", ".txt"})
 KEY = re.compile(r"[0-9a-f]{24}\Z")
 
 
@@ -76,6 +77,17 @@ def identity(kind, value):
     return hashlib.sha256((kind + "\0" + value).encode()).hexdigest()[:24]
 
 
+def valid_model_mention(value, prefixes):
+    """Recognize a bounded model-like token, not an obvious document filename."""
+    return (
+        isinstance(value, str)
+        and len(value) <= 80
+        and any(value.startswith(prefix) for prefix in prefixes)
+        and re.search(r"\d", value) is not None
+        and not value.casefold().endswith(tuple(DOCUMENT_SUFFIXES))
+    )
+
+
 class DiscoveryText(compass.TextExtractor):
     """Preserve link boundaries without changing Phase 1 page fingerprints."""
 
@@ -109,10 +121,8 @@ def extract(raw, fmt, base, index, known_urls):
             candidates[identity("link", url)] = ("link", url)
     for match in TOKEN.finditer(content):
         token = match.group().lower()
-        if len(token) <= 80 and any(token.startswith(p) for p in index["model_prefixes"]):
-            # Require a digit to exclude generic documentation labels.
-            if re.search(r"\d", token):
-                candidates[identity("model-mention", token)] = ("model-mention", token)
+        if valid_model_mention(token, index["model_prefixes"]):
+            candidates[identity("model-mention", token)] = ("model-mention", token)
     return candidates
 
 

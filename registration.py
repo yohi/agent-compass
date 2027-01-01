@@ -66,8 +66,11 @@ def scope_request(d, index, targets, candidates):
             "candidate_not_currently_observed")
     existing = targets.get(d["target_id"])
     if d["candidate_kind"] == "model-mention":
-        require(d["target_id"] == d["candidate_value"] and bool(compass.ID.fullmatch(d["target_id"]))
-                and any(d["target_id"].startswith(p) for p in index["model_prefixes"]),
+        require(d["target_id"] == d["candidate_value"]
+                and bool(compass.ID.fullmatch(d["target_id"]))
+                and discovery.valid_model_mention(
+                    d["target_id"], index["model_prefixes"],
+                ),
                 "model_identity")
         require(existing is None or (existing["kind"] == "model" and existing["name"] == d["target_name"]),
                 "target_conflict")

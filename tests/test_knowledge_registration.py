@@ -9,6 +9,7 @@ import compass
 import discovery
 import knowledge_batch
 import knowledge_domains
+import registration
 from knowledge_policy import assess
 from knowledge_types import canonical
 from knowledge_pipeline_fixtures import FIXTURE_ROOT, make_curator_result, make_shared_context
@@ -251,6 +252,123 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         self.assertEqual(model["proposed"]["source_url"], LINK)
         self.assertEqual(model["proposed"]["lifecycle"], "unknown")
         self.assertIn(source["candidate_id"], model["dependencies"])
+
+    def test_discovery_extract_excludes_document_filenames_but_keeps_model_ids(self):
+        text = (
+            "gemini-3-8-flash-tts-developer-guide.md "
+            "gemini-fixture-999 gemini-fixture-2.5-flash claude-fixture-5-5"
+        )
+        index = {
+            **self.index,
+            "model_prefixes": ["gemini-", "claude-"],
+        }
+
+        pairs = set(discovery.extract(text, "text", index["url"], index, set()).values())
+
+        self.assertNotIn(
+            ("model-mention", "gemini-3-8-flash-tts-developer-guide.md"),
+            pairs,
+        )
+        self.assertTrue({
+            ("model-mention", "gemini-fixture-999"),
+            ("model-mention", "gemini-fixture-2.5-flash"),
+            ("model-mention", "claude-fixture-5-5"),
+        } <= pairs)
+
+    def test_discovery_does_not_register_document_filename_as_model(self):
+        document_name = "gemini-3-8-flash-tts-developer-guide.md"
+        text = f"{document_name} describes a synthetic guide at {GUIDE_LINK}."
+        observed = index_observation(self.index, text=text)
+        observed["candidates"] = [
+            ("link", GUIDE_LINK),
+            ("model-mention", document_name),
+        ]
+
+        candidates = knowledge_domains.discover_candidates(
+            self.indexes, [observed], self.canonical,
+        )
+
+        self.assertIn(
+            ("SOURCE_REGISTER", GUIDE_LINK),
+            {
+                (item["type"], item["proposed"]["candidate_value"])
+                for item in candidates
+            },
+        )
+        self.assertFalse(
+            any(item["type"] == "MODEL_REGISTER" for item in candidates),
+        )
+
+    def test_saved_document_filename_model_candidate_is_not_registration_eligible(self):
+        document_name = "gemini-3-8-flash-tts-developer-guide.md"
+        observed = index_observation(self.index)
+        candidate = next(
+            item for item in knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+            if item["type"] == "MODEL_REGISTER"
+        )
+        candidate["proposed"]["candidate_value"] = document_name
+        candidate["proposed"]["target_id"] = document_name
+
+        with self.assertRaisesRegex(ValueError, "model_identity"):
+            registration.scope_request(
+                candidate["proposed"],
+                self.index,
+                self.canonical["targets"],
+                {
+                    discovery.identity("model-mention", document_name):
+                        ("model-mention", document_name),
+                },
+            )
+
+    def test_saved_document_filename_candidate_with_adopt_receipt_cannot_be_ready_or_materialized(self):
+        document_name = "gemini-3-8-flash-tts-developer-guide.md"
+        text = (
+            f"{document_name} and {MODEL} are listed alongside {LINK}. "
+            "This is synthetic official-index evidence for offline tests."
+        )
+        observed = index_observation(self.index, text=text)
+        observed["candidates"] = [
+            ("link", LINK),
+            ("model-mention", document_name),
+            ("model-mention", MODEL),
+        ]
+        # Seed the saved candidate as if it had been produced before the
+        # identifier contract existed; all subsequent checks use production code.
+        with patch.object(discovery, "valid_model_mention", return_value=True):
+            discovered = knowledge_domains.discover_candidates(
+                self.indexes, [observed], self.canonical,
+            )
+        invalid = next(
+            item for item in discovered
+            if item["type"] == "MODEL_REGISTER"
+            and item["proposed"]["candidate_value"] == document_name
+        )
+        valid = next(
+            item for item in discovered
+            if item["type"] == "MODEL_REGISTER"
+            and item["proposed"]["candidate_value"] == MODEL
+        )
+        context = registration_plan_context([invalid], self.index, observed)
+        receipt = context["receipts"][invalid["candidate_id"]]
+        assessment = assess(
+            invalid, receipt, context["candidate_contexts"][invalid["candidate_id"]],
+        )
+
+        self.assertNotEqual(assessment["disposition"], "READY")
+        with self.assertRaisesRegex(ValueError, "registration_candidate_not_ready"):
+            knowledge_domains.plan_registration(invalid, context)
+        self.assertEqual(valid["proposed"]["candidate_value"], MODEL)
+
+        # An unrelated valid candidate remains independently eligible.
+        valid_context = registration_plan_context([valid], self.index, observed)
+        valid_assessment = assess(
+            valid,
+            valid_context["receipts"][valid["candidate_id"]],
+            valid_context["candidate_contexts"][valid["candidate_id"]],
+        )
+        self.assertEqual(valid_assessment["disposition"], "READY")
 
     def test_json_list_candidates_match_tuple_observations(self):
         observed = index_observation(self.index)
