@@ -11,6 +11,7 @@ import adoption
 import compass
 import discovery
 import generator
+import knowledge_types
 import maintenance
 import registration
 from knowledge_policy import assess, placement_for_category
@@ -407,7 +408,9 @@ def discover_candidates(indexes: dict, observations: list[dict], canonical: dict
 
         for kind, value in pairs:
             if kind != "model-mention" \
-                    or not discovery.valid_model_mention(value, index["model_prefixes"]) \
+                    or not knowledge_types.valid_model_mention(
+                        value, index["model_prefixes"],
+                    ) \
                     or not registration.literal_model(text, value):
                 continue
             lifecycle, lifecycle_quote = _explicit_lifecycle(text, value)

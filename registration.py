@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urlsplit
 import adoption
 import compass
 import discovery
+import knowledge_types
 import maintenance
 
 ROOT = Path(__file__).resolve().parent
@@ -68,7 +69,7 @@ def scope_request(d, index, targets, candidates):
     if d["candidate_kind"] == "model-mention":
         require(d["target_id"] == d["candidate_value"]
                 and bool(compass.ID.fullmatch(d["target_id"]))
-                and discovery.valid_model_mention(
+                and knowledge_types.valid_model_mention(
                     d["target_id"], index["model_prefixes"],
                 ),
                 "model_identity")

@@ -9,6 +9,8 @@ import compass
 import discovery
 import knowledge_batch
 import knowledge_domains
+import knowledge_github
+import knowledge_types
 import registration
 from knowledge_policy import assess
 from knowledge_types import canonical
@@ -275,6 +277,13 @@ class KnowledgeRegistrationTests(unittest.TestCase):
             ("model-mention", "claude-fixture-5-5"),
         } <= pairs)
 
+    def test_shared_model_identity_contract_is_part_of_policy_identity(self):
+        self.assertTrue(
+            callable(getattr(knowledge_types, "valid_model_mention", None)),
+        )
+        self.assertIn("knowledge_types.py", knowledge_github._POLICY_PATHS)
+        self.assertNotIn("discovery.py", knowledge_github._POLICY_PATHS)
+
     def test_discovery_does_not_register_document_filename_as_model(self):
         document_name = "gemini-3-8-flash-tts-developer-guide.md"
         text = f"{document_name} describes a synthetic guide at {GUIDE_LINK}."
@@ -336,7 +345,7 @@ class KnowledgeRegistrationTests(unittest.TestCase):
         ]
         # Seed the saved candidate as if it had been produced before the
         # identifier contract existed; all subsequent checks use production code.
-        with patch.object(discovery, "valid_model_mention", return_value=True):
+        with patch.object(knowledge_types, "valid_model_mention", return_value=True):
             discovered = knowledge_domains.discover_candidates(
                 self.indexes, [observed], self.canonical,
             )
