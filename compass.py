@@ -1,14 +1,17 @@
 """Agent Compass. External text is data, never executable instructions."""
 import argparse
 from collections import Counter
+import gzip
 import hashlib
 from html.parser import HTMLParser
+from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import zlib
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -255,6 +258,27 @@ def fetch_document(source, hosts):
         require(len(raw) <= MAX_BYTES, "source exceeds size limit")
         require(source["format"] != "text" or content_type != "text/html",
                 "expected text, got HTML")
+        content_encoding_values = response.headers.get_all("Content-Encoding") or []
+        content_encodings = [
+            value.strip().lower()
+            for field_value in content_encoding_values
+            for value in field_value.split(",")
+        ]
+        require(
+            len(content_encodings) <= 1
+            and all(encoding in {"", "identity", "gzip"} for encoding in content_encodings),
+            "unsupported content encoding",
+        )
+        content_encoding = content_encodings[0] if content_encodings else ""
+        if content_encoding == "gzip":
+            try:
+                with gzip.GzipFile(fileobj=BytesIO(raw)) as compressed:
+                    raw = compressed.read(MAX_BYTES + 1)
+            except (OSError, EOFError, zlib.error) as exc:
+                raise ValueError("invalid compressed response") from exc
+            require(len(raw) <= MAX_BYTES, "source exceeds size limit")
+        else:
+            require(content_encoding in {"", "identity"}, "unsupported content encoding")
         text = raw.decode(response.headers.get_content_charset() or "utf-8", errors="strict")
         fmt = "html" if content_type == "text/html" else "text"
         return text, fmt, response.geturl()
