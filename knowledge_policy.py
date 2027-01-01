@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 
 import compass
 import discovery
+import knowledge_types
 import registration
 from knowledge_types import (
     CandidateType,
@@ -667,6 +668,10 @@ def _registration_assessment(candidate, decision, context, policy):
         else proposed.get("target_id")
     if candidate["source_id"] != index_id or candidate["target"] != expected_target:
         return _result(candidate["risk"], "OWNER_REQUIRED", "registration_index_scope")
+    if kind != "SOURCE_REGISTER" and not knowledge_types.valid_model_mention(
+        proposed.get("candidate_value"), index["model_prefixes"],
+    ):
+        return _result(candidate["risk"], "OWNER_REQUIRED", "model_registration_identity")
     if proposed.get("source_kind") not in policy["registration_source_kinds"] \
             or proposed.get("source_format") not in policy["registration_formats"] \
             or proposed.get("lifecycle") not in policy["registration_lifecycles"]:

@@ -8,6 +8,7 @@ import sys
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import compass
+import knowledge_types
 
 TITLE = "Agent Compass — discovery state"
 MARKER = "<!-- agent-compass-discovery-v1\n"
@@ -109,10 +110,8 @@ def extract(raw, fmt, base, index, known_urls):
             candidates[identity("link", url)] = ("link", url)
     for match in TOKEN.finditer(content):
         token = match.group().lower()
-        if len(token) <= 80 and any(token.startswith(p) for p in index["model_prefixes"]):
-            # Require a digit to exclude generic documentation labels.
-            if re.search(r"\d", token):
-                candidates[identity("model-mention", token)] = ("model-mention", token)
+        if knowledge_types.valid_model_mention(token, index["model_prefixes"]):
+            candidates[identity("model-mention", token)] = ("model-mention", token)
     return candidates
 
 

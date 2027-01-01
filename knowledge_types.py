@@ -16,6 +16,18 @@ MAX_DEPENDENCIES = 64
 
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+DOCUMENT_SUFFIXES = frozenset({".html", ".htm", ".md", ".mdx", ".pdf", ".rst", ".txt"})
+
+
+def valid_model_mention(value, prefixes):
+    """Recognize a bounded model-like token, not an obvious document filename."""
+    return (
+        isinstance(value, str)
+        and len(value) <= 80
+        and any(value.startswith(prefix) for prefix in prefixes)
+        and re.search(r"\d", value) is not None
+        and not value.casefold().endswith(tuple(DOCUMENT_SUFFIXES))
+    )
 
 
 class SemanticRisk(StrEnum):
