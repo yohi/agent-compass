@@ -347,6 +347,27 @@ class FetchDocumentTests(unittest.TestCase):
         self.assertEqual(url, self.source["url"])
         self.assertEqual(opener.response.read_limits, [compass.MAX_BYTES + 1])
 
+    def test_identity_content_encoding_remains_supported(self):
+        body = b"<html><body>" + b"Identity response. " * 10 + b"</body></html>"
+
+        (text, fmt, _), _ = self.fetch(FetchResponse(body, content_encoding="IDENTITY"))
+
+        self.assertEqual(text.encode("utf-8"), body)
+        self.assertEqual(fmt, "html")
+
+    def test_multiple_content_encoding_fields_match_combined_rejection(self):
+        body = gzip.compress(b"<html><body>" + b"Encoded response. " * 10 + b"</body></html>")
+        repeated_fields = FetchResponse(body, content_encoding="gzip")
+        repeated_fields.headers.add_header("Content-Encoding", "identity")
+
+        for response in (
+            repeated_fields,
+            FetchResponse(body, content_encoding="gzip, identity"),
+        ):
+            with self.subTest(content_encoding=response.headers.get_all("Content-Encoding")):
+                with self.assertRaisesRegex(ValueError, "unsupported content encoding"):
+                    self.fetch(response)
+
     def test_gzip_uses_declared_charset_with_strict_decoding(self):
         text = "<html><body>" + "Café guidance. " * 10 + "</body></html>"
         response = FetchResponse(

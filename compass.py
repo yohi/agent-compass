@@ -258,7 +258,18 @@ def fetch_document(source, hosts):
         require(len(raw) <= MAX_BYTES, "source exceeds size limit")
         require(source["format"] != "text" or content_type != "text/html",
                 "expected text, got HTML")
-        content_encoding = (response.headers.get("Content-Encoding") or "").strip().lower()
+        content_encoding_values = response.headers.get_all("Content-Encoding") or []
+        content_encodings = [
+            value.strip().lower()
+            for field_value in content_encoding_values
+            for value in field_value.split(",")
+        ]
+        require(
+            len(content_encodings) <= 1
+            and all(encoding in {"", "identity", "gzip"} for encoding in content_encodings),
+            "unsupported content encoding",
+        )
+        content_encoding = content_encodings[0] if content_encodings else ""
         if content_encoding == "gzip":
             try:
                 with gzip.GzipFile(fileobj=BytesIO(raw)) as compressed:
