@@ -1,4 +1,6 @@
+import gzip
 import json
+from email.message import Message
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,8 +9,42 @@ import unittest
 from unittest.mock import patch
 
 import compass
+import discovery
 import evaluation
 from evaluation_test_helpers import reseal_with_unavailable_commit
+
+
+class FetchResponse:
+    def __init__(self, body, *, content_encoding=None, charset="utf-8"):
+        self.body = body
+        self.read_limits = []
+        self.headers = Message()
+        self.headers["Content-Type"] = f"text/html; charset={charset}"
+        if content_encoding is not None:
+            self.headers["Content-Encoding"] = content_encoding
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def read(self, size=-1):
+        self.read_limits.append(size)
+        return self.body[:size] if size >= 0 else self.body
+
+    def geturl(self):
+        return "https://example.org/docs"
+
+
+class FetchOpener:
+    def __init__(self, response):
+        self.response = response
+        self.timeout = None
+
+    def open(self, request, timeout):
+        self.timeout = timeout
+        return self.response
 
 
 class RegistryTests(unittest.TestCase):
@@ -278,6 +314,142 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(fetched, ["https://example.org/active"])
         self.assertEqual(state["active"]["status"], "ok")
         self.assertEqual(state["cursor-rules"]["status"], "suspended")
+
+
+class FetchDocumentTests(unittest.TestCase):
+    source = {"url": "https://example.org/docs", "format": "html"}
+
+    def fetch(self, response):
+        opener = FetchOpener(response)
+        with patch.object(compass, "build_opener", return_value=opener):
+            result = compass.fetch_document(self.source, {"example.org"})
+        return result, opener
+
+    def test_plain_and_gzip_responses_normalize_to_identical_text(self):
+        body = b"<html><body><main>" + b"Useful guidance. " * 10 + b"</main></body></html>"
+        plain, plain_opener = self.fetch(FetchResponse(body))
+        compressed, gzip_opener = self.fetch(
+            FetchResponse(gzip.compress(body), content_encoding="gzip")
+        )
+
+        self.assertEqual(compass.normalize(plain[0], plain[1]), compass.normalize(
+            compressed[0], compressed[1]
+        ))
+        self.assertEqual(plain_opener.timeout, 20)
+        self.assertEqual(gzip_opener.timeout, 20)
+
+    def test_response_without_content_encoding_remains_supported(self):
+        body = b"<html><body>" + b"Plain response. " * 10 + b"</body></html>"
+        (text, fmt, url), opener = self.fetch(FetchResponse(body))
+
+        self.assertEqual(text.encode("utf-8"), body)
+        self.assertEqual(fmt, "html")
+        self.assertEqual(url, self.source["url"])
+        self.assertEqual(opener.response.read_limits, [compass.MAX_BYTES + 1])
+
+    def test_gzip_uses_declared_charset_with_strict_decoding(self):
+        text = "<html><body>" + "Café guidance. " * 10 + "</body></html>"
+        response = FetchResponse(
+            gzip.compress(text.encode("iso-8859-1")),
+            content_encoding="gzip",
+            charset="iso-8859-1",
+        )
+
+        result, _ = self.fetch(response)
+
+        self.assertEqual(result[0], text)
+
+    def test_invalid_and_truncated_gzip_are_rejected(self):
+        valid = gzip.compress(b"valid body")
+        for body in (b"not a gzip stream", valid[:-4]):
+            with self.subTest(body=body[:16]), self.assertRaises(ValueError):
+                self.fetch(FetchResponse(body, content_encoding="gzip"))
+
+    def test_gzip_expansion_over_limit_is_rejected_boundedly(self):
+        response = FetchResponse(
+            gzip.compress(b"x" * (compass.MAX_BYTES + 1)),
+            content_encoding="gzip",
+        )
+
+        with self.assertRaisesRegex(ValueError, "source exceeds size limit"):
+            self.fetch(response)
+
+        self.assertEqual(response.read_limits, [compass.MAX_BYTES + 1])
+
+    def test_compressed_response_over_limit_is_rejected(self):
+        response = FetchResponse(b"x" * (compass.MAX_BYTES + 1), content_encoding="gzip")
+
+        with self.assertRaisesRegex(ValueError, "source exceeds size limit"):
+            self.fetch(response)
+
+        self.assertEqual(response.read_limits, [compass.MAX_BYTES + 1])
+
+    def test_unsupported_content_encoding_is_rejected(self):
+        response = FetchResponse(b"body", content_encoding="br")
+
+        with self.assertRaisesRegex(ValueError, "unsupported content encoding"):
+            self.fetch(response)
+
+    def test_invalid_utf8_remains_a_strict_decode_error(self):
+        response = FetchResponse(b"<html><body>" + b"valid " * 20 + b"\xff</body></html>")
+
+        with self.assertRaises(UnicodeDecodeError):
+            self.fetch(response)
+
+    def test_monitor_isolates_a_corrupt_gzip_source(self):
+        bad = {"url": "https://example.org/bad", "format": "html"}
+        good = {"url": "https://example.org/good", "format": "html"}
+        responses = {
+            bad["url"]: FetchResponse(b"truncated", content_encoding="gzip"),
+            good["url"]: FetchResponse(
+                b"<html><body><main>" + b"Healthy guidance. " * 10 + b"</main></body></html>"
+            ),
+        }
+
+        def fetcher(source, hosts):
+            with patch.object(
+                compass, "build_opener", return_value=FetchOpener(responses[source["url"]])
+            ):
+                text, fmt, _ = compass.fetch_document(source, hosts)
+            return compass.fingerprint(compass.normalize(text, fmt))
+
+        state, _ = compass.monitor({"bad": bad, "good": good}, {}, fetcher)
+
+        self.assertEqual(state["bad"]["status"], "error")
+        self.assertEqual(state["bad"]["reason"], "invalid_response")
+        self.assertEqual(state["good"]["status"], "ok")
+
+        indexes = {
+            key: {
+                **source,
+                "id": key,
+                "target": "test",
+                "publisher": "Test",
+                "prefixes": ["/"],
+                "model_prefixes": [],
+            }
+            for key, source in {"bad": bad, "good": good}.items()
+        }
+        discovery_responses = {
+            bad["url"]: FetchResponse(b"truncated", content_encoding="gzip"),
+            good["url"]: FetchResponse(
+                b"<html><body><main>" + b"Healthy guidance. " * 10 + b"</main></body></html>"
+            ),
+        }
+
+        def discovery_fetcher(source, hosts):
+            with patch.object(
+                compass,
+                "build_opener",
+                return_value=FetchOpener(discovery_responses[source["url"]]),
+            ):
+                return compass.fetch_document(source, hosts)
+
+        discovery_state, _ = discovery.scan(indexes, {}, set(), discovery_fetcher)
+
+        self.assertEqual(discovery_state["bad"]["status"], "error")
+        self.assertEqual(discovery_state["bad"]["reason"], "invalid_response")
+        self.assertEqual(discovery_state["good"]["status"], "ok")
 
 
 class SafetyTests(unittest.TestCase):
