@@ -165,7 +165,10 @@
     "target": "gemini",
     "kind": "official-guide",
     "checked": "2026-12-04",
-    "format": "html"
+    "format": "html",
+    "last_attempt_at": "2027-01-01T00:00:00Z",
+    "last_error": "verified_changed",
+    "verification_state": "STALE"
   },
   {
     "id": "cursor-rules",
@@ -366,7 +369,7 @@
     "kind": "official-blog",
     "checked": "2026-12-07",
     "format": "html",
-    "last_attempt_at": "2026-12-13T00:00:00Z",
+    "last_attempt_at": "2027-01-01T00:00:00Z",
     "last_error": "verified_changed",
     "verification_state": "STALE"
   }
